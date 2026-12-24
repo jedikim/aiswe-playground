@@ -1,4 +1,5 @@
 import { byDue, late, today } from './due.js';
+import { action } from './keys.js';
 import { left } from './left.js';
 import { search } from './search.js';
 import { current, other } from './theme.js';
@@ -115,8 +116,8 @@ function change(...request) {
 
 /** Shows the list the server answered with, or what went wrong. A list asked for before an accepted change is out of date, so nothing is done with it */
 async function run(method, path = '/api/items', body) {
-  const before = changes;
-  const outdated = () => method === 'GET' && changes !== before;
+  const known = changes;
+  const outdated = () => method === 'GET' && changes !== known;
   try {
     const got = await (method === 'GET' ? call : change)(method, path, body);
     if (outdated()) return true;
@@ -220,6 +221,25 @@ at('text').addEventListener('click', () => {
     // Then the choice lasts until the page is closed
   }
 });
+/** What had the focus before the help panel opened */
+let before = null;
+document.addEventListener('keydown', (e) => {
+  const { key, code, ctrlKey, altKey, metaKey, isComposing } = e;
+  const { tagName: tag, type } = document.activeElement ?? {};
+  const does = action({ key, code, ctrlKey, altKey, metaKey, isComposing, tag, type, helpOpen: at('help').open });
+  if (!does) return;
+  // While the password is asked for, these boxes are hidden
+  if ((does === 'search' && at('list').hidden) || (does === 'add' && form.hidden)) return;
+  e.preventDefault();
+  if (does === 'search') at('search').focus();
+  if (does === 'add') form.title.focus();
+  if (does === 'help') {
+    before = document.activeElement;
+    at('help').showModal();
+  }
+  if (does === 'close') at('help').close();
+});
+at('help').addEventListener('close', () => before?.focus());
 device.addEventListener('change', paint);
 paint();
 run('GET');

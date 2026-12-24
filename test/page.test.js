@@ -18,7 +18,9 @@ const element = () => ({
   setAttribute(name, value) {
     this.attributes[name] = value;
   },
-  focus() {},
+  focus() {
+    document.activeElement = this;
+  },
   append(...children) {
     this.children.push(...children);
   },
@@ -33,27 +35,48 @@ const element = () => ({
 /** The elements of public/index.html that page.js looks for */
 const elements = () => ({
   login: Object.assign(element(), { hidden: true }),
-  password: Object.assign(element(), { value: '' }),
-  add: Object.assign(element(), { title: Object.assign(element(), { value: '' }) }),
+  password: Object.assign(element(), { tagName: 'INPUT', type: 'password', value: '' }),
+  add: Object.assign(element(), { title: Object.assign(element(), { tagName: 'INPUT', type: 'text', value: '' }) }),
   problem: element(),
   list: element(),
-  search: Object.assign(element(), { value: '' }),
+  search: Object.assign(element(), { tagName: 'INPUT', type: 'search', value: '' }),
   left: element(),
-  sorted: Object.assign(element(), { checked: false }),
+  sorted: Object.assign(element(), { tagName: 'INPUT', type: 'checkbox', checked: false }),
   items: element(),
   empty: element(),
-  trash: element(),
+  trash: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
   bin: Object.assign(element(), { hidden: true }),
   deleted: element(),
   none: Object.assign(element(), { hidden: true }),
-  theme: element(),
+  theme: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
   text: element(),
+  help: Object.assign(element(), {
+    open: false,
+    showModal() {
+      if (this.open) throw new Error('already open');
+      this.open = true;
+      // The browser moves the focus into the dialog
+      this.focus();
+    },
+    close() {
+      this.open = false;
+      this.on.close();
+    },
+  }),
+});
+
+const page = (byId, root = { style: {}, dataset: {} }) => ({
+  ...element(),
+  documentElement: root,
+  activeElement: Object.assign(element(), { tagName: 'BODY' }),
+  getElementById: (id) => byId[id],
+  createElement: (tag) => Object.assign(element(), { tagName: tag.toUpperCase() }),
 });
 
 // page.js is loaded once, so the tests share one page. Only the search, password, theme and text size tests load their own
 const byId = elements();
 const form = byId.add;
-globalThis.document = { documentElement: { style: {}, dataset: {} }, getElementById: (id) => byId[id], createElement: element };
+globalThis.document = page(byId);
 // What the browser remembers and what the device prefers
 const browser = (stored = {}, dark = false) => {
   const device = Object.assign(element(), { matches: dark });
@@ -223,7 +246,7 @@ test('typing in the search field filters the list without asking the server', as
     asked.push(`${method} ${url}`);
     return { ok: true, json: async () => answer };
   });
-  globalThis.document = { documentElement: { style: {}, dataset: {} }, getElementById: (id) => byId[id], createElement: element };
+  globalThis.document = page(byId);
   t.after(() => delete globalThis.document);
   const shows = async (titles, text) => {
     await settled();
@@ -282,7 +305,7 @@ async function answered(t,name, ...answers) {
     return answers.shift()();
   });
   browser();
-  globalThis.document = { documentElement: { style: {}, dataset: {} }, getElementById: (id) => byId[id], createElement: element };
+  globalThis.document = page(byId);
   t.after(() => delete globalThis.document);
   await import(`../public/page.js?${name}`);
   await settled();
@@ -448,7 +471,7 @@ test('a restored item is last in the list as it was, and no longer in the trash'
 });
 
 test('the password is asked for when the server wants it for the trash or to restore, and the trash is closed after it', async (t) => {
-  const { byId, press, toggle, enter, locked, trashed, open } = await withTrash(t, 'locked', MILK);
+  const { byId, press, toggle, enter, locked, trashed, open } = await withTrash(t, 'trash-locked', MILK);
   await toggle(refused);
   locked(true);
   assert.deepEqual(open(), [false, 'false']);
@@ -583,7 +606,7 @@ async function open(t, stored, dark) {
     return { ok: true, json: async () => [] };
   });
   const device = browser(stored, dark);
-  globalThis.document = { documentElement: root, getElementById: (id) => byId[id], createElement: element };
+  globalThis.document = page(byId, root);
   t.after(() => delete globalThis.document);
   await import(`../public/page.js?theme${++opened}`);
   await settled();
@@ -659,4 +682,92 @@ test('a browser that blocks storage still shows the list and switches the text s
   assert.deepEqual(page.showsText(), ['large', 'Normal text']);
   page.pressText();
   assert.deepEqual(page.showsText(), ['normal', 'Large text']);
+});
+
+/** Presses a key and answers how often the page cancelled it */
+const press = (key, more = {}) => {
+  let cancelled = 0;
+  document.on.keydown({ key, code: '', ctrlKey: false, altKey: false, metaKey: false, shiftKey: false, isComposing: false, ...more, preventDefault: () => cancelled++ });
+  return cancelled;
+};
+
+test('/ moves to the search box and n to the box for a new item, and neither is typed', async (t) => {
+  const { byId } = await answered(t, 'move', json(200, [MILK]));
+  const body = document.activeElement;
+  const presses = [
+    ['/', {}, byId.search],
+    ['n', { code: 'KeyN' }, byId.add.title],
+    ['ㅜ', { code: 'KeyN' }, byId.add.title],
+  ];
+  for (const from of [body, byId.theme, byId.sorted]) {
+    for (const [key, more, to] of presses) {
+      from.focus();
+      assert.equal(press(key, more), 1, key);
+      assert.equal(document.activeElement === to, true, key);
+    }
+  }
+});
+
+test('? opens the help panel once, and Esc or its button closes it and gives the focus back', async (t) => {
+  const { byId } = await answered(t, 'help', json(200, [MILK]));
+  byId.theme.focus();
+  assert.equal(press('Escape'), 0);
+  assert.equal(document.activeElement === byId.theme, true);
+
+  for (const shiftKey of [false, true]) {
+    assert.equal(press('?', { shiftKey }), 1);
+    assert.equal(byId.help.open, true);
+    for (const key of ['?', '/', 'n']) assert.equal(press(key), 0, key);
+    assert.equal(byId.help.open, true);
+    assert.equal(document.activeElement === byId.help, true);
+
+    assert.equal(press('Escape'), 1);
+    assert.equal(byId.help.open, false);
+    assert.equal(document.activeElement === byId.theme, true);
+  }
+
+  press('?');
+  // What the browser does for the Close button
+  byId.help.close();
+  assert.equal(document.activeElement === byId.theme, true);
+});
+
+test('keys that are typed in a field, pressed with Ctrl, Alt or Cmd, or composed do nothing', async (t) => {
+  const { byId } = await answered(t, 'typing', json(200, [MILK]));
+  const nothing = (from, more) => {
+    from.focus();
+    for (const key of ['/', 'n', '?']) {
+      assert.equal(press(key, more), 0, key);
+      assert.equal(document.activeElement === from, true, key);
+      assert.equal(byId.help.open, false, key);
+    }
+  };
+  const due = byId.items.children[0].children[1];
+  assert.equal(due.type, 'date');
+  for (const field of [byId.add.title, byId.search, byId.password, due]) nothing(field);
+  for (const more of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }, { isComposing: true }]) nothing(byId.theme, more);
+});
+
+test('while the password is asked for, / and n move nowhere and no shortcut shows a problem', async (t) => {
+  const { byId, locked } = await answered(t, 'locked', refused);
+  locked(true);
+  byId.problem.textContent = '';
+  byId.theme.focus();
+  for (const key of ['/', 'n']) {
+    assert.equal(press(key), 0, key);
+    assert.equal(document.activeElement === byId.theme, true, key);
+  }
+  assert.equal(press('?'), 1);
+  assert.equal(press('Escape'), 1);
+  assert.equal(document.activeElement === byId.theme, true);
+  assert.equal(byId.problem.textContent, '');
+});
+
+test('the help panel is a dialog with a name that says what the four keys do', async () => {
+  const html = await readFile(new URL('../public/index.html', import.meta.url), 'utf8');
+  const [, name, panel] = html.match(/<dialog id="help" aria-labelledby="([^"]+)">(.*?)<\/dialog>/s);
+  assert.match(panel, new RegExp(`<h2 id="${name}">[^<]+</h2>`));
+  const keys = [...panel.matchAll(/<dt><kbd>([^<]+)<\/kbd><\/dt>\s*<dd>[^<]+<\/dd>/g)].map(([, key]) => key);
+  assert.deepEqual(keys, ['/', 'n', '?', 'Esc']);
+  assert.match(panel, /<form method="dialog">\s*<button type="submit">Close<\/button>/);
 });
