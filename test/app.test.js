@@ -66,8 +66,8 @@ test('a title looks like text, goes on to the next line instead of being cut, an
   const css = await (await fetch(`${home}/style.css`)).text();
   const [, title] = css.match(/\n\.title \{([^}]*)\}/);
   for (const rule of ['background: transparent', 'text-align: left', 'overflow-wrap: anywhere']) assert.ok(title.includes(`${rule};`), rule);
-  // Only the line under the title may be cut
-  assert.doesNotMatch(css.replace(/\n\.summary \{[^}]*\}/, ''), /text-overflow|line-clamp|white-space|overflow(-[xy])?: *(hidden|clip)/);
+  // Only the line under the title may be cut. With pre-wrap lines still go on below
+  assert.doesNotMatch(css.replace(/\n\.summary \{[^}]*\}/, ''), /text-overflow|line-clamp|white-space(?!: pre-wrap;)|overflow(-[xy])?: *(hidden|clip)/);
   assert.match(css, /\n\.done \.title \{[^}]*text-decoration: line-through;/);
   assert.match(css, /\n\.late \.title,/);
 });
@@ -87,7 +87,20 @@ test('the tags of an open item and the form for a new one get as narrow as the p
   assert.match(css, /\n\.tags \.row \{[^}]*(?<![\w-])flex: 1 1 min-content;/);
 });
 
-test('the module that tells how many tags fit is served', async () => {
+test('a note keeps its line breaks and spaces, and a long address in it goes on to the next line', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  const [, note] = css.match(/\n\.note \{([^}]*)\}/);
+  for (const rule of ['white-space: pre-wrap', 'overflow-wrap: anywhere', 'min-width: 0', 'flex: 1 1 100%']) assert.ok(note.includes(` ${rule};`), rule);
+});
+
+test('the module that finds the addresses in a note is served', async () => {
+  const res = await fetch(`${home}/links.js`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/javascript/);
+  assert.match(await res.text(), /export function pieces/);
+});
+
+test('the module that tells how many tags fit is served',async () => {
   const res = await fetch(`${home}/fit.js`);
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /text\/javascript/);
@@ -1150,7 +1163,7 @@ test('no password is repeated in an answer or in the log', async (t) => {
 
 test('the page itself opens without the cookie', async (t) => {
   const { ask } = await locked(t);
-  for (const path of ['/', '/page.js', '/left.js', '/search.js', '/keys.js', '/fit.js', '/style.css']) assert.equal((await ask('GET', path)).status, 200, path);
+  for (const path of ['/', '/page.js', '/left.js', '/search.js', '/keys.js', '/fit.js', '/links.js', '/style.css']) assert.equal((await ask('GET', path)).status, 200, path);
 });
 
 test('with a password no tag is put on or taken off without the cookie', async (t) => {

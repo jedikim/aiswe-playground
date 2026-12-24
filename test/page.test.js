@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { mock, test } from 'node:test';
 import { setTimeout as later, setImmediate as settled } from 'node:timers/promises';
 import { add, change, listed, remove } from '../src/list.js';
@@ -1478,7 +1478,117 @@ test('the focus stays on the field of the open item that was changed', async (t)
   }
 });
 
-test('the focus stays on the due date when that moves the item to another place', async (t) => {
+const PAGE_A = 'http://localhost:3000/a';
+const PAGE_B = 'https://localhost:3000/b_(c)';
+const withNote = (title, note, ...more) => ({ ...item(title, ...more), note });
+/** The place of the note in an open item, or undefined when there is none */
+const noteIn = (li) => li.children.find((e) => e.className === 'note');
+const linksIn = (li) => inside(li).filter((e) => e.tagName === 'A');
+
+test('an open item shows its note as it was written, right under the title, and without a note there is no place for one', async (t) => {
+  const note = '  Oat\n\n\n  rye,  "wheat" 😀\r\n\t끝\n';
+  const page = await withTags(t, item('Milk'), withNote('Bread', note));
+  const li = page.open('Bread');
+  assert.equal(li.children[1] === noteIn(li), true);
+  assert.equal(noteIn(li).children.map((e) => e.textContent).join(''), note);
+  assert.equal(summary(li), undefined);
+  assert.equal(noteIn(page.open('Milk')), undefined);
+  assert.equal(page.li('Milk').children.length, 5);
+});
+
+test('the addresses in a note are links that open in a new tab, which cannot reach this one', async (t) => {
+  const page = await withTags(t, withNote('Milk', `See ${PAGE_A}.\n(${PAGE_B}), ${PAGE_A}`));
+  const li = page.open('Milk');
+  assert.deepEqual(noteIn(li).children.map((e) => [e.tagName, e.textContent]), [
+    ['SPAN', 'See '],
+    ['A', PAGE_A],
+    ['SPAN', '.\n('],
+    ['A', PAGE_B],
+    ['SPAN', '), '],
+    ['A', PAGE_A],
+  ]);
+  for (const link of linksIn(li)) {
+    assert.deepEqual([link.href, link.target], [link.textContent, '_blank']);
+    assert.ok(link.rel.split(' ').includes('noopener'));
+  }
+});
+
+test('other addresses and HTML in a note are the text they are, and no page code makes HTML of text', async (t) => {
+  const notes = ['javascript:alert(1)', 'data:text/html,<script>alert(1)</script>', '<b>x</b><img src=x onerror=alert(1)>'];
+  const page = await withTags(t, ...notes.map((note, n) => withNote(`Item ${n}`, note)));
+  notes.forEach((note, n) => {
+    const li = page.open(`Item ${n}`);
+    assert.deepEqual(noteIn(li).children.map((e) => [e.tagName, e.textContent]), [['SPAN', note]]);
+    assert.deepEqual(linksIn(li), []);
+  });
+  const folder = new URL('../public/', import.meta.url);
+  const files = (await readdir(folder)).filter((name) => name.endsWith('.js'));
+  assert.ok(files.includes('page.js'));
+  for (const name of files) assert.doesNotMatch(await readFile(new URL(name, folder), 'utf8'), /innerHTML|outerHTML|insertAdjacentHTML/, name);
+});
+
+test('a closed item says that it has a note, after the date and the repeat and before the tags, and does not show the note', async (t) => {
+  const page = await withTags(t, { ...FULL, note: 'Secret' }, withNote('Milk', 'Secret'), item('Desk', ['home']));
+  assert.deepEqual(summary(page.li('Report')), ['Dec 31, 9999', 'Monthly', 'Note', ...FULL.tags]);
+  assert.deepEqual(summary(page.li('Milk')), ['Note']);
+  assert.deepEqual(summary(page.li('Desk')), ['home']);
+  for (const name of page.titles()) {
+    for (const e of inside(page.li(name))) {
+      assert.equal('aria-hidden' in e.attributes, false);
+      assert.doesNotMatch([e.textContent, ...Object.values(e.attributes)].join(), /Secret/);
+    }
+  }
+});
+
+test('the mark of a note stays when there is no room for the tags', async (t) => {
+  const resize = lay(t, 390);
+  const page = await withTags(t, { ...LONG, note: 'Oat' });
+  // The date, the repeat and the mark take 260 with what is between, a tag 50 and the count 30
+  assert.deepEqual(summary(page.li('Report')), [...SET, 'Note', 'tag0', 'tag1', '+8']);
+  resize(100);
+  assert.deepEqual(summary(page.li('Report')), [...SET, 'Note', '+10']);
+});
+
+test('the trash does not show the note of an item', async (t) => {
+  const { byId, answers } = await answered(t, 'trashednote', json(200, []));
+  answers.push(json(200, [{ ...MILK, note: 'Secret', gone: '2027-01-23T12:00:00.000Z' }]));
+  byId.trash.on.click();
+  await settled();
+  assert.equal(byId.deleted.children.length, 1);
+  assert.doesNotMatch(inside(byId.deleted).map((e) => e.textContent).join(), /Secret|Note/);
+});
+
+test('typing in the search field also finds what is only in a note', async (t) => {
+  const page = await withTags(t, item('Milk'), withNote('Bread', 'Ask for RYE'), item('Rye'));
+  page.type('rye');
+  assert.deepEqual(page.titles(), ['Bread', 'Rye']);
+  page.type('ASK');
+  assert.deepEqual(page.titles(), ['Bread']);
+  assert.deepEqual(page.asked, []);
+});
+
+test('the focus stays on the same link of a note when the answer to something else comes, also when the note has changed', async (t) => {
+  const page = await withTags(t, item('Milk'), withNote('Report', `${PAGE_A} ${PAGE_B} ${PAGE_A}`));
+  const tick = async () => {
+    box(page.li('Milk')).on.change();
+    await settled();
+  };
+  page.open('Report');
+  for (const at of [0, 1, 2]) {
+    const old = linksIn(page.li('Report'))[at];
+    old.focus();
+    await tick();
+    assert.equal(linksIn(page.li('Report'))[at] === old, false);
+    focused(linksIn(page.li('Report'))[at], String(at));
+  }
+  linksIn(page.li('Report'))[1].focus();
+  // Somebody else puts another address before it
+  await fetch('/api/items/Report', { method: 'PATCH', body: JSON.stringify({ note: `${PAGE_A}2 ${PAGE_A} ${PAGE_B}` }) });
+  await tick();
+  focused(linksIn(page.li('Report'))[2]);
+});
+
+test('the focus stays on the due date when that moves the item to another place',async (t) => {
   const page = await withTags(t, item('Milk', null, '9999-01-02'), item('Report', null, '9999-01-01'));
   page.sort(true);
   assert.deepEqual(page.titles(), ['Report', 'Milk']);
@@ -2001,13 +2111,13 @@ test('after a refusal the item stays open and the focus stays on the field', asy
 });
 
 /** Everything in the open item that can have the focus */
-const stops = (li) => inside(li).filter((e) => ['INPUT', 'SELECT', 'BUTTON'].includes(e.tagName));
+const stops = (li) => inside(li).filter((e) => ['INPUT', 'SELECT', 'BUTTON', 'A'].includes(e.tagName));
 
 test('Esc closes the open item from anywhere in it, and the focus is on its title', async (t) => {
-  const page = await withTags(t, item('Milk'), item('Report', ['work']));
+  const page = await withTags(t, item('Milk'), { ...item('Report', ['work']), note: `${PAGE_A} and ${PAGE_B}` });
   const all = stops(page.open('Report')).length;
-  // Checkbox, title, due date, repeat, Delete, the tag, the new tag and its button
-  assert.equal(all, 8);
+  // Checkbox, title, the two links in the note, due date, repeat, Delete, the tag, the new tag and its button
+  assert.equal(all, 10);
   for (let at = 0; at < all; at++) {
     const from = stops(page.open('Report'))[at];
     const name = `${from.tagName} ${at}`;

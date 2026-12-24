@@ -2,6 +2,7 @@ import { byDue, late, today, written } from './due.js';
 import { fits } from './fit.js';
 import { action } from './keys.js';
 import { left } from './left.js';
+import { pieces } from './links.js';
 import { search } from './search.js';
 import { tagged, used } from './tags.js';
 import { current, other } from './theme.js';
@@ -208,8 +209,31 @@ function dueOf(item) {
   return field;
 }
 
-/** The fields and the button that change an item, which only the open one has */
+/** The note of an item as text, with links for the addresses in it */
+function noteOf(item) {
+  const all = document.createElement('div');
+  const hrefs = [];
+  all.className = 'note';
+  for (const { text, href } of pieces(item.note)) {
+    const one = document.createElement(href ? 'a' : 'span');
+    one.textContent = text;
+    if (href) {
+      one.href = href;
+      one.target = '_blank';
+      one.rel = 'noopener';
+      // By its address, so that it is still the same link when the text around it changes. The same address can be in a note more than once
+      part(item, `link ${hrefs.filter((h) => h === href).length} ${href}`, one);
+      hrefs.push(href);
+    }
+    all.append(one);
+  }
+  return all;
+}
+
+/** What only the open item has: its note, when there is one, and the fields and the button that change it */
 function fieldsOf(item) {
+  // First, because `parts` has the order of the page
+  const note = item.note ? [noteOf(item)] : [];
   const due = dueOf(item);
   const remove = document.createElement('button');
   remove.type = 'button';
@@ -220,7 +244,7 @@ function fieldsOf(item) {
     move('DELETE', `/api/items/${item.id}`);
   });
   part(item, 'remove', remove);
-  return [due, repeatOf(item), remove, tagsOf(item)];
+  return [...note, due, repeatOf(item), remove, tagsOf(item)];
 }
 
 function row(item) {
@@ -266,7 +290,7 @@ function row(item) {
         one.textContent = text;
         return one;
       });
-    summary.append(...texts([item.due && written(item.due), item.repeat && REPEATS[item.repeat]]));
+    summary.append(...texts([item.due && written(item.due), item.repeat && REPEATS[item.repeat], item.note && 'Note']));
     const tags = texts(item.tags ?? []);
     const more = document.createElement('span');
     more.className = 'more';

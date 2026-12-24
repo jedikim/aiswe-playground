@@ -107,7 +107,7 @@ li {
   text-align: left;
   overflow-wrap: anywhere;
 }
-/* One line, unless the page finds that even without tags it is too narrow. The page takes out the tags that do not fit, and measures them at their full width for it. Smaller than the title, so that on a phone 375px wide there is room for an overdue date, a repeat and the count of the tags */
+/* One line, unless the page finds that even without tags it is too narrow. The page takes out the tags that do not fit, and measures them at their full width for it. Smaller than the title, so that on a phone 375px wide there is room for an overdue date, a repeat, the mark of a note and the count of the tags */
 .summary {
   display: flex;
   grid-column: 2;
@@ -131,6 +131,13 @@ li {
 }
 li span {
   overflow-wrap: anywhere;
+}
+/* As it was written, with its line breaks and spaces */
+.note {
+  flex: 1 1 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 li [type='checkbox'] {
   flex: none;
@@ -226,7 +233,8 @@ li button {
   flex-wrap: wrap;
   gap: 0.5rem 1.5rem;
 }
-#export a {
+#export a,
+.note a {
   color: var(--leaf);
 }
 #deleted span:first-child {
