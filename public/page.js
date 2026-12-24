@@ -73,16 +73,26 @@ async function call(method, path, body) {
 function keep(got) {
   items = got;
   seen = true;
-  save();
+  wanted = false;
+  save(got);
 }
 
-/** Writes the list to the device, unless the same is there already */
-function save() {
-  const text = JSON.stringify(items);
+/** Writes a list to the device, unless the same is there already */
+function save(list) {
+  const text = JSON.stringify(list);
   try {
     if (text !== localStorage.getItem('list')) localStorage.setItem('list', text);
   } catch {
     // Then the page has no list, or an older one, when it is opened without the server
+  }
+}
+
+/** The list on the device, or null when there is none to show */
+function stored() {
+  try {
+    return JSON.parse(localStorage.getItem('list'));
+  } catch {
+    return null;
   }
 }
 
@@ -445,7 +455,9 @@ let listless = false;
 /** Says what went wrong with a request, or '' for nothing. An earlier one can end last, and then the reason of the later one stays. `list` is whether it was a request for the list */
 function tell(mine, problem, list = false) {
   if (mine < refused) return;
-  // The page can ask for the list again and again, and a screen reader would read the same each time
+  // The page asks for the list by itself, and nobody may have read yet why a change was not made
+  if (list && refused && !listless) return;
+  // It can ask again and again, and a screen reader would read the same each time
   const same = list && listless && at('problem').textContent === problem;
   refused = problem ? mine : 0;
   listless = list;
@@ -459,14 +471,17 @@ function notice() {
   at('offline').textContent = offline ? `You are offline: the server cannot be reached.${at('list').hidden ? '' : ` ${list}`}` : '';
 }
 
-/** What asks for the list again, while offline or while changes wait */
+/** Whether the page asks for the list until it comes. That begins when a request is refused while changes wait: they are sent when the list comes. It goes on when they are over without having brought the list */
+let wanted = false;
+/** What asks for the list again, while offline or while it is wanted */
 let timer;
+const askLater = () => (timer = setTimeout(() => run('GET'), AGAIN));
 
 /** Takes note of whether the server was reached with the request that has this number, and answers whether that is new. While it is not, the page says so, has the list as last seen, switches off what needs the server, and asks for the list again and again */
 function reached(on, mine) {
   clearTimeout(timer);
   if (!on) {
-    timer = setTimeout(() => run('GET'), AGAIN);
+    askLater();
     // A later one can still be on its way, and what it brings counts
     read = Math.max(read, mine);
   }
@@ -474,14 +489,10 @@ function reached(on, mine) {
   offline = !on;
   if (offline) {
     unfold(false);
-    try {
-      const kept = seen ? null : localStorage.getItem('list');
-      if (kept) {
-        items = JSON.parse(kept);
-        seen = true;
-      }
-    } catch {
-      // Then there is no list to show
+    const kept = seen ? null : stored();
+    if (kept) {
+      items = kept;
+      seen = true;
     }
   }
   notice();
@@ -499,18 +510,19 @@ function reached(on, mine) {
 
 /** Shows what went wrong with a request, and asks for the password when the server wants it. `list` is whether it was a request for the list */
 function failed(mine, e, list) {
-  if (e.message) tell(mine, e.message, list);
+  const locks = e.status === 401;
+  if (e.message) tell(mine, e.message, list && !locks);
+  wanted ||= unsent().length > 0;
   const news = reached(!e.unreached, mine);
   if (news) showAll();
-  if (e.status === 401) {
+  if (locks) {
     lock(true);
     at('password').focus();
   } else if (news && !offline) {
     // The server is back, but this answer did not bring the list
     run('GET');
-  } else if (!offline && unsent().length) {
-    // They are sent when the list comes, and nobody else may ask for it
-    timer = setTimeout(() => run('GET'), AGAIN);
+  } else if (!offline && wanted) {
+    askLater();
   }
 }
 
@@ -554,11 +566,13 @@ function showAll() {
   at('waiting').textContent = counted(waits);
 }
 
-/** Shows the list after a request that went well, and sends what waits. When the request was sent before the page went offline, the page stays so and asks again */
+/** Shows the list after a request that went well or a waiting change that was refused, and sends what waits. When the request was sent before the page went offline, the page stays so and asks again */
 function accepted(mine) {
   reached(!offline || mine >= read, mine);
   showAll();
-  if (!offline) send();
+  if (offline) return;
+  send();
+  if (wanted) askLater();
 }
 
 /** Keeps a change on the device until the server has answered it, and then shows it, or says why it was not made. Answers whether it is kept */
@@ -621,6 +635,9 @@ async function deliverTo(key) {
   }
 }
 
+/** The ids of the items that waiting changes found deleted, each with the number of the last request that was sent by then. The answers to the requests up to that one can still have the item */
+const missing = new Map();
+
 /** Sends one waiting change, and takes it off the device when the server has answered. Throws when it has not */
 async function deliver(one) {
   const mine = ++sent;
@@ -635,14 +652,19 @@ async function deliver(one) {
       throw e;
     }
     const gone = e.status === 404;
-    // Somebody else has deleted the item. This can be the last change, and then no newer list comes
-    if (gone && seen) keep(items.filter((i) => i.id !== one.id));
+    if (gone) {
+      // Somebody else has deleted the item. This can be the last change, and then no newer list comes
+      missing.set(one.id, sent);
+      const rest = (seen ? items : stored())?.filter((i) => i.id !== one.id);
+      if (seen) items = rest;
+      if (rest) save(rest);
+    }
     // Gone is what the person wanted a deleted one to be
     if (!gone || one.kind !== 'delete') tell(mine, e.message);
   }
   drop(localStorage, one.key);
   // On a full device there can be room for the list only now. Where there is room keep() has written it before the drop, so that nothing is lost when the page is closed in between
-  if (seen) save();
+  if (seen) save(items);
   accepted(mine);
 }
 
@@ -658,10 +680,11 @@ async function run(method, path = '/api/items', body, until, unanswered) {
     if (outdated()) return true;
     if (method === 'GET') read = mine;
     else changes++;
-    keep(got);
+    // A change has its answer after that of the one before it, but a request for the list can have been on its way
+    keep(method === 'GET' ? got.filter((i) => !(missing.get(i.id) >= mine)) : got);
     if (until) await until;
     accepted(mine);
-    // The page also asks for the list by itself, and nobody may have read yet why a change was not made. Why the list did not come is over now
+    // Why a change was not made stays, since nobody may have read it yet. Why the list did not come is over now
     if (method !== 'GET' || listless) tell(mine, '');
     return true;
   } catch (e) {

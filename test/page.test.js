@@ -3247,18 +3247,100 @@ test('while the server refuses the list, a change that cannot wait is sent after
   assert.deepEqual([listed(it.server.items).map((i) => [i.done, i.due]), it.kept(), it.byId.waiting.textContent], [[[true, '9999-01-01']], [], '']);
 });
 
-test('a refusal does not store an empty list in the place of one that the page has not got yet', async (t) => {
+test('while the page has not got the list, an item that a waiting change finds deleted goes from the one on the device, and nothing else does', async (t) => {
   const it = onTheWay(t, item('Milk'), item('Bread'));
   await it.open();
   await it.lose();
   it.tick('Milk');
-  const before = it.stored.list;
   it.net = (path, options) => (options.method === 'PATCH' ? json(404, { error: 'That item is gone.' }) : json(500, { error: 'Something went wrong.' }))();
   await it.open();
   await it.add('Tea');
   await settled();
-  assert.deepEqual([it.sent.map((s) => s.method), it.kept(), it.stored.list, it.byId.empty.hidden], [['PATCH', 'POST'], [], before, true]);
+  assert.deepEqual([it.sent.map((s) => s.method), it.kept(), kept().map((i) => i.title), it.byId.empty.hidden], [['PATCH', 'POST'], [], ['Bread'], true]);
+  await it.lose();
+  assert.deepEqual([it.rows(), it.byId.offline.textContent], [[['Bread', false]], NOTICE]);
 });
+
+/** Lets the server answer these requests for the list, one after the other, and every later one: at once, only when `next` is called ('later'), or with an error, at once ('no') or then ('no, later'). The list is the one from when it was asked for */
+function listing(it, ...answers) {
+  const held = [];
+  const net = async (path, options) => {
+    if (options.method !== 'GET') return it.server.answer(path, options);
+    net.asked++;
+    const how = answers.shift() ?? '';
+    const got = how.startsWith('no') ? json(500, { error: 'Something went wrong.' })() : await it.server.answer(path, options);
+    if (how.endsWith('later')) await new Promise((done) => held.push(done));
+    return got;
+  };
+  net.asked = 0;
+  net.next = async () => {
+    held.shift()();
+    await settled();
+  };
+  return net;
+}
+
+for (const [name, act, problem] of [
+  ['delete', (it) => it.remove('Milk'), ''],
+  ['tick', (it) => it.tick('Milk'), 'That item is gone.'],
+]) {
+  test(`an item that a waiting ${name} finds deleted does not come back with a list that was asked for before`, async (t) => {
+    const it = onTheWay(t, item('Milk'), item('Bread'));
+    await it.open();
+    await it.lose();
+    act(it);
+    // The page asks by itself, and the browser hears of a network. Then somebody else deletes the item
+    const net = listing(it, 'later', 'later');
+    await it.back(net);
+    window.on.online();
+    await settled();
+    assert.equal(net.asked, 2);
+    it.server.items = remove(it.server.items, 'Milk', { now: '' });
+    const shows = () => assert.deepEqual([it.rows(), it.says(), it.kept(), kept().map((i) => i.title)], [[['Bread', false]], ['1 item left', '', problem], [], ['Bread']]);
+    await net.next();
+    assert.equal(it.sent.length, 1);
+    shows();
+    await net.next();
+    shows();
+
+    // Somebody puts it back, and the page asks after that
+    it.server.items = [item('Milk'), item('Bread')];
+    window.on.offline();
+    await settled();
+    assert.deepEqual(names(it.byId), ['Milk', 'Bread']);
+  });
+}
+
+for (const [kind, answers, asked] of [
+  ['is on its way', ['no', 'later'], 2],
+  ['is on its way and is refused', ['no', 'no, later'], 3],
+  ['was refused again', ['no', 'no'], 3],
+  ['was refused again, and is once more after them', ['no', 'no', 'no'], 4],
+]) {
+  test(`the list of the server still comes when the last waiting changes find their item deleted while the request for it ${kind}`, async (t) => {
+    const it = onTheWay(t, item('Milk'), item('Bread'));
+    await it.open();
+    await it.lose();
+    it.tick('Milk');
+    it.server.items = add(remove(it.server.items, 'Milk', { now: '' }), { id: 'tea', title: 'Tea' }, { now: '' });
+    // The page has only what is on the device
+    await it.open();
+    const net = listing(it, ...answers);
+    await it.back(net);
+    assert.deepEqual([net.asked, it.sent, it.says().slice(1), it.byId.offline.textContent], [2, [], ['1 change waiting', 'Something went wrong.'], '']);
+    // The person makes one more, and that is why they are sent
+    it.tick('Milk', false);
+    await settled();
+    assert.deepEqual([it.sent.length, it.rows(), it.says().slice(1)], [2, [['Bread', false]], ['', 'That item is gone.']]);
+    if (kind.includes('on its way')) await net.next();
+    await it.pass(6000);
+    assert.deepEqual([it.rows(), it.byId.offline.textContent, kept().map((i) => i.title)], [[['Bread', false], ['Tea', false]], '', ['Bread', 'Tea']]);
+    // Nobody may have read this yet
+    assert.deepEqual(it.says(), ['2 items left', '', 'That item is gone.']);
+    await it.pass(30_000);
+    assert.equal(net.asked, asked);
+  });
+}
 
 for (const [kind, room, steps] of [
   ['a full device, as soon as that has made room', 0, ['no room', 'drop', 'list']],
