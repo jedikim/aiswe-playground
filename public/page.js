@@ -101,10 +101,18 @@ function failed(e) {
   }
 }
 
-/** Shows the list the server answered with, or what went wrong */
+/** How many changes the server has accepted */
+let changes = 0;
+
+/** Shows the list the server answered with, or what went wrong. A list asked for before an accepted change is out of date, so nothing is done with it */
 async function run(method, path = '/api/items', body) {
+  const before = changes;
+  const outdated = () => method === 'GET' && changes !== before;
   try {
-    items = await call(method, path, body);
+    const got = await call(method, path, body);
+    if (outdated()) return true;
+    if (method !== 'GET') changes++;
+    items = got;
     show();
     at('left').textContent = left(items);
     at('left').hidden = items.length === 0;
@@ -112,29 +120,35 @@ async function run(method, path = '/api/items', body) {
     at('problem').textContent = '';
     return true;
   } catch (e) {
+    if (outdated()) return true;
     failed(e);
     return false;
   }
 }
 
+/** Goes up when the trash is asked for, opened or closed, so an answer from before that can be told apart */
+let turn = 0;
+
 /** Opens or closes the trash, with nothing in it until the server has answered */
 function unfold(on) {
+  turn++;
   at('bin').hidden = !on;
   at('trash').setAttribute('aria-expanded', String(on));
   at('deleted').replaceChildren();
   at('none').hidden = true;
 }
 
-/** Fills the open trash. When that goes wrong it closes, so it never shows what is no longer true */
+/** Fills the open trash, unless it was closed or asked for again in the meantime. When it goes wrong the trash closes, so it never shows what is no longer true */
 async function fill() {
+  const mine = ++turn;
   try {
     const found = await call('GET', '/api/trash');
-    // It may have been closed while the server was answering
-    if (at('bin').hidden) return;
+    if (mine !== turn) return;
     at('deleted').replaceChildren(...found.map(trashed));
     at('none').hidden = found.length > 0;
     at('problem').textContent = '';
   } catch (e) {
+    if (mine !== turn) return;
     unfold(false);
     failed(e);
   }

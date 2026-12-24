@@ -493,6 +493,55 @@ test('a trash that is closed before the server answers stays closed and empty', 
   assert.deepEqual(trashed(), []);
 });
 
+test('restoring into an empty list shows the item and what is left', async (t) => {
+  const { byId, press, toggle, listed } = await withTrash(t, 'first');
+  assert.deepEqual([byId.left.hidden, byId.empty.hidden], [true, false]);
+  await toggle(json(200, [inTrash(MILK)]));
+  await press(byId.deleted.children[0].children[2], json(200, [MILK]), json(200, []));
+  assert.deepEqual(listed(), ['Milk']);
+  assert.equal(byId.left.textContent, '1 item left');
+  assert.deepEqual([byId.left.hidden, byId.empty.hidden], [false, true]);
+});
+
+// What the server answers to a request that is overtaken by a later one
+const overtaken = { list: json(200, []), error: json(500, { error: 'Something went wrong.' }), password: refused };
+
+for (const [kind, old] of Object.entries(overtaken)) {
+  test(`an older answer about the trash does not replace a newer one: ${kind}`, async (t) => {
+    const { byId, answers, press, trashed, open } = await withTrash(t, `trash-${kind}`, MILK);
+    const slow = Promise.withResolvers();
+    answers.push(() => slow.promise);
+    byId.trash.on.click();
+    await press(byId.items.children[0].children[2], json(200, []), json(200, [inTrash(MILK)]));
+    assert.deepEqual(trashed(), ['Milk']);
+
+    slow.resolve(old());
+    await settled();
+    assert.deepEqual(trashed(), ['Milk']);
+    assert.equal(byId.none.hidden, true);
+    assert.deepEqual(open(), [true, 'true']);
+    assert.equal(byId.problem.textContent, '');
+  });
+
+  test(`the first answer with the list does not undo a restore that came before it: ${kind}`, async (t) => {
+    const slow = Promise.withResolvers();
+    const { byId, answers } = await answered(t, `list-${kind}`, () => slow.promise);
+    answers.push(json(200, [inTrash(MILK)]), json(200, [MILK]), json(200, []));
+    byId.trash.on.click();
+    await settled();
+    byId.deleted.children[0].children[2].on.click();
+    await settled();
+
+    slow.resolve(old());
+    await settled();
+    assert.equal(answers.length, 0);
+    assert.equal(byId.items.children.length, 1);
+    assert.equal(byId.left.textContent, '1 item left');
+    assert.deepEqual([byId.left.hidden, byId.empty.hidden, byId.bin.hidden], [false, true, false]);
+    assert.equal(byId.problem.textContent, '');
+  });
+}
+
 let opened = 0;
 /** Opens the page as a fresh copy of the module */
 async function open(t, stored, dark) {
