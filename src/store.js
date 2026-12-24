@@ -8,7 +8,8 @@ const TABLE = `CREATE TABLE IF NOT EXISTS items (
   title TEXT NOT NULL,
   done INTEGER NOT NULL,
   created TEXT NOT NULL,
-  due TEXT
+  due TEXT,
+  tags TEXT
 )`;
 
 // SQLite text is UTF-8, which has no place for half of a surrogate pair. A title with one is kept as its UTF-16 bytes
@@ -16,16 +17,24 @@ const kept = (title) => (title.isWellFormed() ? title : Buffer.from(title, 'utf1
 // Read as bytes, because node:sqlite in Node 22 ends a text at the first NUL
 const text = (type, bytes) => Buffer.from(bytes).toString(type === 'text' ? 'utf8' : 'utf16le');
 
+// Tags are kept as JSON, which escapes a NUL and half of a surrogate pair, so they need no bytes as a title does
 const all = (db) =>
   db
-    .prepare('SELECT id, typeof(title) AS type, CAST(title AS BLOB) AS bytes, done, created, due FROM items ORDER BY position')
+    .prepare('SELECT id, typeof(title) AS type, CAST(title AS BLOB) AS bytes, done, created, due, tags FROM items ORDER BY position')
     .all()
-    .map(({ id, type, bytes, done, created, due }) => ({ id, title: text(type, bytes), done: done === 1, created, ...(due === null ? {} : { due }) }));
+    .map(({ id, type, bytes, done, created, due, tags }) => ({
+      id,
+      title: text(type, bytes),
+      done: done === 1,
+      created,
+      ...(due === null ? {} : { due }),
+      ...(tags === null ? {} : { tags: JSON.parse(tags) }),
+    }));
 
 function write(db, items) {
   db.exec('DELETE FROM items');
-  const insert = db.prepare('INSERT INTO items (position, id, title, done, created, due) VALUES (?, ?, ?, ?, ?, ?)');
-  items.forEach((i, n) => insert.run(n, i.id, kept(i.title), i.done ? 1 : 0, i.created, i.due ?? null));
+  const insert = db.prepare('INSERT INTO items (position, id, title, done, created, due, tags) VALUES (?, ?, ?, ?, ?, ?, ?)');
+  items.forEach((i, n) => insert.run(n, i.id, kept(i.title), i.done ? 1 : 0, i.created, i.due ?? null, i.tags?.length ? JSON.stringify(i.tags) : null));
 }
 
 /** All of the work is kept, or nothing of it */
@@ -64,12 +73,21 @@ function takeOver(db, file) {
   db.exec('PRAGMA user_version = 1');
 }
 
+/** Gives a table made before there were tags a place for them, which CREATE TABLE IF NOT EXISTS does not */
+function addTags(db) {
+  if (db.prepare('PRAGMA table_info(items)').all().some(({ name }) => name === 'tags')) return;
+  db.exec('ALTER TABLE items ADD COLUMN tags TEXT');
+}
+
 function connect(file) {
   mkdirSync(dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
   try {
     db.exec(TABLE);
-    transaction(db, () => takeOver(db, file));
+    transaction(db, () => {
+      addTags(db);
+      takeOver(db, file);
+    });
     return db;
   } catch (e) {
     db.close();
