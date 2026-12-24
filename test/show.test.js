@@ -95,6 +95,9 @@ test('without a file it says so, and makes neither the file nor its folder', asy
     assert.equal(await list(file), `There is no list yet: ${file} does not exist.\n`);
     assert.deepEqual(await readdir(folder), []);
   }
+  // The path is printed like a title: on one line and without control characters
+  assert.equal(await list(join(folder, 'missing\nfile\x1b[31m')), `There is no list yet: ${join(folder, 'missing file\ufffd[31m')} does not exist.\n`);
+  assert.deepEqual(await readdir(folder), []);
 });
 
 test('says so when there is nothing to show', async (t) => {
