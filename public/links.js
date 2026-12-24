@@ -2,7 +2,9 @@
 export function pieces(text) {
   const found = [];
   let done = 0;
-  for (const { 0: match, 1: scheme, index } of text.matchAll(/(https?:\/\/)[^\s"<>]+/gi)) {
+  // Any scheme is matched as a whole, so that the end of another one, such as xhttp, is not taken for http
+  for (const { 0: match, 1: scheme, index } of text.matchAll(/([a-z][a-z0-9+.-]*:\/\/)[^\s"<>]+/gi)) {
+    if (!/^https?:/i.test(scheme)) continue;
     // The end is after the last character that is not one of those
     let end = 0;
     let open = 0;

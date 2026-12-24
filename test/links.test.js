@@ -30,6 +30,16 @@ test('only http and https make an address, in small or capital letters', () => {
   for (const text of ['javascript:alert(1)', 'data:text/html,x', 'ftp://localhost/a', 'mailto:a@localhost', 'www.example.com', 'http:/localhost', 'http:localhost']) gives(text, [text]);
 });
 
+test('an address with another scheme that ends in http, or with an http address in it, is text as a whole', () => {
+  for (const scheme of ['xhttp', 'git+http', 'a.b-c1https', 'XHTTP']) gives(`${scheme}://localhost:3000/a`, [`${scheme}://localhost:3000/a`]);
+  gives(`xhttp://localhost:3000/${A} ${B}`, [`xhttp://localhost:3000/${A} `, link(B)]);
+  gives(`ftp://localhost/${A}`, [`ftp://localhost/${A}`]);
+});
+
+test('an address right after something that is no scheme is still one', () => {
+  for (const before of ['메모:', '메모', 'see:', '1.', '-', '(', '/']) gives(before + A, [before, link(A)]);
+});
+
 test('a scheme with nothing after it is text', () => {
   for (const text of ['http://', 'https://', 'http:// a', 'http://.', '(https://),', 'http://"a"']) gives(text, [text]);
   gives(`http://. ${A}`, ['http://. ', link(A)]);
