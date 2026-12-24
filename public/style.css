@@ -107,12 +107,23 @@ li {
   text-align: left;
   overflow-wrap: anywhere;
 }
+/* Always one line. The page takes out the tags that do not fit, and measures them at their full width for it */
 .summary {
   display: flex;
   grid-column: 2;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   column-gap: 0.75rem;
+  min-width: 0;
+  overflow: hidden;
   color: var(--quiet);
+  white-space: nowrap;
+}
+.summary > * {
+  flex: none;
+}
+/* Every digit as wide as the others, so that no count is wider than the one that was measured */
+.more {
+  font-variant-numeric: tabular-nums;
 }
 li span {
   overflow-wrap: anywhere;

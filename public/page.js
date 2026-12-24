@@ -1,4 +1,5 @@
 import { byDue, late, today, written } from './due.js';
+import { fits } from './fit.js';
 import { action } from './keys.js';
 import { left } from './left.js';
 import { search } from './search.js';
@@ -15,6 +16,8 @@ let picked = [];
 let opened = null;
 /** What can have the focus in the list, in its order: the element, the id of its item and the name of the part of the item it is */
 let parts = [];
+/** The lines under the titles of closed items that have tags: the line, what always stays in it, all the tags, and the mark that counts the ones that do not fit */
+let lines = [];
 /** How an item can repeat, and what the page calls it */
 const REPEATS = { '': 'No repeat', daily: 'Daily', weekly: 'Weekly', monthly: 'Monthly' };
 const device = matchMedia('(prefers-color-scheme: dark)');
@@ -46,6 +49,8 @@ function lock(on) {
   form.hidden = on;
   at('list').hidden = on;
   if (on) unfold(false);
+  // What is hidden has no width, so what was measured in the meantime is wrong
+  else fit();
 }
 
 /** Remembers an element of a row, so that the focus finds its way back when the row is made again */
@@ -250,15 +255,43 @@ function row(item) {
   if (open) {
     li.append(...fieldsOf(item));
   } else {
-    for (const text of [item.due && written(item.due), item.repeat && REPEATS[item.repeat], ...(item.tags ?? [])]) {
-      if (!text) continue;
-      const one = document.createElement('span');
-      one.textContent = text;
-      summary.append(one);
+    const texts = (all) =>
+      all.filter(Boolean).map((text) => {
+        const one = document.createElement('span');
+        one.textContent = text;
+        return one;
+      });
+    summary.append(...texts([item.due && written(item.due), item.repeat && REPEATS[item.repeat]]));
+    const tags = texts(item.tags ?? []);
+    if (tags.length > 0) {
+      const more = document.createElement('span');
+      more.className = 'more';
+      lines.push({ summary, always: [...summary.children], tags, more });
+      summary.append(...tags);
     }
   }
   if (summary.children.length > 0) head.append(summary);
   return li;
+}
+
+/** Leaves only the tags in each line that fit, and counts the others. First everything is put in, then all is measured, and only then is anything taken out: in turns the browser would lay out the page again for every line */
+function fit() {
+  const width = (element) => element.getBoundingClientRect().width;
+  for (const { summary, always, tags, more } of lines) {
+    // No count is wider than that of all the tags
+    more.textContent = `+${tags.length}`;
+    summary.replaceChildren(...always, ...tags, more);
+  }
+  const counts = lines.map(({ summary, always, tags, more }) => {
+    const gap = parseFloat(getComputedStyle(summary).columnGap);
+    const room = always.reduce((left, one) => left - width(one) - gap, width(summary));
+    return fits(room, tags.map(width), gap, width(more));
+  });
+  lines.forEach(({ summary, always, tags, more }, i) => {
+    const over = tags.length - counts[i];
+    more.textContent = `+${over}`;
+    summary.replaceChildren(...always, ...tags.slice(0, counts[i]), ...(over > 0 ? [more] : []));
+  });
 }
 
 /** An item in the trash, with the day it goes for good */
@@ -310,7 +343,9 @@ function show() {
   // Somebody can be typing a tag when the answer to something else comes
   const typed = partOf(opened, 'new tag')?.element.value;
   parts = [];
+  lines = [];
   at('items').replaceChildren(...(at('sorted').checked ? byDue(found) : found).map(row));
+  fit();
   const field = partOf(opened, 'new tag')?.element;
   if (typed && field) field.value = typed;
   if (from) refocus(from, old);
@@ -433,6 +468,7 @@ function paint() {
   at('theme').textContent = other(current(chosen, device.matches)) === 'dark' ? 'Dark mode' : 'Light mode';
   document.documentElement.dataset.text = large ? 'large' : 'normal';
   at('text').textContent = large ? 'Normal text' : 'Large text';
+  fit();
 }
 
 form.addEventListener('submit', async (e) => {
@@ -493,5 +529,6 @@ document.addEventListener('keydown', (e) => {
 });
 at('help').addEventListener('close', () => before?.focus());
 device.addEventListener('change', paint);
+window.addEventListener('resize', fit);
 paint();
 run('GET');

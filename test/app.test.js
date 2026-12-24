@@ -66,9 +66,24 @@ test('a title looks like text, goes on to the next line instead of being cut, an
   const css = await (await fetch(`${home}/style.css`)).text();
   const [, title] = css.match(/\n\.title \{([^}]*)\}/);
   for (const rule of ['background: transparent', 'text-align: left', 'overflow-wrap: anywhere']) assert.ok(title.includes(`${rule};`), rule);
-  assert.doesNotMatch(css, /text-overflow|line-clamp|white-space|overflow(-[xy])?: *(hidden|clip)/);
+  // Only the line under the title may be cut
+  assert.doesNotMatch(css.replace(/\n\.summary \{[^}]*\}/, ''), /text-overflow|line-clamp|white-space|overflow(-[xy])?: *(hidden|clip)/);
   assert.match(css, /\n\.done \.title \{[^}]*text-decoration: line-through;/);
   assert.match(css, /\n\.late \.title,/);
+});
+
+test('the line under the title is always one line that hides what does not fit, and nothing in it gets narrower', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  const [, line] = css.match(/\n\.summary \{([^}]*)\}/);
+  for (const rule of ['flex-wrap: nowrap', 'white-space: nowrap', 'overflow: hidden', 'min-width: 0']) assert.ok(line.includes(` ${rule};`), rule);
+  assert.match(css, /\n\.summary > \* \{\s*flex: none;\s*\}/);
+});
+
+test('the module that tells how many tags fit is served', async () => {
+  const res = await fetch(`${home}/fit.js`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/javascript/);
+  assert.match(await res.text(), /export function fits/);
 });
 
 test('the search field has a label and comes after the form and before the list, and its module is served', async () => {
@@ -680,7 +695,7 @@ test('no password is repeated in an answer or in the log', async (t) => {
 
 test('the page itself opens without the cookie', async (t) => {
   const { ask } = await locked(t);
-  for (const path of ['/', '/page.js', '/left.js', '/search.js', '/keys.js', '/style.css']) assert.equal((await ask('GET', path)).status, 200, path);
+  for (const path of ['/', '/page.js', '/left.js', '/search.js', '/keys.js', '/fit.js', '/style.css']) assert.equal((await ask('GET', path)).status, 200, path);
 });
 
 test('with a password no tag is put on or taken off without the cookie', async (t) => {

@@ -4,8 +4,17 @@ import { mock, test } from 'node:test';
 import { setTimeout as later, setImmediate as settled } from 'node:timers/promises';
 import { add, change, listed, remove } from '../src/list.js';
 
+/** How wide an element is. Only the tests about the width set it, for the others everything fits */
+let widthOf = () => 0;
+/** What is between two elements in a line */
+let gap = 0;
+globalThis.getComputedStyle = () => ({ columnGap: `${gap}px` });
+
 // Just enough of a browser to run public/page.js
 const element = () => ({
+  getBoundingClientRect() {
+    return { width: widthOf(this) };
+  },
   children: [],
   attributes: {},
   on: {},
@@ -118,6 +127,7 @@ const browser = (stored = {}, dark = false) => {
   const localStorage = { getItem: (key) => stored[key] ?? null, setItem: (key, value) => (stored[key] = value) };
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, writable: true, value: localStorage });
   globalThis.matchMedia = () => device;
+  globalThis.window = element();
   return device;
 };
 browser();
@@ -947,6 +957,90 @@ test('a closed item has only its checkbox, its title and what is set, in one lin
   ]);
   const { type, attributes } = box(page.li('Milk'));
   assert.deepEqual([type, attributes['aria-label']], ['checkbox', 'Done Milk']);
+});
+
+/** Gives the lines under the titles this width. A letter is 10 wide, 20 in large text, and there is 10 between two texts. What is not on the page, or hidden, has no width */
+function lay(t, line) {
+  gap = 10;
+  widthOf = (e) => {
+    const list = document.getElementById('list');
+    if (list.hidden || !inside(document.getElementById('items')).includes(e)) return 0;
+    if (e.className === 'summary') return line;
+    return e.textContent.length * (document.documentElement.dataset.text === 'large' ? 20 : 10);
+  };
+  t.after(() => {
+    gap = 0;
+    widthOf = () => 0;
+  });
+  return (width) => {
+    line = width;
+    window.on.resize();
+  };
+}
+const TEN = Array.from({ length: 10 }, (_, n) => `tag${n}`);
+const SET = ['Dec 31, 9999', 'Monthly'];
+const LONG = { ...item('Report', TEN, '9999-12-31'), repeat: 'monthly' };
+
+test('a closed item shows the first tags that fit and counts the others, again when the window changes', async (t) => {
+  const resize = lay(t, 390);
+  const page = await withTags(t, LONG, item('Milk'), item('Desk', ['home', 'work']), { ...item('Rent', TEN, '2000-01-01'), repeat: 'daily' });
+  const shows = (...texts) => assert.deepEqual(summary(page.li('Report')), [...SET, ...texts]);
+  // The date and the repeat take 210 with what is between, a tag 50 and the count 30
+  shows('tag0', 'tag1', 'tag2', '+7');
+  assert.deepEqual(summary(page.li('Desk')), ['home', 'work']);
+  assert.equal(summary(page.li('Milk')), undefined);
+
+  resize(389);
+  shows('tag0', 'tag1', '+8');
+  resize(699);
+  shows(...TEN.slice(0, 9), '+1');
+  resize(700);
+  shows(...TEN);
+  // Only tags make place, also when there is not enough for the rest
+  resize(100);
+  shows('+10');
+  assert.deepEqual(summary(page.li('Rent')), ['Overdue', 'Jan 1, 2000', 'Daily', '+10']);
+  assert.deepEqual(summary(page.li('Desk')), ['home', 'work']);
+  resize(390);
+  shows('tag0', 'tag1', 'tag2', '+7');
+  assert.deepEqual(page.asked, []);
+});
+
+test('an open item shows all its tags without a count, and closed again it counts them', async (t) => {
+  const resize = lay(t, 390);
+  const page = await withTags(t, LONG);
+  assert.deepEqual(page.tags('Report'), TEN);
+  resize(300);
+  assert.deepEqual(page.tags('Report'), TEN);
+  assert.equal(inside(page.li('Report')).some((e) => /^\+\d/.test(e.textContent)), false);
+  title(page.li('Report')).on.click();
+  assert.deepEqual(summary(page.li('Report')), [...SET, 'tag0', '+9']);
+});
+
+test('large text shows fewer tags, and normal text as many as before', async (t) => {
+  lay(t, 600);
+  const page = await withTags(t, LONG);
+  const shows = (count, more) => assert.deepEqual(summary(page.li('Report')), [...SET, ...TEN.slice(0, count), more]);
+  // 600 - 210 = 390 for 50 each and 30
+  shows(7, '+3');
+  page.byId.text.on.click();
+  // 600 - 400 = 200 for 90 each and 60
+  shows(1, '+9');
+  page.byId.text.on.click();
+  shows(7, '+3');
+});
+
+test('the tags are counted again when the list comes back after the password', async (t) => {
+  const resize = lay(t, 390);
+  const { byId, answers, enter } = await answered(t, 'fit', json(200, [LONG]));
+  answers.push(refused);
+  byId.add.on.submit({ preventDefault() {} });
+  await settled();
+  resize(390);
+  // The list itself cannot be read again
+  await enter(json(200, {}), json(500, { error: 'Something went wrong.' }));
+  assert.equal(byId.list.hidden, false);
+  assert.deepEqual(summary(byId.items.children[0]), [...SET, 'tag0', 'tag1', 'tag2', '+7']);
 });
 
 test('a press on the title opens and closes the item, one at a time, and keeps the focus on the title without asking the server', async (t) => {
