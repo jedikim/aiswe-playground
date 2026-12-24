@@ -39,6 +39,24 @@ test('any text in a title or a tag comes back as it was', () => {
   assert.deepEqual(fromCsv(toCsv(items)), items);
 });
 
+// What UTF-8 has no place for, and titles that look like the way it is written
+const HALVES = ['우유 \ud83d', '\udc00', 'a\ud800b, "c"\n\u2028', '"\ud83d"', '"\\ud83d"', '"우유 \\ud83d"', JSON.stringify('"\\ud83d"'), '"\\ud83d', '"\\ud83d\ud83d"'];
+
+test('a title with half of a surrogate pair is written so that UTF-8 keeps it, and one that looks like that comes back too', () => {
+  const items = HALVES.map((title, n) => ({ ...PLAIN, id: `i${n}`, title, tags: [title] }));
+  const text = toCsv(items);
+  assert.ok(text.isWellFormed());
+  assert.deepEqual(fromCsv(text), items);
+});
+
+test('a title is written and read as it is when no half of a surrogate pair is in it', () => {
+  for (const title of ['"quoted"', '"a\\nb"', '"\\ud83e\\udd5b"', '"\\ud83d" twice', '\\ud83d', '"\\uD83D"', '[1]', '7', 'null', '🥛']) {
+    const cell = `"${title.replaceAll('"', '""')}"`;
+    assert.deepEqual(fromCsv(`title\n${cell}\n`), [{ title }]);
+    assert.ok([title, cell].includes(toCsv([{ ...PLAIN, title }]).slice(HEADER.length + 5).split(',false,')[0]), title);
+  }
+});
+
 test('a BOM, the kind of line end and empty lines make no difference', () => {
   const items = [{ title: 'Milk', done: true }, { title: 'Bread', done: false }];
   for (const bom of ['', '\uFEFF']) {

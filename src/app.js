@@ -63,7 +63,7 @@ async function sentFile(req) {
   } catch {
     throw new ListError(400, 'Save the file as UTF-8.');
   }
-  return /^text\/csv *(;|$)/i.test(req.headers['content-type']) ? fromCsv(text) : json(text);
+  return /^text\/csv[ \t]*(;|$)/i.test(req.headers['content-type']) ? fromCsv(text) : json(text);
 }
 
 /** The id for an item whose own is in the trash. Made from that one, so that the same file brings the item only once */
@@ -82,6 +82,7 @@ const token = (req) => new RegExp(`(?:^|; *)${COOKIE}=([^;]*)`).exec(req.headers
  * GET /api/export?format=json or ?format=csv answers with the whole list as a file, without the trash.
  * POST /api/import takes such a file as its body, up to 5 MB and 5,000 items: CSV with the content-type text/csv, else JSON. It adds the items at the end of the list, or none when one is wrong,
  * and answers with { items, added, skipped }: the whole list, how many are new, and how many were there already.
+ * The columns of the CSV are id, title, done, created, due, tags, repeat, repeatDay and repeated. Only title has to be there.
  * With a password they need the cookie that POST /api/login gives for { password }
  */
 export function createApp({ file, password }) {

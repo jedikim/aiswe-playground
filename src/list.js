@@ -2,6 +2,8 @@
 export const LONGEST = 200;
 export const LONGEST_TAG = 30;
 export const MOST_TAGS = 10;
+/** For an id from a file. Node.js refuses a request whose path is too long, and then nobody could change or delete the item */
+export const LONGEST_ID = 200;
 /** How many items one file can bring */
 export const MOST_AT_ONCE = 5000;
 const REPEATS = ['daily', 'weekly', 'monthly'];
@@ -152,6 +154,7 @@ function read(item, now) {
   const next = { title: clean(title), done: flag(done, 'done'), created };
   // The letters that the path /api/items/<id> takes. With others nobody could change or delete the item
   if (id !== undefined && !(typeof id === 'string' && /^[\w-]+$/.test(id))) throw new ListError(400, 'Write the id as text with only A-Z, a-z, 0-9, _ and -.');
+  if (id?.length > LONGEST_ID) throw new ListError(400, `Keep the id to ${LONGEST_ID} characters.`);
   if (id !== undefined) next.id = id;
   if (typeof created !== 'string' || Number.isNaN(Date.parse(created))) throw new ListError(400, 'Write created as a date.');
   if (due !== undefined) next.due = day(due);

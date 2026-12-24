@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { add, addAll, change, expire, listed, ListError, LONGEST, LONGEST_TAG, MOST_AT_ONCE, MOST_TAGS, remove, restore, search, tagged, trash } from '../src/list.js';
+import { add, addAll, change, expire, listed, ListError, LONGEST, LONGEST_ID, LONGEST_TAG, MOST_AT_ONCE, MOST_TAGS, remove, restore, search, tagged, trash } from '../src/list.js';
 
 const made = (id) => ({ id, now: '2026-01-02T03:04:05.000Z' });
 const two = add(add([], { title: 'Milk' }, made('a')), { title: 'Bread' }, made('b'));
@@ -460,6 +460,7 @@ test('with one wrong item nothing of the file is added, and the message says whi
     [{ title, created: 'yesterday' }, 'Write created as a date.'],
     [{ title, created: 1767323045000 }, 'Write created as a date.'],
     [{ title, id: 'a/b' }, id],
+    [{ title, id: 'x'.repeat(LONGEST_ID + 1) }, 'Keep the id to 200 characters.'],
     [{ title, id: '우유' }, id],
     [{ title, id: '' }, id],
     [{ title, id: 'c\n' }, id],

@@ -8,10 +8,27 @@ const BOM = '\uFEFF';
 const quoted = (text) => (/[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text);
 const line = (cells) => `${cells.map(quoted).join(',')}\r\n`;
 
+/**
+ * The cell for a title. UTF-8 has no place for half of a surrogate pair, so a title with one is written as a JSON string, which escapes it.
+ * So is a title that looks like such a string already, or it would be read as another one
+ */
+const titleCell = (title) => (title.isWellFormed() && titleIn(title) === title ? title : JSON.stringify(title));
+
+/** The title in a cell. Only what titleCell would write in just this way is taken for a JSON string, any other cell is the title itself */
+function titleIn(cell) {
+  if (!cell.startsWith('"') || !cell.includes('\\ud')) return cell;
+  try {
+    const title = JSON.parse(cell);
+    return titleCell(title) === cell ? title : cell;
+  } catch {
+    return cell;
+  }
+}
+
 /** The items as CSV, in their order. The tags are one cell with a JSON list, because a tag may hold any separator */
 export function toCsv(items) {
   const rows = items.map((item) => {
-    const cells = { ...item, tags: item.tags?.length ? JSON.stringify(item.tags) : '' };
+    const cells = { ...item, title: titleCell(item.title), tags: item.tags?.length ? JSON.stringify(item.tags) : '' };
     return line(COLUMNS.map((name) => String(cells[name] ?? '')));
   });
   return BOM + line(COLUMNS) + rows.join('');
@@ -72,7 +89,7 @@ function list(cell) {
 // Not Number alone, which also reads spaces and 0x1F
 const number = (cell) => (/^-?\d+(\.\d+)?(e[+-]?\d+)?$/i.test(cell) ? Number(cell) : cell);
 
-const READ = { done: flag, repeated: flag, tags: list, repeatDay: number };
+const READ = { title: titleIn, done: flag, repeated: flag, tags: list, repeatDay: number };
 
 /**
  * The items in CSV, as plain values like those of a JSON file. They are not checked here: a cell that cannot be read stays text,

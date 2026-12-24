@@ -633,6 +633,42 @@ test('titles and tags with commas, quotes, line breaks, Korean and emoji come ba
   for (const { tags } of items) assert.deepEqual(tags, texts);
 });
 
+test('a title with half of a surrogate pair, or that looks like the way a file has it, comes back from both files as it was', async (t) => {
+  const titles = ['우유 \ud83d', '"우유 \\ud83d"', '"\\"우유 \\\\ud83d\\""', '\udc00', '"quoted"', '우유 🥛'];
+  const from = await fresh(t);
+  for (const title of titles) await from.good('POST', '/api/items', { title });
+  const items = await from.list();
+  assert.deepEqual(items.map((i) => i.title), titles);
+  for (const [format, headers] of KINDS) {
+    const to = await fresh(t);
+    await to.good('POST', '/api/import', (await from.file(format)).bytes, headers);
+    assert.deepEqual(await to.list(), items);
+  }
+});
+
+test('a CSV file is known by its content-type, however that is written', async (t) => {
+  for (const type of ['text/csv', 'Text/CSV', 'text/csv;charset=utf-8', 'text/csv ; charset=utf-8', 'text/csv\t; charset=utf-8', 'text/csv \t ;charset=utf-8']) {
+    const { good } = await fresh(t);
+    const { items } = await good('POST', '/api/import', 'title\nMilk\n', { 'content-type': type });
+    assert.deepEqual(items.map((i) => i.title), ['Milk'], type);
+  }
+});
+
+test('an item with the longest id can be changed and deleted, and a longer id is refused', async (t) => {
+  const { ask, good, list } = await fresh(t);
+  const id = 'x'.repeat(200);
+  const { items: kept } = await good('POST', '/api/import', [{ id, title: 'Milk' }]);
+  for (const length of [201, 20_000]) {
+    const refused = { status: 400, body: { error: 'Item 2: Keep the id to 200 characters.' } };
+    const long = 'x'.repeat(length);
+    assert.deepEqual(await ask('POST', '/api/import', [{ title: 'Eggs' }, { id: long, title: 'Bread' }]), refused);
+    assert.deepEqual(await ask('POST', '/api/import', `id,title\n,Eggs\n${long},Bread\n`, CSV), refused);
+    assert.deepEqual(await list(), kept);
+  }
+  assert.equal((await good('PATCH', `/api/items/${id}`, { done: true }))[0].done, true);
+  assert.deepEqual(await good('DELETE', `/api/items/${id}`), []);
+});
+
 test('imported items come after the list, which stays as it was, and a second time they are skipped', async (t) => {
   const from = await fresh(t);
   const items = await mixed(t, from);
