@@ -63,6 +63,40 @@ test('a title comes back exactly as it was, also with half of a surrogate pair',
   assert.deepEqual(await open(file).read(), [...items, eggs]);
 });
 
+test('a note comes back exactly as it was, and an item without one has none', async () => {
+  const file = join(folder, 'notes.db');
+  const notes = ['  one\n\n two\r\n', `"a", 'b' \\n`, '우유 🥛', 'a\0b\0', 'a\ud800b', '\udc00', '우유 \ud83d\0\n'];
+  const items = [bread, ...notes.map((note, n) => ({ ...milk, id: `item-${n}`, note }))];
+  await open(file).update(() => items);
+  assert.deepEqual(await open(file).read(), items);
+  // Read and written once more, as every change does with the whole list
+  await open(file).update((all) => [...all, eggs]);
+  assert.deepEqual(await open(file).read(), [...items, eggs]);
+
+  const { note, ...without } = items[1];
+  await open(file).update(() => [without]);
+  assert.deepEqual(await open(file).read(), [without]);
+});
+
+test('a database from before there were notes keeps its items, and they can have one', async () => {
+  const file = join(folder, 'unnoted.db');
+  const items = [
+    { ...bread, tags: ['shop', '장보기'], repeat: 'monthly', repeatDay: 31, repeated: true },
+    milk,
+    { ...eggs, deleted: '2026-12-24T01:02:03.000Z' },
+  ];
+  const db = new DatabaseSync(file);
+  db.exec('CREATE TABLE items (position INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, title TEXT NOT NULL, done INTEGER NOT NULL, created TEXT NOT NULL, due TEXT, tags TEXT, repeat TEXT, repeatDay INTEGER, repeated INTEGER, deleted TEXT)');
+  const insert = db.prepare('INSERT INTO items (position, id, title, done, created, due, tags, repeat, repeatDay, repeated, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  items.forEach((i, n) => insert.run(n, i.id, i.title, i.done ? 1 : 0, i.created, i.due ?? null, i.tags ? JSON.stringify(i.tags) : null, i.repeat ?? null, i.repeatDay ?? null, i.repeated ? 1 : null, i.deleted ?? null));
+  db.close();
+  for (const time of ['first', 'second']) assert.deepEqual(await open(file).read(), items, time);
+
+  const changed = [{ ...items[0], note: 'one\n\ntwo' }, milk, { ...items[2], note: '메모' }];
+  await open(file).update(() => changed);
+  for (const time of ['first', 'second']) assert.deepEqual(await open(file).read(), changed, time);
+});
+
 test('titles that another program put into the database come back as they are, also after a change', async () => {
   const file = join(folder, 'direct.db');
   const items = ['Milk', '우유 🥛', 'a\0b', 'a\ud800b'].map((title, n) => ({ ...milk, id: `item-${n}`, title }));
