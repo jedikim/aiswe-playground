@@ -41,7 +41,15 @@ test('the line with what is left comes before the list, and its module is served
   assert.match(await res.text(), /export function left/);
 });
 
-test('an item is added, ticked and deleted', async () => {
+test('the search field has a label and comes after the form and before the list, and its module is served', async () => {
+  assert.match(await (await fetch(home)).text(), /<\/form>[^]*<label for="search">Search<\/label>[^]*<input id="search" type="search"[^]*<ul id="items">/);
+  const res = await fetch(`${home}/search.js`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/javascript/);
+  assert.match(await res.text(), /export function search/);
+});
+
+test('an item is added, ticked and deleted',async () => {
   assert.deepEqual(await call('GET', '/api/items'), { status: 200, body: [] });
   const [item] = (await call('POST', '/api/items', { title: 'Milk' })).body;
   assert.equal(item.title, 'Milk');
@@ -55,6 +63,29 @@ test('what cannot be done is answered with a reason', async () => {
   assert.equal((await call('POST', '/api/items', { title: 'x'.repeat(20_000) })).status, 413);
   assert.equal((await call('DELETE', '/api/items/none')).status, 404);
   assert.equal((await call('GET', '/api/other')).status, 404);
+});
+
+test('?q= finds items by title, and only when the list is asked for', async () => {
+  const all = ['Oat milk', 'Bread', 'Milk', '우유 사기', 'Why? Because'];
+  for (const title of all) await call('POST', '/api/items', { title });
+  const titles = ({ status, body }) => {
+    assert.equal(status, 200);
+    return body.map((i) => i.title);
+  };
+  const found = async (query) => titles(await call('GET', `/api/items${query}`));
+  assert.deepEqual(await found('?q=milk'), ['Oat milk', 'Milk']);
+  assert.deepEqual(await found(`?q=${encodeURIComponent('우유 사')}`), ['우유 사기']);
+  assert.deepEqual(await found('?q=oat+milk'), ['Oat milk']);
+  assert.deepEqual(await found('?q=why?'), ['Why? Because']);
+  assert.deepEqual(await found('?q=eggs'), []);
+  for (const query of ['', '?q', '?q=', '?q=%20%20', '?other=milk', '??q=milk']) assert.deepEqual(await found(query), all);
+
+  const [first, ...others] = (await call('POST', '/api/items?q=milk', { title: 'Eggs' })).body;
+  assert.deepEqual([first, ...others].map((i) => i.title), [...all, 'Eggs']);
+  assert.deepEqual(titles(await call('PATCH', `/api/items/${first.id}?q=bread`, { done: true })), [...all, 'Eggs']);
+  assert.deepEqual(titles(await call('DELETE', `/api/items/${first.id}?q=bread`)), [...all.slice(1), 'Eggs']);
+  assert.deepEqual(await found(''), [...all.slice(1), 'Eggs']);
+  for (const { id } of others) await call('DELETE', `/api/items/${id}`);
 });
 
 test('items added at the same moment are all kept, also after a restart', async () => {
