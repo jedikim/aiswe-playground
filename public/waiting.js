@@ -8,7 +8,7 @@ const LONGEST = 200;
 const PREFIX = 'waiting ';
 /** What the keys of refused changes start with. The rest is as it was while the change waited, so one that two tabs have sent is still told once */
 const REJECTED = 'rejected ';
-/** The key for whose turn it is to send, where the browser has no locks for that: the id of the tab, and when it last said so */
+/** The key for the note that says whose turn it is to send, where the browser has no locks for that: the id of the tab, and how many notes it has written */
 export const TURN = 'sending';
 
 /** An id for a new item, with letters that the server takes. Not from crypto.randomUUID(), which browsers have only on https:// and localhost */
@@ -49,19 +49,29 @@ export const drop = (storage, key) => storage.removeItem(key);
 /** What is kept for the person when the server has refused this waiting change, with the reason: the key and the change to store */
 export const rejection = ({ key, kind, title, done }, error) => [REJECTED + key.slice(PREFIX.length), { kind, title, done, error }];
 
-/** Whether this tab has the turn to send, and then it has it for one more request. When no tab has it, this one asks for it, and has it the next time unless another one has asked at the same moment. What two tabs write reaches the other a little later, and the last one counts, so there has to be some time before the next time. `limit` is how long a request can take. A turn is over after twice that, since a tab can be closed in the middle. Throws when the storage is full */
+/** A tab that takes turns with others: how many notes it has written, the last note that it knows, its own or that of another one, and since when */
+export const newTab = () => ({ id: newId(), count: 0, note: null, since: 0 });
+
+/** Whether this note is from this tab */
+const isFrom = (note, tab) => Boolean(note?.startsWith(`${tab.id} `));
+
+/** Whether this tab has the turn to send, and then it has it for one more request. When no tab has it, this one asks for it, and has it the next time unless another one has asked at the same moment. What two tabs write reaches the other a little later, and the last one counts, so there has to be some time before the next time. `limit` is how long a request can take. A turn is over when its note has stayed the same for twice that, since a tab can be closed in the middle. `now` has to be from performance.now(): the clock of the device can be set while a tab has its turn. It is another time in every tab, so it is not in the note. Throws when the storage is full */
 export function myTurn(storage, tab, now, limit) {
-  const [id, since] = (storage.getItem(TURN) ?? '').split(' ');
-  // Also when the clock was set back
-  const age = Math.abs(now - since);
-  if (id && id !== tab && age < 2 * limit) return false;
-  storage.setItem(TURN, `${tab} ${now}`);
-  return id === tab && age <= limit;
+  const note = storage.getItem(TURN);
+  if (note !== tab.note) Object.assign(tab, { note, since: now });
+  const age = now - tab.since;
+  const mine = isFrom(note, tab);
+  if (note && !mine && age < 2 * limit) return false;
+  // Another note every time, so that the others see that the turn goes on
+  const next = `${tab.id} ${++tab.count}`;
+  storage.setItem(TURN, next);
+  Object.assign(tab, { note: next, since: now });
+  return mine && age <= limit;
 }
 
 /** Lets the next tab have its turn, unless it has it already */
 export function endTurn(storage, tab) {
-  if (storage.getItem(TURN)?.startsWith(`${tab} `)) drop(storage, TURN);
+  if (isFrom(storage.getItem(TURN), tab)) drop(storage, TURN);
 }
 
 /** Names a change that was not made */

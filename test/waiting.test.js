@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { TURN, applied, counted, drop, endTurn, marked, myTurn, newId, newKey, refusal, rejected, rejection, request, store, unmade, waiting } from '../public/waiting.js';
+import { TURN, applied, counted, drop, endTurn, marked, myTurn, newId, newKey, newTab, refusal, rejected, rejection, request, store, unmade, waiting } from '../public/waiting.js';
 import { add, change, listed, remove } from '../src/list.js';
 
 /** As localStorage, with this in it, and in no order that means anything */
@@ -162,36 +162,52 @@ test('refused changes are kept with their reason, apart from those that wait, un
 
 test('a tab has its turn to send when it has asked before and no other has asked since, and keeps it while it goes on', () => {
   const device = storage({ list: '[]' });
+  const [a, b] = [newTab(), newTab()];
   const turn = (tab, now) => myTurn(device, tab, now, 5000);
-  assert.equal(turn('a', 1000), false);
-  assert.equal(turn('b', 1100), false);
-  assert.equal(turn('a', 1200), true);
+  assert.equal(turn(a, 1000), false);
+  assert.equal(turn(b, 1100), false);
+  assert.equal(turn(a, 1200), true);
   // As long as a request can take, and again after each
-  for (const now of [6200, 11_200]) assert.deepEqual([turn('b', now - 1), turn('a', now)], [false, true]);
+  for (const now of [6200, 11_200]) assert.deepEqual([turn(b, now - 1), turn(a, now)], [false, true]);
   // The end of a turn of another one is not for this tab to say
-  endTurn(device, 'b');
-  assert.equal(turn('b', 11_300), false);
-  endTurn(device, 'a');
+  endTurn(device, b);
+  assert.equal(turn(b, 11_300), false);
+  endTurn(device, a);
   assert.deepEqual(device.stored, { list: '[]' });
-  endTurn(device, 'a');
-  assert.deepEqual([turn('b', 11_400), turn('b', 11_600)], [false, true]);
+  endTurn(device, a);
+  assert.deepEqual([turn(b, 11_400), turn(b, 11_600)], [false, true]);
 });
 
 test('of two tabs that ask for the turn at the same moment one has it', () => {
   const device = storage();
-  myTurn(device, 'a', 1000, 5000);
+  const [a, b] = [newTab(), newTab()];
+  myTurn(device, a, 1000, 5000);
   // This one has not seen yet what the other wrote, and writes last
   const old = { ...device, getItem: () => null, setItem: device.setItem };
-  assert.equal(myTurn(old, 'b', 1000, 5000), false);
-  assert.deepEqual([myTurn(device, 'a', 1200, 5000), myTurn(device, 'b', 1200, 5000)], [false, true]);
+  assert.equal(myTurn(old, b, 1000, 5000), false);
+  assert.deepEqual([myTurn(device, a, 1200, 5000), myTurn(device, b, 1200, 5000)], [false, true]);
 });
 
-test('the turn of a tab that says nothing any more is over after the time of two requests, also when the clock is set back', () => {
-  for (const [now, over] of [[1000 + 9999, false], [1000 + 10_000, true], [1000 - 9999, false], [1000 - 10_000, true]]) {
-    const device = storage({ [TURN]: 'a 1000' });
-    assert.deepEqual([myTurn(device, 'b', now, 5000), myTurn(device, 'b', now + 200, 5000)], [false, over], String(now));
-  }
-  // The tab itself was stopped for a while. Another one can be asking at this moment, so it asks again too
-  const device = storage({ [TURN]: 'a 1000' });
-  assert.deepEqual([myTurn(device, 'a', 6001, 5000), myTurn(device, 'a', 6201, 5000)], [false, true]);
+test('the turn of a tab is over when another one has seen the same note for the time of two requests', () => {
+  const device = storage();
+  const [a, b] = [newTab(), newTab()];
+  const turn = (tab, now) => myTurn(device, tab, now, 5000);
+  // The time of one tab says nothing to the other one, and can stand still
+  for (let n = 0; n < 2; n++) turn(a, 900_000);
+  assert.deepEqual([turn(b, 50), turn(b, 10_049)], [false, false]);
+  assert.equal(turn(a, 900_000), true);
+  // It goes on, so the time begins again
+  assert.deepEqual([turn(b, 10_050), turn(b, 20_049)], [false, false]);
+  // Then it is over: this one asks, and has it the next time
+  const { [TURN]: old } = device.stored;
+  assert.equal(turn(b, 20_050), false);
+  assert.notEqual(device.stored[TURN], old);
+  assert.equal(turn(b, 20_250), true);
+  assert.equal(turn(a, 900_100), false);
+});
+
+test('a tab that was stopped for longer than a request can take asks for the turn again, since another one can be asking too', () => {
+  const device = storage();
+  const tab = newTab();
+  assert.deepEqual([1000, 1200, 6201, 6401].map((now) => myTurn(device, tab, now, 5000)), [false, true, false, true]);
 });

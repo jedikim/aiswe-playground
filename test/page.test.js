@@ -3878,7 +3878,11 @@ async function tabs(t, count, ...items) {
   }
   // Time only goes by when the test says so
   let now = new Date(2026, 11, 24, 12).getTime();
-  t.mock.method(Date, 'now', () => now);
+  /** How far the clock of the device was set forward, or back when it is less than 0. Nothing else that measures time hears of it */
+  it.set = 0;
+  t.mock.method(Date, 'now', () => now + it.set);
+  // This one begins with each tab
+  t.mock.method(performance, 'now', () => now - (running.getStore()?.born ?? 0));
   let made = 0;
   t.mock.method(globalThis, 'setTimeout', (f, ms) => {
     running.getStore().timers.set(++made, { f, at: now + ms });
@@ -3925,7 +3929,8 @@ async function tabs(t, count, ...items) {
   };
   it.open = async () => {
     const byId = elements();
-    const tab = { byId, document: page(byId), window: element(), timers: new Map(), closed: false, asleep: false };
+    const tab = { byId, document: page(byId), window: element(), timers: new Map(), born: now, closed: false, asleep: false };
+    now += 700;
     /** Does something in this tab */
     tab.do = (f, ...given) => running.run(tab, f, ...given);
     for (const [name, f] of Object.entries(hands(tab))) tab[name] = (...given) => tab.do(f, ...given);
@@ -4027,17 +4032,41 @@ for (const last of [0, 1]) {
   });
 }
 
-test('where the browser has no locks and the tab that sends is closed, the other one sends when its turn is over, and not before', async (t) => {
-  const it = await secondFirst(t, (it, path, options) => (options.method === 'PATCH' && it.who() === 1 ? new Promise(() => {}) : it.server.answer(path, options)), (tab) => tab.tick('Milk'), (tab) => tab.tick('Bread'));
-  await it.pass(1000);
-  assert.deepEqual(it.sent, [[1, 'PATCH', 'Milk', true]]);
-  it.tabs[1].closed = true;
-  await it.pass(8000);
-  assert.equal(it.sent.length, 1);
-  await it.pass(3000);
-  assert.deepEqual([it.sent.slice(1), it.kept()], [[[0, 'PATCH', 'Milk', true], [0, 'PATCH', 'Bread', true]], []]);
-  assert.deepEqual(it.shows(), [[[['Milk', true], ['Bread', true]], ['All done', '', ''], [], '']]);
-});
+for (const [clock, set] of [['is right', 0], ['is set back', -60_000], ['is set forward', 60_000]]) {
+  test(`where the browser has no locks, a request that arrives late does not undo a later change of the same item, when the clock ${clock} in between`, async (t) => {
+    const slow = Promise.withResolvers();
+    let first = true;
+    const it = await secondFirst(t, async (it, path, options) => {
+      if (options.method === 'PATCH' && first) {
+        first = false;
+        await slow.promise;
+      }
+      return it.server.answer(path, options);
+    }, (tab) => tab.tick('Milk'), (tab) => tab.tick('Milk', false));
+    await it.pass(500);
+    assert.deepEqual(it.sent, [[1, 'PATCH', 'Milk', true]]);
+    it.set = set;
+    await it.pass(700);
+    assert.equal(it.sent.length, 1);
+    slow.resolve();
+    await it.pass(6000);
+    assert.deepEqual([it.server.items[0].done, it.kept(), it.sent.map(([, , , done]) => done)], [false, [], [true, false]]);
+    assert.deepEqual(it.tabs.map((tab) => tab.rows()), twice([['Milk', false], ['Bread', false]]));
+  });
+
+  test(`where the browser has no locks and the tab that sends is closed, the other one sends when its turn is over, and not before, when the clock ${clock} in between`, async (t) => {
+    const it = await secondFirst(t, (it, path, options) => (options.method === 'PATCH' && it.who() === 1 ? new Promise(() => {}) : it.server.answer(path, options)), (tab) => tab.tick('Milk'), (tab) => tab.tick('Bread'));
+    await it.pass(1000);
+    assert.deepEqual(it.sent, [[1, 'PATCH', 'Milk', true]]);
+    it.tabs[1].closed = true;
+    it.set = set;
+    await it.pass(8000);
+    assert.equal(it.sent.length, 1);
+    await it.pass(3000);
+    assert.deepEqual([it.sent.slice(1), it.kept()], [[[0, 'PATCH', 'Milk', true], [0, 'PATCH', 'Bread', true]], []]);
+    assert.deepEqual(it.shows(), [[[['Milk', true], ['Bread', true]], ['All done', '', ''], [], '']]);
+  });
+}
 
 test('where the browser has no locks, a refusal that comes late does not bring back a notice that was dismissed', async (t) => {
   const slow = Promise.withResolvers();

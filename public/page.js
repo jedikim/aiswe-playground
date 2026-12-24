@@ -5,7 +5,7 @@ import { left } from './left.js';
 import { search } from './search.js';
 import { tagged, used } from './tags.js';
 import { current, other } from './theme.js';
-import { TURN, applied, counted, drop, endTurn, marked, myTurn, newId, newKey, refusal, rejected, rejection, request, store, unmade, waiting } from './waiting.js';
+import { TURN, applied, counted, drop, endTurn, marked, myTurn, newId, newKey, newTab, refusal, rejected, rejection, request, store, unmade, waiting } from './waiting.js';
 
 const at = (id) => document.getElementById(id);
 const form = at('add');
@@ -44,8 +44,8 @@ const LIMIT = 5000;
 const AGAIN = 3000;
 /** How long the page waits before it looks again whether it has the turn to send, in milliseconds. What another tab has written is there by then */
 const LOOK = 200;
-/** What tells this tab from the others then */
-const TAB = newId();
+/** This tab, for when it takes turns with the others */
+const TAB = newTab();
 
 /** Whether this is what the app answers when it accepts a request: the list or the trash, the list in an object for an import, and an empty object for the password */
 function fromApp(path, got) {
@@ -725,7 +725,7 @@ function send() {
 function canSend() {
   if (navigator.locks) return true;
   try {
-    return roomFor(() => myTurn(localStorage, TAB, Date.now(), LIMIT));
+    return roomFor(() => myTurn(localStorage, TAB, performance.now(), LIMIT));
   } catch {
     // Not even the note has room, so to wait for it would be to wait for ever
     return true;
