@@ -120,6 +120,11 @@ test('the buttons of the tags have a name, are hidden at first, and come before 
   assert.match(await res.text(), /export function tagged/);
 });
 
+test('the field for a new item does not cut a long title, so that the person is told', async () => {
+  const [field] = (await (await fetch(home)).text()).match(/<input id="title"[^>]*>/);
+  assert.doesNotMatch(field, /maxlength/i);
+});
+
 test('the password form has a label and is hidden at first, and what it takes the place of is together', async () => {
   const html = await (await fetch(home)).text();
   assert.match(html, /<\/header>\s*<form id="login" hidden>\s*<label for="password">Password<\/label>\s*<div class="row">\s*<input id="password" type="password" autocomplete="current-password" \/>\s*<button type="submit">Enter<\/button>\s*<\/div>\s*<\/form>/);
