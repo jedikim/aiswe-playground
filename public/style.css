@@ -128,3 +128,27 @@ li button {
 #empty {
   color: var(--quiet);
 }
+dialog {
+  padding: 1.25rem;
+  border: 1px solid var(--quiet);
+  border-radius: 6px;
+}
+dialog h2 {
+  margin: 0;
+  font-size: 1.25rem;
+}
+dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.5rem 0.75rem;
+  margin: 1rem 0;
+}
+dd {
+  margin: 0;
+}
+kbd {
+  padding: 0.1rem 0.4rem;
+  border: 1px solid var(--quiet);
+  border-radius: 4px;
+  font: inherit;
+}
