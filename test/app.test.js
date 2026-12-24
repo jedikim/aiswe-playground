@@ -70,7 +70,7 @@ test('?q= finds items by title, and only when the list is asked for', async () =
   assert.deepEqual(await found('?q=oat+milk'), ['Oat milk']);
   assert.deepEqual(await found('?q=why?'), ['Why? Because']);
   assert.deepEqual(await found('?q=eggs'), []);
-  for (const query of ['', '?q', '?q=', '?q=%20%20', '?other=milk']) assert.deepEqual(await found(query), all);
+  for (const query of ['', '?q', '?q=', '?q=%20%20', '?other=milk', '??q=milk']) assert.deepEqual(await found(query), all);
 
   const [first, ...others] = (await call('POST', '/api/items?q=milk', { title: 'Eggs' })).body;
   assert.deepEqual([first, ...others].map((i) => i.title), [...all, 'Eggs']);

@@ -45,8 +45,9 @@ export function createApp({ file }) {
     throw new ListError(404, 'Nothing here.');
   };
   return http.createServer(async (req, res) => {
-    const [path, ...rest] = req.url.split('?');
-    const query = new URLSearchParams(rest.join('?'));
+    const path = req.url.split('?')[0];
+    // With its "?": URLSearchParams takes one off, so a second one stays part of the name
+    const query = new URLSearchParams(req.url.slice(path.length));
     const page = req.method === 'GET' && Object.hasOwn(PAGES, path) && PAGES[path];
     const reply = (status, type, body) => res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' }).end(body);
     try {
