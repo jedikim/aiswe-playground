@@ -29,10 +29,24 @@ const element = () => ({
   },
 });
 
-// page.js is loaded once, so the tests share one page. Only the search test loads its own
-const byId = { items: element(), left: element(), empty: element(), problem: element(), search: Object.assign(element(), { value: '' }), sorted: Object.assign(element(), { checked: false }) };
-const form = Object.assign(element(), { title: Object.assign(element(), { value: '' }) });
-globalThis.document = { getElementById: (id) => byId[id], querySelector: () => form, createElement: element };
+/** The elements of public/index.html that page.js looks for */
+const elements = () => ({
+  login: Object.assign(element(), { hidden: true }),
+  password: Object.assign(element(), { value: '' }),
+  add: Object.assign(element(), { title: Object.assign(element(), { value: '' }) }),
+  problem: element(),
+  list: element(),
+  search: Object.assign(element(), { value: '' }),
+  left: element(),
+  sorted: Object.assign(element(), { checked: false }),
+  items: element(),
+  empty: element(),
+});
+
+// page.js is loaded once, so the tests share one page. Only the search test and the password tests load their own
+const byId = elements();
+const form = byId.add;
+globalThis.document = { getElementById: (id) => byId[id], createElement: element };
 let ok = true;
 let answer = [];
 let asked = [];
@@ -182,8 +196,8 @@ test('the checkbox sorts by due date without asking the server, and the order st
 });
 
 test('typing in the search field filters the list without asking the server', async (t) => {
-  const byId = { items: element(), left: element(), empty: element(), problem: element(), search: Object.assign(element(), { value: '' }), sorted: Object.assign(element(), { checked: false }) };
-  const form = Object.assign(element(), { title: Object.assign(element(), { value: '' }) });
+  const byId = elements();
+  const form = byId.add;
   const milk = { id: 'a', title: 'Milk', done: false };
   const bread = { id: 'b', title: 'Bread', done: false };
   const oat = { id: 'c', title: 'Oat milk', done: false };
@@ -193,7 +207,7 @@ test('typing in the search field filters the list without asking the server', as
     asked.push(`${method} ${url}`);
     return { ok: true, json: async () => answer };
   });
-  globalThis.document = { getElementById: (id) => byId[id], querySelector: () => form, createElement: element };
+  globalThis.document = { getElementById: (id) => byId[id], createElement: element };
   t.after(() => delete globalThis.document);
   const shows = async (titles, text) => {
     await settled();
@@ -236,4 +250,96 @@ test('typing in the search field filters the list without asking the server', as
 
   type('');
   await shows(['Bread', 'Oat milk'], '2 items left');
+});
+
+const TYPED = 'made-up horse';
+const MILK = { id: 'a', title: 'Milk', done: false };
+const json = (status, body) => () => ({ ok: status < 400, status, json: async () => body });
+const refused = json(401, { error: 'Enter the password first.' });
+
+/** A page of its own, whose server gives these answers one after the other */
+async function opened(t, name, ...answers) {
+  const byId = elements();
+  const asked = [];
+  t.mock.method(globalThis, 'fetch', async (path, { method, body }) => {
+    asked.push({ method, path, body: body && JSON.parse(body) });
+    return answers.shift()();
+  });
+  globalThis.document = { getElementById: (id) => byId[id], createElement: element };
+  t.after(() => delete globalThis.document);
+  await import(`../public/page.js?${name}`);
+  await settled();
+  const enter = async (...next) => {
+    answers.push(...next);
+    byId.password.value = TYPED;
+    byId.login.on.submit({ preventDefault() {} });
+    await settled();
+  };
+  const locked = (on) => assert.deepEqual([byId.login.hidden, byId.add.hidden, byId.list.hidden], [!on, on, on]);
+  return { byId, asked, answers, enter, locked };
+}
+
+test('the password is asked for when the server wants it, and opens the list', async (t) => {
+  const { byId, asked, enter, locked } = await opened(t, 'password', refused);
+  locked(true);
+
+  await enter(json(200, {}), json(200, [MILK]));
+  assert.deepEqual(asked, [
+    { method: 'GET', path: '/api/items', body: undefined },
+    { method: 'POST', path: '/api/login', body: { password: TYPED } },
+    { method: 'GET', path: '/api/items', body: undefined },
+  ]);
+  locked(false);
+  assert.equal(byId.password.value, '');
+  assert.equal(byId.problem.textContent, '');
+  assert.equal(byId.items.children.length, 1);
+  assert.equal(byId.left.textContent, '1 item left');
+});
+
+test('a refused password shows the reason of the server and keeps the list hidden', async (t) => {
+  const { byId, asked, enter, locked } = await opened(t, 'refused', refused);
+  for (const [status, error] of [[401, 'Wrong password.'], [429, 'Too many tries. Wait a minute.']]) {
+    await enter(json(status, { error }));
+    assert.equal(byId.problem.textContent, error);
+    locked(true);
+  }
+  assert.equal(asked.length, 3);
+});
+
+test('the password is asked for again when the server stops knowing the browser', async (t) => {
+  const { byId, answers, enter, locked } = await opened(t, 'again', json(200, [MILK]));
+  assert.equal(byId.login.hidden, true);
+  assert.equal(byId.items.children.length, 1);
+
+  answers.push(refused);
+  byId.add.title.value = 'Bread';
+  byId.add.on.submit({ preventDefault() {} });
+  await settled();
+  locked(true);
+  assert.equal(byId.add.title.value, 'Bread');
+
+  await enter(json(200, {}), json(200, [MILK]));
+  locked(false);
+});
+
+test('the password is not repeated on the page or in the console when the login goes wrong', async (t) => {
+  const logs = ['log', 'info', 'warn', 'error', 'debug'].map((name) => t.mock.method(console, name, () => {}));
+  const { byId, enter, locked } = await opened(t, 'quiet', refused);
+  const broken = [
+    () => ({ ok: false, status: 502, json: async () => JSON.parse(TYPED) }),
+    () => ({ ok: true, status: 200, json: async () => JSON.parse(TYPED) }),
+    () => {
+      throw new TypeError(`Failed to send ${TYPED}`);
+    },
+  ];
+  // What JSON.parse says quotes the text, so showing it would show the password
+  assert.throws(() => JSON.parse(TYPED), (e) => e.message.includes(TYPED));
+  for (const answer of broken) {
+    byId.problem.textContent = '';
+    await enter(answer);
+    assert.equal(byId.problem.textContent, 'Something went wrong.');
+    locked(true);
+  }
+  for (const [id, { textContent = '' }] of Object.entries(byId)) assert.equal(textContent.includes(TYPED), false, id);
+  assert.deepEqual(logs.flatMap((l) => l.mock.calls), []);
 });

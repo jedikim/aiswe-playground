@@ -11,7 +11,14 @@
   <body>
     <main>
       <h1>To-do</h1>
-      <form>
+      <form id="login" hidden>
+        <label for="password">Password</label>
+        <div class="row">
+          <input id="password" type="password" autocomplete="current-password" />
+          <button type="submit">Enter</button>
+        </div>
+      </form>
+      <form id="add">
         <label for="title">New item</label>
         <div class="row">
           <input id="title" name="title" maxlength="200" autocomplete="off" />
@@ -19,16 +26,18 @@
         </div>
       </form>
       <p id="problem" role="alert"></p>
-      <label for="search">Search</label>
-      <div class="row">
-        <input id="search" type="search" autocomplete="off" />
+      <div id="list">
+        <label for="search">Search</label>
+        <div class="row">
+          <input id="search" type="search" autocomplete="off" />
+        </div>
+        <p id="left" hidden></p>
+        <p id="sort">
+          <label><input id="sorted" type="checkbox" autocomplete="off" /> Sort by due date</label>
+        </p>
+        <ul id="items"></ul>
+        <p id="empty" hidden>Nothing to do yet.</p>
       </div>
-      <p id="left" hidden></p>
-      <p id="sort">
-        <label><input id="sorted" type="checkbox" autocomplete="off" /> Sort by due date</label>
-      </p>
-      <ul id="items"></ul>
-      <p id="empty" hidden>Nothing to do yet.</p>
     </main>
   </body>
 </html>

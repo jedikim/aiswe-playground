@@ -69,6 +69,12 @@ test('the search field has a label and comes after the form and before the list,
   assert.match(await res.text(), /export function search/);
 });
 
+test('the password form has a label and is hidden at first, and what it takes the place of is together', async () => {
+  const html = await (await fetch(home)).text();
+  assert.match(html, /<form id="login" hidden>\s*<label for="password">Password<\/label>\s*<div class="row">\s*<input id="password" type="password" autocomplete="current-password" \/>\s*<button type="submit">Enter<\/button>\s*<\/div>\s*<\/form>/);
+  assert.match(html, /<form id="add">[^]*<\/form>\s*<p id="problem" role="alert"><\/p>\s*<div id="list">[^]*id="search"[^]*id="left"[^]*id="items"[^]*id="empty"[^]*<\/div>\s*<\/main>/);
+});
+
 test('an item is added, ticked and deleted', async () => {
   assert.deepEqual(await call('GET', '/api/items'), { status: 200, body: [] });
   const [item] = (await call('POST', '/api/items', { title: 'Milk' })).body;

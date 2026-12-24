@@ -3,18 +3,26 @@ import { left } from './left.js';
 import { search } from './search.js';
 
 const at = (id) => document.getElementById(id);
-const form = document.querySelector('form');
+const form = at('add');
 /** The whole list, as the server last answered */
 let items = [];
 
-async function call(method, path = '', body) {
-  const res = await fetch(`/api/items${path}`, {
+/** What the server answers. When it refuses, the error has its reason and its status */
+async function call(method, path, body) {
+  const res = await fetch(path, {
     method,
     ...(body ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}),
   });
   const got = await res.json();
-  if (!res.ok) throw new Error(got.error);
+  if (!res.ok) throw Object.assign(new Error(got.error), { status: res.status });
   return got;
+}
+
+/** Shows the password field instead of everything else, or the other way round */
+function lock(on) {
+  at('login').hidden = !on;
+  form.hidden = on;
+  at('list').hidden = on;
 }
 
 function row(item) {
@@ -55,10 +63,10 @@ function show() {
   at('items').replaceChildren(...(at('sorted').checked ? byDue(found) : found).map(row));
 }
 
-/** Shows the list the server answered with, or what went wrong */
-async function run(...request) {
+/** Shows the list the server answered with, or what went wrong. Asks for the password when the server wants it */
+async function run(method, path = '', body) {
   try {
-    items = await call(...request);
+    items = await call(method, `/api/items${path}`, body);
     show();
     at('left').textContent = left(items);
     at('left').hidden = items.length === 0;
@@ -67,9 +75,28 @@ async function run(...request) {
     return true;
   } catch (e) {
     at('problem').textContent = e.message;
+    if (e.status === 401) {
+      lock(true);
+      at('password').focus();
+    }
     return false;
   }
 }
+
+at('login').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    await call('POST', '/api/login', { password: at('password').value });
+  } catch (e) {
+    // Without a status it is not the server's own reason, and could quote what was sent
+    at('problem').textContent = e.status ? e.message : 'Something went wrong.';
+    at('password').focus();
+    return;
+  }
+  at('password').value = '';
+  lock(false);
+  if (await run('GET')) form.title.focus();
+});
 
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
