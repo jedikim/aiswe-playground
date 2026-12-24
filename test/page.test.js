@@ -29,10 +29,19 @@ const element = () => ({
   },
 });
 
-// page.js is loaded once, so the tests share one page. Only the search test loads its own
-const byId = { items: element(), left: element(), empty: element(), problem: element(), search: Object.assign(element(), { value: '' }), sorted: Object.assign(element(), { checked: false }) };
+// page.js is loaded once, so the tests share one page. Only the search and theme tests load their own
+const byId = { items: element(), left: element(), empty: element(), problem: element(), search: Object.assign(element(), { value: '' }), sorted: Object.assign(element(), { checked: false }), theme: element() };
 const form = Object.assign(element(), { title: Object.assign(element(), { value: '' }) });
-globalThis.document = { getElementById: (id) => byId[id], querySelector: () => form, createElement: element };
+globalThis.document = { documentElement: { style: {} }, getElementById: (id) => byId[id], querySelector: () => form, createElement: element };
+// What the browser remembers and what the device prefers
+const browser = (stored = {}, dark = false) => {
+  const device = Object.assign(element(), { matches: dark });
+  const localStorage = { getItem: (key) => stored[key] ?? null, setItem: (key, value) => (stored[key] = value) };
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, writable: true, value: localStorage });
+  globalThis.matchMedia = () => device;
+  return device;
+};
+browser();
 let ok = true;
 let answer = [];
 let asked = [];
@@ -182,7 +191,7 @@ test('the checkbox sorts by due date without asking the server, and the order st
 });
 
 test('typing in the search field filters the list without asking the server', async (t) => {
-  const byId = { items: element(), left: element(), empty: element(), problem: element(), search: Object.assign(element(), { value: '' }), sorted: Object.assign(element(), { checked: false }) };
+  const byId = { items: element(), left: element(), empty: element(), problem: element(), search: Object.assign(element(), { value: '' }), sorted: Object.assign(element(), { checked: false }), theme: element() };
   const form = Object.assign(element(), { title: Object.assign(element(), { value: '' }) });
   const milk = { id: 'a', title: 'Milk', done: false };
   const bread = { id: 'b', title: 'Bread', done: false };
@@ -193,7 +202,7 @@ test('typing in the search field filters the list without asking the server', as
     asked.push(`${method} ${url}`);
     return { ok: true, json: async () => answer };
   });
-  globalThis.document = { getElementById: (id) => byId[id], querySelector: () => form, createElement: element };
+  globalThis.document = { documentElement: { style: {} }, getElementById: (id) => byId[id], querySelector: () => form, createElement: element };
   t.after(() => delete globalThis.document);
   const shows = async (titles, text) => {
     await settled();
@@ -236,4 +245,61 @@ test('typing in the search field filters the list without asking the server', as
 
   type('');
   await shows(['Bread', 'Oat milk'], '2 items left');
+});
+
+let opened = 0;
+/** Opens the page as a fresh copy of the module */
+async function open(t, stored, dark) {
+  const byId = { items: element(), left: element(), empty: element(), problem: element(), search: Object.assign(element(), { value: '' }), sorted: Object.assign(element(), { checked: false }), theme: element() };
+  const root = { style: {} };
+  const asked = [];
+  t.mock.method(globalThis, 'fetch', async (url, { method }) => {
+    asked.push(`${method} ${url}`);
+    return { ok: true, json: async () => [] };
+  });
+  const device = browser(stored, dark);
+  globalThis.document = { documentElement: root, getElementById: (id) => byId[id], querySelector: () => element(), createElement: element };
+  t.after(() => delete globalThis.document);
+  await import(`../public/page.js?theme${++opened}`);
+  await settled();
+  return { asked, device, press: () => byId.theme.on.click(), shows: () => [root.style.colorScheme, byId.theme.textContent] };
+}
+
+test('the button switches between light and dark without asking the server, and the choice is there after opening again', async (t) => {
+  const stored = {};
+  let page = await open(t, stored, false);
+  page.press();
+  assert.deepEqual(page.shows(), ['dark', 'Light mode']);
+  assert.deepEqual(stored, { theme: 'dark' });
+  await settled();
+  assert.deepEqual(page.asked, ['GET /api/items']);
+
+  page = await open(t, stored, false);
+  assert.deepEqual(page.shows(), ['dark', 'Light mode']);
+  page.press();
+  assert.deepEqual(page.shows(), ['light', 'Dark mode']);
+  assert.deepEqual(stored, { theme: 'light' });
+  await settled();
+  assert.deepEqual(page.asked, ['GET /api/items']);
+  assert.deepEqual((await open(t, stored, true)).shows(), ['light', 'Dark mode']);
+});
+
+test('without a choice the page follows the device, also when it changes, and the first press goes the other way', async (t) => {
+  const stored = {};
+  const page = await open(t, stored, false);
+  assert.deepEqual(page.shows(), ['', 'Dark mode']);
+  page.device.matches = true;
+  page.device.on.change();
+  assert.deepEqual(page.shows(), ['', 'Light mode']);
+  assert.deepEqual(stored, {});
+  page.press();
+  assert.deepEqual(page.shows(), ['light', 'Dark mode']);
+});
+
+test('a browser that blocks storage still shows the list and switches', async (t) => {
+  const blocked = new Proxy({}, { get: () => { throw new Error('blocked'); }, set: () => { throw new Error('blocked'); } });
+  const page = await open(t, blocked, false);
+  assert.deepEqual(page.asked, ['GET /api/items']);
+  page.press();
+  assert.deepEqual(page.shows(), ['dark', 'Light mode']);
 });

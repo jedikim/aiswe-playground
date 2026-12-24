@@ -1,11 +1,20 @@
 import { byDue, late, today } from './due.js';
 import { left } from './left.js';
 import { search } from './search.js';
+import { current, other } from './theme.js';
 
 const at = (id) => document.getElementById(id);
 const form = document.querySelector('form');
 /** The whole list, as the server last answered */
 let items = [];
+const device = matchMedia('(prefers-color-scheme: dark)');
+/** 'light' or 'dark', or null as long as the person has not chosen */
+let chosen = null;
+try {
+  chosen = localStorage.getItem('theme');
+} catch {
+  // A browser that blocks storage still shows the list
+}
 
 async function call(method, path = '', body) {
   const res = await fetch(`/api/items${path}`, {
@@ -71,6 +80,12 @@ async function run(...request) {
   }
 }
 
+/** Puts the chosen theme on the page, or leaves it to the device. The button says what a press switches to */
+function paint() {
+  document.documentElement.style.colorScheme = chosen ?? '';
+  at('theme').textContent = other(current(chosen, device.matches)) === 'dark' ? 'Dark mode' : 'Light mode';
+}
+
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (await run('POST', '', { title: form.title.value })) form.title.value = '';
@@ -78,4 +93,15 @@ form.addEventListener('submit', async (e) => {
 });
 at('search').addEventListener('input', show);
 at('sorted').addEventListener('change', show);
+at('theme').addEventListener('click', () => {
+  chosen = other(current(chosen, device.matches));
+  paint();
+  try {
+    localStorage.setItem('theme', chosen);
+  } catch {
+    // Then the choice lasts until the page is closed
+  }
+});
+device.addEventListener('change', paint);
+paint();
 run('GET');

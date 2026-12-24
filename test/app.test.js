@@ -67,6 +67,14 @@ test('the search field has a label and comes after the form and before the list,
   assert.match(await res.text(), /export function search/);
 });
 
+test('the button that switches the theme is next to the heading, and its module is served', async () => {
+  assert.match(await (await fetch(home)).text(), /<header>\s*<h1>To-do<\/h1>\s*<button id="theme" type="button"><\/button>\s*<\/header>/);
+  const res = await fetch(`${home}/theme.js`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/javascript/);
+  assert.match(await res.text(), /export function current/);
+});
+
 test('an item is added, ticked and deleted', async () => {
   assert.deepEqual(await call('GET', '/api/items'), { status: 200, body: [] });
   const [item] = (await call('POST', '/api/items', { title: 'Milk' })).body;
