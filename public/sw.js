@@ -1,5 +1,5 @@
 /** The files of the page, by the paths that src/app.js serves them at. When one is missing here, a test fails */
-const FILES = ['/', '/page.js', '/sw.js', '/left.js', '/due.js', '/search.js', '/tags.js', '/theme.js', '/keys.js', '/fit.js', '/style.css'];
+const FILES = ['/', '/page.js', '/sw.js', '/left.js', '/due.js', '/search.js', '/tags.js', '/theme.js', '/keys.js', '/fit.js', '/waiting.js', '/style.css'];
 /** What a proxy in front of the server answers when it cannot reach it */
 const UNREACHED = [502, 503, 504];
 const kept = () => caches.open('page');
