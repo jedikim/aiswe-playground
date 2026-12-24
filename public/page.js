@@ -52,6 +52,9 @@ function part(item, name, element) {
   parts.push({ id: item.id, name, element });
 }
 
+/** The part of an item with this name, or undefined when it is not on the page */
+const partOf = (id, name) => parts.find((p) => p.id === id && p.name === name);
+
 /** Puts the focus on what is now in the place of a part that had it. `old` is what `parts` was then */
 function refocus(from, old) {
   const same = parts.filter((p) => p.id === from.id);
@@ -61,7 +64,7 @@ function refocus(from, old) {
   const place = ids.indexOf(from.id);
   // The item itself when it is closed now, or else the next one, or else the one before
   const near = [...ids.slice(place), ...ids.slice(0, place).reverse()];
-  const title = near.map((id) => parts.find((p) => p.id === id && p.name === 'title')).find(Boolean);
+  const title = near.map((id) => partOf(id, 'title')).find(Boolean);
   ((there ?? title)?.element ?? form.title).focus();
 }
 
@@ -97,15 +100,16 @@ function tagsOf(item) {
   button.type = 'submit';
   button.textContent = 'Add tag';
   button.setAttribute('aria-label', `Add tag to ${item.title}`);
-  add.addEventListener('submit', (e) => {
+  add.addEventListener('submit', async (e) => {
     e.preventDefault();
     // Not on the field: it was the button that was clicked, in Safari
     if (document.activeElement !== field) button.focus();
-    run('PATCH', `/${item.id}`, { tag: field.value });
+    if (!(await run('PATCH', `/${item.id}`, { tag: field.value }))) return;
+    // After a press on the button the next tag can be typed, unless the person has gone somewhere else
+    if (partOf(item.id, 'add tag')?.element === document.activeElement) partOf(item.id, 'new tag').element.focus();
   });
-  // The first of the two gets the focus back, so after a press on the button the next tag can be typed
   part(item, 'new tag', field);
-  part(item, 'new tag', button);
+  part(item, 'add tag', button);
   add.append(field, button);
   all.append(add);
   return all;
@@ -132,14 +136,19 @@ function repeatOf(item) {
 
 /** What the mouse or a finger is pressing, or null */
 let pressing = null;
+/** What says that a press is over. The page does not always hear of its end, when options or a menu open, but then a key tells that the person has gone on */
+const ENDS = ['pointerup', 'pointercancel', 'keydown'];
 document.addEventListener('pointerdown', (e) => (pressing = e.target));
-for (const name of ['pointerup', 'pointercancel']) document.addEventListener(name, () => (pressing = null));
+for (const name of ENDS) document.addEventListener(name, () => (pressing = null));
+/** Ends the wait of pressed() */
+let release = null;
 
 /** Settles when the press that took the focus from a field is over. New rows before that would take away the button before its click, or the select with its options open */
 function pressed() {
   const on = pressing;
   if (!on) return null;
   return new Promise((done) => {
+    release = done;
     if (on.tagName === 'SELECT') {
       // The end of this press can go to the options instead of the page
       pressing = null;
@@ -147,7 +156,7 @@ function pressed() {
       on.addEventListener('blur', () => done(pressed()), { once: true });
     } else {
       // The click comes right after these
-      for (const name of ['pointerup', 'pointercancel']) document.addEventListener(name, () => setTimeout(done), { once: true });
+      for (const name of ENDS) document.addEventListener(name, () => setTimeout(done), { once: true });
     }
   });
 }
@@ -256,20 +265,21 @@ function filter(tag) {
   button.textContent = tag;
   button.setAttribute('aria-pressed', String(on));
   button.addEventListener('click', () => {
-    const place = [...at('tags').children].indexOf(button);
+    button.focus();
     picked = on ? picked.filter((p) => p !== key) : [...picked, key];
     show();
-    at('tags').children[place].focus();
   });
   return button;
 }
 
-/** Shows the items that have the picked tags and match what is in the search field, in the order that the checkbox asks for. The focus stays where it is in the list */
+/** Shows the items that have the picked tags and match what is in the search field, in the order that the checkbox asks for. The focus stays where it is in the list and on the tags above it */
 function show() {
   const tags = used(items);
   // A tag that no item has any more has no button to let go of it
   picked = picked.filter((p) => tags.some((t) => t.toLowerCase() === p));
+  const tag = [...at('tags').children].find((b) => b === document.activeElement)?.textContent.toLowerCase();
   at('tags').replaceChildren(...tags.map(filter));
+  at('tags').children[tags.findIndex((t) => t.toLowerCase() === tag)]?.focus();
   at('tags').hidden = tags.length === 0;
   const found = tagged(search(items, at('search').value), picked);
   const old = parts;
@@ -277,10 +287,17 @@ function show() {
   parts = [];
   at('items').replaceChildren(...(at('sorted').checked ? byDue(found) : found).map(row));
   if (from) refocus(from, old);
+  // What was being pressed is no longer there, so there is nothing to wait for
+  release?.();
 }
+
+/** How many requests were sent, and which of them was refused with the reason that is on the page */
+let sent = 0;
+let refused = 0;
 
 /** Shows the list the server answered with, after `until` when that is given, or what went wrong. Asks for the password when the server wants it */
 async function run(method, path = '', body, until) {
+  const mine = ++sent;
   try {
     items = await call(method, `/api/items${path}`, body);
     if (until) await until;
@@ -288,9 +305,11 @@ async function run(method, path = '', body, until) {
     at('left').textContent = left(items);
     at('left').hidden = items.length === 0;
     at('empty').hidden = items.length > 0;
-    at('problem').textContent = '';
+    // An earlier request can end after a later one was refused, and that reason still counts
+    if (mine > refused) at('problem').textContent = '';
     return true;
   } catch (e) {
+    refused = mine;
     at('problem').textContent = e.message;
     if (e.status === 401) {
       lock(true);
@@ -367,7 +386,7 @@ document.addEventListener('keydown', (e) => {
   }
   if (does === 'close') at('help').close();
   if (does === 'fold') {
-    const title = parts.find((p) => p.id === opened && p.name === 'title').element;
+    const title = partOf(opened, 'title').element;
     // Before the focus leaves the due date, so that a date that is only half typed is not sent
     opened = null;
     // From the checkbox too, which a closed item also has

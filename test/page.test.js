@@ -31,6 +31,8 @@ const element = () => ({
     this.children.push(...children);
   },
   replaceChildren(...children) {
+    // What is taken off the page loses the focus, and does not hear of it
+    if (this.children.flatMap(inside).includes(document.activeElement)) document.activeElement = document.body;
     this.children = children;
   },
   addEventListener(name, f) {
@@ -79,13 +81,17 @@ const elements = () => ({
   }),
 });
 
-const page = (byId, root = { style: {}, dataset: {} }) => ({
+const page = (byId, root = { style: {}, dataset: {} }, body = Object.assign(element(), { tagName: 'BODY' })) => ({
   ...element(),
   documentElement: root,
-  activeElement: Object.assign(element(), { tagName: 'BODY' }),
+  body,
+  activeElement: body,
   getElementById: (id) => byId[id],
   createElement: (tag) => Object.assign(tag === 'select' ? select() : element(), { tagName: tag.toUpperCase() }),
 });
+
+/** An element and everything in it */
+const inside = (e) => [e, ...e.children.flatMap(inside)];
 
 const box = (li) => li.children[0].children[0];
 const title = (li) => li.children[0].children[1];
@@ -683,8 +689,6 @@ const pick = async (field, value) => {
   await settled();
 };
 
-/** An element and everything in it */
-const inside = (e) => [e, ...e.children.flatMap(inside)];
 const FULL = { ...item('Report', ['work', 'Alpha', '<b>x</b>'], '9999-12-31'), repeat: 'monthly' };
 
 test('a closed item has only its checkbox, its title and what is set, in one line of text', async (t) => {
@@ -1060,6 +1064,123 @@ test('a click that takes the focus from a typed date still reaches its button, a
   assert.deepEqual(page.asked.map(({ method }) => method), ['PATCH', 'DELETE']);
   assert.deepEqual(page.titles(), ['Milk']);
   focused(title(page.li('Milk')));
+});
+
+/** Types a due date for the item, and presses something else without letting go */
+async function typeAndPress(page, name, value, target) {
+  const field = due(page.open(name));
+  field.focus();
+  await typeDate(field, '5', value);
+  document.on.pointerdown({ target: target() });
+  target().focus();
+  await settled();
+}
+/** Holds back the answers to requests whose body has this key, until the function that it gives is called */
+function hold(t, key) {
+  const server = globalThis.fetch;
+  let answer;
+  const held = new Promise((done) => (answer = done));
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    const got = await server(path, options);
+    if (options.body && key in JSON.parse(options.body)) await held;
+    return got;
+  });
+  return async () => {
+    answer();
+    await later(5);
+  };
+}
+
+test('a refused tag right after a typed date keeps its reason and the focus on the button, whichever answer comes first', async (t) => {
+  for (const slow of [false, true]) {
+    const page = await withTags(t, item('Milk'), DATED);
+    const button = () => page.form('Report').children[1];
+    const answer = slow ? hold(t, 'due') : () => later(5);
+    page.form('Report').children[0].value = ' ';
+    await typeAndPress(page, 'Report', '2026-12-05', button);
+    document.on.pointerup({ target: button() });
+    page.form('Report').on.submit({ preventDefault() {} });
+    await settled();
+    await answer();
+    assert.deepEqual(page.asked.map(({ body }) => body), [{ due: '2026-12-05' }, { tag: ' ' }]);
+    assert.equal(due(page.li('Report')).value, '2026-12-05');
+    assert.equal(page.byId.problem.textContent, 'Write something first.', `slow: ${slow}`);
+    focused(button(), `slow: ${slow}`);
+
+    // The next thing that works takes the reason away
+    await page.put('Report', 'home');
+    assert.equal(page.byId.problem.textContent, '');
+    focused(page.form('Report').children[0]);
+  }
+});
+
+test('after putting on a tag the focus stays where the person went before the answer', async (t) => {
+  const page = await withTags(t, item('Milk'), DATED);
+  const [field, button] = page.form('Report').children;
+  field.value = 'home';
+  button.focus();
+  page.form('Report').on.submit({ preventDefault() {} });
+  removal(page.li('Report')).focus();
+  await settled();
+  assert.deepEqual(page.tags('Report'), ['home']);
+  focused(removal(page.li('Report')));
+});
+
+test('a click on a tag to filter by right after a typed date keeps the focus on that tag', async (t) => {
+  for (const slow of [false, true]) {
+    const page = await withTags(t, item('Milk', ['home']), { ...DATED, tags: ['work'] });
+    const button = () => page.byId.tags.children[1];
+    const answer = slow ? hold(t, 'due') : () => later(5);
+    await typeAndPress(page, 'Report', '2026-12-05', button);
+    document.on.pointerup({ target: button() });
+    button().on.click();
+    focused(button(), `slow: ${slow}, after the click`);
+    await answer();
+    assert.equal(due(page.li('Report')).value, '2026-12-05');
+    assert.deepEqual(page.buttons(), [['home', 'false'], ['work', 'true']]);
+    focused(button(), `slow: ${slow}, after the answer`);
+  }
+});
+
+test('a typed date is shown also when the page never hears that a press is over', async (t) => {
+  const sorted = async () => {
+    const page = await withTags(t, item('Milk', null, '2026-12-03'), DATED);
+    page.sort(true);
+    assert.deepEqual(page.titles(), ['Report', 'Milk']);
+    return page;
+  };
+  const moved = (page) => assert.deepEqual(page.titles(), ['Milk', 'Report']);
+
+  // An earlier press opened the options of a select that is no longer there
+  let page = await sorted();
+  const select = repeat(page.open('Report'));
+  document.on.pointerdown({ target: select });
+  select.focus();
+  await pick(select, 'weekly');
+  press('Tab', { shiftKey: true });
+  due(page.li('Report')).focus();
+  await typeDate(due(page.li('Report')), '5', '2026-12-05');
+  press('Tab');
+  repeat(page.li('Report')).focus();
+  await settled();
+  moved(page);
+
+  // The press opened a menu, and the person goes on with the keyboard
+  page = await sorted();
+  await typeAndPress(page, 'Report', '2026-12-05', () => removal(page.li('Report')));
+  press('Tab');
+  await later(5);
+  moved(page);
+
+  // The answer to something else takes away the select that is being pressed
+  page = await sorted();
+  const answerTag = hold(t, 'tag');
+  const answerDue = hold(t, 'due');
+  await page.put('Report', 'home');
+  await typeAndPress(page, 'Report', '2026-12-05', () => repeat(page.li('Report')));
+  await answerTag();
+  await answerDue();
+  moved(page);
 });
 
 test('after putting on a tag the focus is on the field for a new one, whether Enter or the button did it', async (t) => {
