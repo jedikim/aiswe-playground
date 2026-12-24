@@ -894,6 +894,204 @@ test('/, n and ? are typed in the field for a new tag', async (t) => {
   }
 });
 
+const focused = (element, message) => assert.equal(document.activeElement === element, true, message);
+const due = (li) => li.children[1];
+const removal = (li) => li.children[3];
+/** What a browser does when a person presses a button: Safari leaves the focus where it was, the others move it to the button */
+const click = async (button, safari = false) => {
+  if (!safari) button.focus();
+  button.on.click();
+  await settled();
+};
+
+test('the focus stays on the field of the open item that was changed', async (t) => {
+  const page = await withTags(t, item('Milk'), item('Report', ['work']), item('Desk'));
+  for (const [field, value] of [[due, '9999-01-01'], [repeat, 'daily'], [repeat, ''], [due, '']]) {
+    const old = field(page.open('Report'));
+    old.focus();
+    await pick(old, value);
+    assert.equal(field(page.li('Report')).value, value);
+    // Not the element from before, which is no longer on the page
+    assert.equal(field(page.li('Report')) === old, false);
+    focused(field(page.li('Report')), value);
+  }
+});
+
+test('the focus stays on the due date when that moves the item to another place', async (t) => {
+  const page = await withTags(t, item('Milk', null, '9999-01-02'), item('Report', null, '9999-01-01'));
+  page.sort(true);
+  assert.deepEqual(page.titles(), ['Report', 'Milk']);
+  const field = due(page.open('Report'));
+  field.focus();
+  await pick(field, '9999-01-03');
+  assert.deepEqual(page.titles(), ['Milk', 'Report']);
+  assert.deepEqual(page.byId.items.children.map(isOpen), [false, true]);
+  focused(due(page.li('Report')));
+});
+
+test('after putting on a tag the focus is on the field for a new one, whether Enter or the button did it', async (t) => {
+  const page = await withTags(t, item('Milk'), item('Report', ['work']));
+  const body = document.activeElement;
+  const [field, button] = [0, 1].map((at) => () => page.form('Report').children[at]);
+  // A click on the button in Safari leaves the focus nowhere
+  for (const [tag, from] of [['enter', field], ['button', button], ['safari', () => body]]) {
+    page.open('Report');
+    from().focus();
+    await page.put('Report', tag);
+    assert.equal(page.tags('Report').at(-1), tag);
+    focused(field(), tag);
+  }
+});
+
+test('after taking off a tag the focus is on the button in its place, and after the last one on the field for a new tag', async (t) => {
+  for (const safari of [false, true]) {
+    const page = await withTags(t, item('Milk'), item('Report', ['a', 'b', 'c']));
+    await click(page.off('Report', 'a'), safari);
+    focused(page.off('Report', 'b'));
+    await click(page.off('Report', 'c'), safari);
+    focused(page.form('Report').children[0]);
+    await click(page.off('Report', 'b'), safari);
+    assert.deepEqual(page.tags('Report'), []);
+    focused(page.form('Report').children[0]);
+  }
+});
+
+test('the focus goes along when the person has moved it before the server answers', async (t) => {
+  const page = await withTags(t, item('Milk'), item('Report', ['a', 'b', 'c']));
+  // The button of the same tag, not the one in the same place
+  page.off('Report', 'a').on.click();
+  page.off('Report', 'b').focus();
+  await settled();
+  assert.deepEqual(page.tags('Report'), ['b', 'c']);
+  focused(page.off('Report', 'b'));
+
+  for (const to of [() => box(page.li('Milk')), () => page.byId.search]) {
+    due(page.li('Report')).on.change();
+    to().focus();
+    await settled();
+    focused(to());
+  }
+});
+
+test('after deleting the open item the focus is on the title of the next one, else of the one before, else on the box for a new item', async (t) => {
+  for (const safari of [false, true]) {
+    const page = await withTags(t, item('Milk', null, '9999-01-03'), item('Report', null, '9999-01-01'), item('Desk', null, '9999-01-04'), item('Oat milk', null, '9999-01-02'));
+    // The order that is on the page counts: Report, Oat milk, Milk, Desk
+    page.sort(true);
+    for (const [name, next] of [['Oat milk', 'Milk'], ['Desk', 'Milk'], ['Report', 'Milk']]) {
+      await click(removal(page.open(name)), safari);
+      assert.equal(page.titles().includes(name), false);
+      focused(title(page.li(next)), name);
+    }
+    await click(removal(page.open('Milk')), safari);
+    focused(page.byId.add.title);
+  }
+});
+
+test('when the open item drops out of the list with its tag, the focus goes where it goes after deleting', async (t) => {
+  const page = await withTags(t, item('Milk'), item('Report', ['work']), item('Bread'), item('Desk', ['work']), item('Lamp', ['work']));
+  page.press('work');
+  await click(page.off('Report', 'work'));
+  assert.deepEqual(page.titles(), ['Desk', 'Lamp']);
+  focused(title(page.li('Desk')));
+  await click(page.off('Lamp', 'work'));
+  assert.deepEqual(page.titles(), ['Desk']);
+  focused(title(page.li('Desk')));
+
+  await page.put('Desk', 'home');
+  page.press('work');
+  await page.put('Milk', 'work');
+  page.press('work');
+  page.type('desk');
+  await click(page.off('Desk', 'work'));
+  assert.deepEqual(page.titles(), []);
+  focused(page.byId.add.title);
+});
+
+test('after a refusal the item stays open and the focus stays on the field', async (t) => {
+  const page = await withTags(t, item('Milk'), item('Desk'));
+  const li = page.open('Milk');
+  const [field, button] = page.form('Milk').children;
+  for (const [from, act, reason] of [
+    [due(li), () => pick(due(li), '2026-02-30'), 'Pick a real date.'],
+    [repeat(li), () => pick(repeat(li), 'daily'), 'Set a due date first.'],
+    [field, () => page.put('Milk', ' '), 'Write something first.'],
+    [button, () => page.put('Milk', ' '), 'Write something first.'],
+  ]) {
+    page.byId.problem.textContent = '';
+    from.focus();
+    await act();
+    assert.equal(page.byId.problem.textContent, reason);
+    assert.equal(page.li('Milk') === li && isOpen(li), true, reason);
+    focused(from, reason);
+  }
+});
+
+/** Everything in the open item that can have the focus */
+const stops = (li) => inside(li).filter((e) => ['INPUT', 'SELECT', 'BUTTON'].includes(e.tagName));
+
+test('Esc closes the open item from anywhere in it, and the focus is on its title', async (t) => {
+  const page = await withTags(t, item('Milk'), item('Report', ['work']));
+  const all = stops(page.open('Report')).length;
+  // Checkbox, title, due date, repeat, Delete, the tag, the new tag and its button
+  assert.equal(all, 8);
+  for (let at = 0; at < all; at++) {
+    const from = stops(page.open('Report'))[at];
+    const name = `${from.tagName} ${at}`;
+    from.focus();
+    assert.equal(press('Escape'), 1, name);
+    assert.deepEqual(page.byId.items.children.map(isOpen), [false, false], name);
+    focused(title(page.li('Report')), name);
+  }
+  await settled();
+  assert.deepEqual(page.asked, []);
+});
+
+test('Esc does not close the open item while composing, with Ctrl, Alt or Cmd, or from elsewhere', async (t) => {
+  const page = await withTags(t, item('Milk'), item('Report', ['work']));
+  const nothing = (from, more) => {
+    from.focus();
+    assert.equal(press('Escape', more), 0);
+    assert.equal(isOpen(page.li('Report')), true);
+    focused(from);
+  };
+  const li = page.open('Report');
+  for (const more of [{ isComposing: true }, { ctrlKey: true }, { altKey: true }, { metaKey: true }]) {
+    for (const from of stops(li)) nothing(from, more);
+  }
+  for (const from of [page.byId.search, page.byId.add.title, page.byId.theme, ...stops(page.li('Milk'))]) nothing(from);
+
+  title(li).on.click();
+  title(page.li('Report')).focus();
+  assert.equal(press('Escape'), 0);
+  focused(title(page.li('Report')));
+});
+
+test('Esc closes only the help when that is open over an open item', async (t) => {
+  const page = await withTags(t, item('Milk'), item('Report', ['work']));
+  const from = title(page.open('Report'));
+  from.focus();
+  press('?');
+  assert.equal(press('Escape'), 1);
+  assert.equal(page.byId.help.open, false);
+  assert.equal(isOpen(page.li('Report')), true);
+  focused(from);
+});
+
+test('/, n and ? work from the title and the checkbox of an open item', async (t) => {
+  const page = await withTags(t, item('Milk'));
+  const li = page.open('Milk');
+  for (const from of [title(li), box(li)]) {
+    for (const [key, to] of [['/', page.byId.search], ['n', page.byId.add.title], ['?', page.byId.help]]) {
+      from.focus();
+      assert.equal(press(key), 1, key);
+      focused(to, key);
+    }
+    press('Escape');
+    assert.equal(isOpen(page.li('Milk')), true);
+  }
+});
+
 test('while the password is asked for, / and n move nowhere and no shortcut shows a problem', async (t) => {
   const { byId, locked } = await answered(t, 'locked', refused);
   locked(true);

@@ -13,6 +13,8 @@ let items = [];
 let picked = [];
 /** The id of the item that shows its fields, or null */
 let opened = null;
+/** What can have the focus in the list, in its order: the element, the id of its item and the name of the part of the item it is */
+let parts = [];
 /** How an item can repeat, and what the page calls it */
 const REPEATS = { '': 'No repeat', daily: 'Daily', weekly: 'Weekly', monthly: 'Monthly' };
 const device = matchMedia('(prefers-color-scheme: dark)');
@@ -45,6 +47,24 @@ function lock(on) {
   at('list').hidden = on;
 }
 
+/** Remembers an element of a row, so that the focus finds its way back when the row is made again */
+function part(item, name, element) {
+  parts.push({ id: item.id, name, element });
+}
+
+/** Puts the focus on what is now in the place of a part that had it. `old` is what `parts` was then */
+function refocus(from, old) {
+  const same = parts.filter((p) => p.id === from.id);
+  // After the last tag comes the field for a new one, so that is what takes the place of its button
+  const there = same.find((p) => p.name === from.name) ?? same[old.filter((p) => p.id === from.id).indexOf(from)];
+  const ids = old.filter((p) => p.name === 'title').map((p) => p.id);
+  const place = ids.indexOf(from.id);
+  // The item itself when it is closed now, or else the next one, or else the one before
+  const near = [...ids.slice(place), ...ids.slice(0, place).reverse()];
+  const title = near.map((id) => parts.find((p) => p.id === id && p.name === 'title')).find(Boolean);
+  ((there ?? title)?.element ?? form.title).focus();
+}
+
 /** The tags of an item, each with a button that takes it off, and the field that puts on one more */
 function tagsOf(item) {
   const all = document.createElement('div');
@@ -61,7 +81,12 @@ function tagsOf(item) {
     off.type = 'button';
     off.textContent = '×';
     off.setAttribute('aria-label', `Take tag ${tag} off ${item.title}`);
-    off.addEventListener('click', () => run('PATCH', `/${item.id}`, { untag: tag }));
+    off.addEventListener('click', () => {
+      // Safari does not move the focus to a button that is clicked
+      off.focus();
+      run('PATCH', `/${item.id}`, { untag: tag });
+    });
+    part(item, `tag ${tag}`, off);
     one.append(text, off);
     all.append(one);
   }
@@ -74,8 +99,13 @@ function tagsOf(item) {
   button.setAttribute('aria-label', `Add tag to ${item.title}`);
   add.addEventListener('submit', (e) => {
     e.preventDefault();
+    // Not on the field: it was the button that was clicked, in Safari
+    if (document.activeElement !== field) button.focus();
     run('PATCH', `/${item.id}`, { tag: field.value });
   });
+  // The first of the two gets the focus back, so after a press on the button the next tag can be typed
+  part(item, 'new tag', field);
+  part(item, 'new tag', button);
   add.append(field, button);
   all.append(add);
   return all;
@@ -96,6 +126,7 @@ function repeatOf(item) {
     // A refusal leaves the row as it is, so the field has to go back to what is set
     if (!(await run('PATCH', `/${item.id}`, { repeat: field.value || null }))) field.value = item.repeat ?? '';
   });
+  part(item, 'repeat', field);
   return field;
 }
 
@@ -110,7 +141,12 @@ function fieldsOf(item) {
   remove.type = 'button';
   remove.textContent = 'Delete';
   remove.setAttribute('aria-label', `Delete ${item.title}`);
-  remove.addEventListener('click', () => run('DELETE', `/${item.id}`));
+  remove.addEventListener('click', () => {
+    remove.focus();
+    run('DELETE', `/${item.id}`);
+  });
+  part(item, 'due', due);
+  part(item, 'remove', remove);
   return [due, repeatOf(item), remove, tagsOf(item)];
 }
 
@@ -131,12 +167,12 @@ function row(item) {
   title.textContent = item.title;
   title.setAttribute('aria-expanded', String(open));
   title.addEventListener('click', () => {
-    const place = [...at('items').children].indexOf(li);
+    title.focus();
     opened = open ? null : item.id;
     show();
-    // The same title in the new row
-    at('items').children[place].children[0].children[1].focus();
   });
+  part(item, 'done', box);
+  part(item, 'title', title);
   head.append(box, title);
   li.append(head);
   li.classList.toggle('done', item.done);
@@ -179,7 +215,7 @@ function filter(tag) {
   return button;
 }
 
-/** Shows the items that have the picked tags and match what is in the search field, in the order that the checkbox asks for */
+/** Shows the items that have the picked tags and match what is in the search field, in the order that the checkbox asks for. The focus stays where it is in the list */
 function show() {
   const tags = used(items);
   // A tag that no item has any more has no button to let go of it
@@ -187,7 +223,11 @@ function show() {
   at('tags').replaceChildren(...tags.map(filter));
   at('tags').hidden = tags.length === 0;
   const found = tagged(search(items, at('search').value), picked);
+  const old = parts;
+  const from = old.find((p) => p.element === document.activeElement);
+  parts = [];
   at('items').replaceChildren(...(at('sorted').checked ? byDue(found) : found).map(row));
+  if (from) refocus(from, old);
 }
 
 /** Shows the list the server answered with, or what went wrong. Asks for the password when the server wants it */
@@ -263,7 +303,8 @@ let before = null;
 document.addEventListener('keydown', (e) => {
   const { key, code, ctrlKey, altKey, metaKey, isComposing } = e;
   const { tagName: tag, type } = document.activeElement ?? {};
-  const does = action({ key, code, ctrlKey, altKey, metaKey, isComposing, tag, type, helpOpen: at('help').open });
+  const inItem = parts.some((p) => p.id === opened && p.element === document.activeElement);
+  const does = action({ key, code, ctrlKey, altKey, metaKey, isComposing, tag, type, inItem, helpOpen: at('help').open });
   if (!does) return;
   // While the password is asked for, these boxes are hidden
   if ((does === 'search' && at('list').hidden) || (does === 'add' && form.hidden)) return;
@@ -275,6 +316,12 @@ document.addEventListener('keydown', (e) => {
     at('help').showModal();
   }
   if (does === 'close') at('help').close();
+  if (does === 'fold') {
+    // From the checkbox too, which a closed item also has
+    parts.find((p) => p.id === opened && p.name === 'title').element.focus();
+    opened = null;
+    show();
+  }
 });
 at('help').addEventListener('close', () => before?.focus());
 device.addEventListener('change', paint);
