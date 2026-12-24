@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, before, test } from 'node:test';
 import { inspect } from 'node:util';
 import { createApp } from '../src/app.js';
@@ -95,6 +96,11 @@ test('the password form has a label and is hidden at first, and what it takes th
   assert.match(html, /<form id="add">[^]*<\/form>\s*<p id="problem" role="alert"><\/p>\s*<div id="list">[^]*id="search"[^]*id="left"[^]*id="items"[^]*id="empty"[^]*<\/div>\s*<dialog id="help"[^]*<\/dialog>\s*<\/main>/);
 });
 
+test('the trash is closed at first and comes after the list, in the part that the password form takes the place of', async () => {
+  const html = await (await fetch(home)).text();
+  assert.match(html, /<div id="list">[^]*<ul id="items"><\/ul>\s*<p id="empty" hidden>[^<]*<\/p>\s*<button id="trash" type="button" aria-expanded="false" aria-controls="bin">Trash<\/button>\s*<div id="bin" hidden>\s*<ul id="deleted"><\/ul>\s*<p id="none" hidden>Trash is empty\.<\/p>\s*<\/div>\s*<\/div>\s*<dialog id="help"/);
+});
+
 test('the buttons that switch the text size and the theme are next to the heading, and the module of the theme is served', async () => {
   assert.match(await (await fetch(home)).text(), /<header>\s*<h1>To-do<\/h1>\s*<div class="switches">\s*<button id="text" type="button"><\/button>\s*<button id="theme" type="button"><\/button>\s*<\/div>\s*<\/header>/);
   const css = await (await fetch(`${home}/style.css`)).text();
@@ -177,6 +183,190 @@ test('items added at the same moment are all kept, also after a restart', async 
   await start();
   const { body } = await call('GET', '/api/items');
   assert.equal(new Set(body.map((i) => i.title)).size, 20);
+});
+
+const MONTH = 30 * 24 * 60 * 60 * 1000;
+const GONE = { status: 404, body: { error: 'That item is gone.' } };
+
+/** An app of its own at a time that the test moves, with these items in the list */
+async function dated(t, ...titles) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-03-02T10:00:00.000Z') });
+  const file = join(await mkdtemp(join(folder, 'trash-')), 'items.db');
+  let server;
+  const start = async () => {
+    server = createApp({ file }).listen(0);
+    await once(server, 'listening');
+  };
+  await start();
+  t.after(() => server.close());
+  const ask = async (method, path, body) => {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}${path}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    return { status: res.status, body: await res.json() };
+  };
+  const good = async (...request) => {
+    const { status, body } = await ask(...request);
+    assert.equal(status, 200, request.join(' '));
+    return body;
+  };
+  for (const title of titles) await good('POST', '/api/items', { title });
+  return {
+    ask,
+    good,
+    items: await good('GET', '/api/items'),
+    tick: (ms) => t.mock.timers.tick(ms),
+    restart: async () => {
+      server.close();
+      await start();
+    },
+    /** The titles in the file itself, whatever the app says */
+    titles: () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        return db.prepare('SELECT title FROM items ORDER BY title').all().map((i) => i.title);
+      } finally {
+        db.close();
+      }
+    },
+  };
+}
+
+test('a deleted item is in the trash and in no answer with the list', async (t) => {
+  const { good, items: [milk, bread] } = await dated(t, 'Milk', 'Bread');
+  assert.deepEqual(await good('DELETE', `/api/items/${milk.id}`), [bread]);
+  assert.deepEqual(await good('GET', '/api/items'), [bread]);
+  assert.deepEqual(await good('GET', '/api/items?q=Milk'), []);
+  const [, eggs] = await good('POST', '/api/items', { title: 'Eggs' });
+  assert.deepEqual(await good('GET', '/api/items'), [bread, eggs]);
+  assert.deepEqual(await good('PATCH', `/api/items/${eggs.id}`, { done: true }), [bread, { ...eggs, done: true }]);
+  assert.deepEqual(await good('DELETE', `/api/items/${eggs.id}`), [bread]);
+  assert.deepEqual((await good('GET', '/api/trash')).map((i) => i.id), [eggs.id, milk.id]);
+});
+
+test('the trash has the last deleted first, as they were, with the time of deletion and the end of the 30 days', async (t) => {
+  const { good, tick, items: [milk, bread, eggs] } = await dated(t, 'Milk', 'Bread', 'Eggs');
+  assert.deepEqual(await good('GET', '/api/trash'), []);
+  await good('PATCH', `/api/items/${bread.id}`, { done: true, due: '2026-12-31' });
+  for (const { id } of [bread, eggs, milk]) {
+    tick(60_000);
+    await good('DELETE', `/api/items/${id}`);
+  }
+  tick(60_000);
+  assert.deepEqual(await good('GET', '/api/trash'), [
+    { ...milk, deleted: '2026-03-02T10:03:00.000Z', gone: '2026-04-01T10:03:00.000Z' },
+    { ...eggs, deleted: '2026-03-02T10:02:00.000Z', gone: '2026-04-01T10:02:00.000Z' },
+    { ...bread, done: true, due: '2026-12-31', deleted: '2026-03-02T10:01:00.000Z', gone: '2026-04-01T10:01:00.000Z' },
+  ]);
+});
+
+test('a restored item is last in the list, as it was, and can be changed again', async (t) => {
+  const { good, tick, items: [milk, bread] } = await dated(t, 'Milk', 'Bread');
+  const path = `/api/items/${milk.id}`;
+  const [before] = await good('PATCH', path, { title: 'Oat milk', done: true, due: '2026-12-31' });
+  await good('DELETE', path);
+  tick(60_000);
+  const [, eggs] = await good('POST', '/api/items', { title: 'Eggs' });
+  assert.deepEqual(await good('POST', `/api/trash/${milk.id}/restore`), [bread, eggs, before]);
+  assert.deepEqual(await good('GET', '/api/items'), [bread, eggs, before]);
+  assert.deepEqual(await good('GET', '/api/trash'), []);
+  assert.deepEqual(await good('PATCH', path, { done: false }), [bread, eggs, { ...before, done: false }]);
+});
+
+test('an item in the trash cannot be changed or deleted again, and only what is there can be restored', async (t) => {
+  const { ask, good, tick, items: [milk, bread, eggs] } = await dated(t, 'Milk', 'Bread', 'Eggs');
+  for (const { id } of [milk, eggs]) await good('DELETE', `/api/items/${id}`);
+  await good('POST', `/api/trash/${eggs.id}/restore`);
+  const kept = [await good('GET', '/api/items'), await good('GET', '/api/trash')];
+  // Later, so that a second deletion would show in the time
+  tick(60_000);
+  assert.deepEqual(await ask('PATCH', `/api/items/${milk.id}`, { title: 'Oat milk' }), GONE);
+  assert.deepEqual(await ask('DELETE', `/api/items/${milk.id}`), GONE);
+  for (const id of [bread.id, eggs.id, 'none']) assert.deepEqual(await ask('POST', `/api/trash/${id}/restore`), GONE);
+  assert.deepEqual([await good('GET', '/api/items'), await good('GET', '/api/trash')], kept);
+});
+
+test('a millisecond before the 30 days are over an item can still be restored', async (t) => {
+  const { good, tick, items: [milk, bread] } = await dated(t, 'Milk', 'Bread');
+  await good('DELETE', `/api/items/${milk.id}`);
+  tick(MONTH - 1);
+  assert.deepEqual((await good('GET', '/api/trash')).map((i) => i.id), [milk.id]);
+  assert.deepEqual(await good('POST', `/api/trash/${milk.id}/restore`), [bread, milk]);
+  tick(MONTH);
+  assert.deepEqual(await good('GET', '/api/trash'), []);
+  assert.deepEqual(await good('GET', '/api/items'), [bread, milk]);
+});
+
+test('from 30 days on an item cannot be restored and is not in the trash', async (t) => {
+  const { ask, good, tick, items: [milk, bread] } = await dated(t, 'Milk', 'Bread');
+  await good('DELETE', `/api/items/${milk.id}`);
+  tick(MONTH);
+  // First, while the row is still in the file
+  assert.deepEqual(await ask('POST', `/api/trash/${milk.id}/restore`), GONE);
+  assert.deepEqual(await good('GET', '/api/items'), [bread]);
+  assert.deepEqual(await good('GET', '/api/trash'), []);
+  assert.deepEqual(await ask('POST', `/api/trash/${milk.id}/restore`), GONE);
+  assert.deepEqual(await good('GET', '/api/items'), [bread]);
+});
+
+test('after 30 days the row goes from the file when the trash is asked for or a change is accepted, and no other row', async (t) => {
+  const requests = {
+    'GET trash': () => ['GET', '/api/trash'],
+    POST: () => ['POST', '/api/items', { title: 'New' }],
+    PATCH: ({ bread }) => ['PATCH', `/api/items/${bread.id}`, { done: true }],
+    DELETE: ({ bread }) => ['DELETE', `/api/items/${bread.id}`],
+    restore: ({ eggs }) => ['POST', `/api/trash/${eggs.id}/restore`],
+  };
+  for (const [name, request] of Object.entries(requests)) {
+    await t.test(name, async (t) => {
+      const { good, tick, titles, items: [milk, bread, eggs] } = await dated(t, 'Milk', 'Bread', 'Eggs');
+      await good('DELETE', `/api/items/${milk.id}`);
+      tick(1);
+      await good('DELETE', `/api/items/${eggs.id}`);
+      tick(MONTH - 1);
+      assert.deepEqual(titles(), ['Bread', 'Eggs', 'Milk']);
+      await good(...request({ bread, eggs }));
+      assert.deepEqual(titles(), ['Bread', 'Eggs', ...(name === 'POST' ? ['New'] : [])]);
+    });
+  }
+});
+
+test('the trash is the same after a restart, and an item can be restored from it', async (t) => {
+  const { good, tick, restart, items: [milk, bread, eggs] } = await dated(t, 'Milk', 'Bread', 'Eggs');
+  for (const { id } of [eggs, milk]) {
+    await good('DELETE', `/api/items/${id}`);
+    tick(60_000);
+  }
+  const kept = await good('GET', '/api/trash');
+  assert.deepEqual(kept.map((i) => i.id), [milk.id, eggs.id]);
+  await restart();
+  assert.deepEqual(await good('GET', '/api/trash'), kept);
+  assert.deepEqual(await good('POST', `/api/trash/${eggs.id}/restore`), [bread, eggs]);
+});
+
+test('a deleted item keeps its tags in the trash, after a restart and when it is restored, and can be tagged again', async (t) => {
+  const { good, restart, items: [milk, bread] } = await dated(t, 'Milk', 'Bread');
+  const path = `/api/items/${milk.id}`;
+  await good('PATCH', path, { tag: 'work' });
+  await good('PATCH', path, { tag: 'Home' });
+  const tagged = (...tags) => ({ ...milk, tags });
+  await good('DELETE', path);
+  assert.deepEqual((await good('GET', '/api/trash')).map((i) => i.tags), [['work', 'Home']]);
+  await restart();
+  assert.deepEqual(await good('POST', `/api/trash/${milk.id}/restore`), [bread, tagged('work', 'Home')]);
+  assert.deepEqual(await good('GET', '/api/items'), [bread, tagged('work', 'Home')]);
+  assert.deepEqual(await good('PATCH', path, { tag: 'shop' }), [bread, tagged('work', 'Home', 'shop')]);
+  assert.deepEqual(await good('PATCH', path, { untag: 'WORK' }), [bread, tagged('Home', 'shop')]);
+});
+
+test('an item in the trash is not found by its tag, and no tag is put on or taken off it', async (t) => {
+  const { ask, good, items: [milk, oat] } = await dated(t, 'Milk', 'Oat milk');
+  for (const { id } of [milk, oat]) await good('PATCH', `/api/items/${id}`, { tag: 'work' });
+  await good('PATCH', `/api/items/${milk.id}`, { tag: 'home' });
+  await good('DELETE', `/api/items/${milk.id}`);
+  for (const query of ['?tag=work', '?tag=work&q=milk']) assert.deepEqual(await good('GET', `/api/items${query}`), [{ ...oat, tags: ['work'] }]);
+  for (const query of ['?tag=home', '?tag=home&q=milk']) assert.deepEqual(await good('GET', `/api/items${query}`), []);
+
+  for (const body of [{ tag: 'shop' }, { untag: 'work' }]) assert.deepEqual(await ask('PATCH', `/api/items/${milk.id}`, body), GONE);
+  assert.deepEqual((await good('GET', '/api/trash')).map((i) => i.tags), [['work', 'home']]);
 });
 
 /** The list with only these titles in it, and what takes them out again */
@@ -371,6 +561,32 @@ test('with a password the list is neither shown nor changed without the cookie',
   }
   assert.deepEqual(await readFile(file), kept);
   assert.equal((await login('nope')).cookie, null);
+});
+
+test('with a password the trash is neither shown nor restored from without the cookie', async (t) => {
+  const { file, ask, enter } = await locked(t);
+  const cookie = await enter();
+  const good = async (method, path, body) => {
+    const { status, text } = await ask(method, path, { cookie, body });
+    assert.equal(status, 200);
+    return JSON.parse(text);
+  };
+  const [item] = await good('POST', '/api/items', { title: 'Milk' });
+  await good('DELETE', `/api/items/${item.id}`);
+  const kept = await readFile(file);
+  const requests = [
+    ['GET', '/api/trash'],
+    ['POST', `/api/trash/${item.id}/restore`],
+  ];
+  for (const headers of [{}, { cookie: `${cookie.split('=')[0]}=made-up` }]) {
+    for (const [method, path] of requests) {
+      const { status, text } = await ask(method, path, headers);
+      assert.deepEqual({ status, body: JSON.parse(text) }, { status: 401, body: { error: 'Enter the password first.' } }, `${method} ${path}`);
+    }
+  }
+  assert.deepEqual(await readFile(file), kept);
+  assert.deepEqual((await good(...requests[0])).map((i) => i.id), [item.id]);
+  assert.deepEqual(await good(...requests[1]), [item]);
 });
 
 test('the cookie from the right password opens the list, also next to other cookies', async (t) => {

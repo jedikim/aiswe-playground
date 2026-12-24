@@ -31,6 +31,28 @@ test('the list is the same after opening the file again, in the same order', asy
   assert.deepEqual(await open(file).read(), [bread, eggs]);
 });
 
+test('the time an item was deleted is kept as it was written, and an item without one has none', async () => {
+  const file = join(folder, 'deleted.db');
+  const items = [{ ...bread, deleted: '2026-12-24T01:02:03.000Z' }, milk, { ...eggs, deleted: '2026-12-23T01:02:03.000Z' }];
+  await open(file).update(() => items);
+  assert.deepEqual(await open(file).read(), items);
+});
+
+test('a database from before the time of deletion was kept opens with all its items, and can keep it from then on', async () => {
+  const file = join(folder, 'undeleted.db');
+  const items = [milk, bread, { ...eggs, due: '2027-01-01' }];
+  const db = new DatabaseSync(file);
+  db.exec('CREATE TABLE items (position INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, title TEXT NOT NULL, done INTEGER NOT NULL, created TEXT NOT NULL, due TEXT)');
+  const insert = db.prepare('INSERT INTO items (position, id, title, done, created, due) VALUES (?, ?, ?, ?, ?, ?)');
+  items.forEach((i, n) => insert.run(n, i.id, i.title, i.done ? 1 : 0, i.created, i.due ?? null));
+  db.close();
+  for (const time of ['first', 'second']) assert.deepEqual(await open(file).read(), items, time);
+
+  const changed = [milk, { ...bread, deleted: '2026-12-24T01:02:03.000Z' }, items[2]];
+  await open(file).update(() => changed);
+  assert.deepEqual(await open(file).read(), changed);
+});
+
 test('a title comes back exactly as it was, also with half of a surrogate pair', async () => {
   const file = join(folder, 'titles.db');
   const items = ['a\ud800b', '\udc00', '우유 \ud83d', '🥛', 'a\0b'].map((title, n) => ({ ...milk, id: `item-${n}`, title }));
@@ -201,6 +223,40 @@ test('an old items.json is also taken over into a database from before there wer
   const { file } = await used([milk, bread]);
   untagged(file, [eggs], 0);
   for (const time of ['first', 'second']) assert.deepEqual(await open(file).read(), [milk, bread, eggs], time);
+});
+
+test('a database that has tags but is from before there was a trash keeps both, and can keep the time of deletion next to the tags', async () => {
+  const file = join(folder, 'tagged-undeleted.db');
+  const items = [{ ...milk, tags: ['shop', 'Home'] }, bread, { ...eggs, tags: ['장보기'] }];
+  const db = new DatabaseSync(file);
+  db.exec('CREATE TABLE items (position INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, title TEXT NOT NULL, done INTEGER NOT NULL, created TEXT NOT NULL, due TEXT, tags TEXT)');
+  const insert = db.prepare('INSERT INTO items (position, id, title, done, created, due, tags) VALUES (?, ?, ?, ?, ?, ?, ?)');
+  items.forEach((i, n) => insert.run(n, i.id, i.title, i.done ? 1 : 0, i.created, i.due ?? null, i.tags ? JSON.stringify(i.tags) : null));
+  db.close();
+  for (const time of ['first', 'second']) assert.deepEqual(await open(file).read(), items, time);
+
+  const changed = [{ ...items[0], deleted: '2026-12-24T01:02:03.000Z' }, { ...bread, deleted: '2026-12-23T01:02:03.000Z' }, items[2]];
+  await open(file).update(() => changed);
+  for (const time of ['first', 'second']) assert.deepEqual(await open(file).read(), changed, time);
+});
+
+test('a database that has tags and repeats but is from before there was a trash keeps them, and can keep the time of deletion next to them', async () => {
+  const file = join(folder, 'repeated-undeleted.db');
+  const items = [
+    { ...bread, tags: ['shop', 'Home'], repeat: 'monthly', repeatDay: 31, repeated: true },
+    milk,
+    { ...eggs, due: '2027-01-01', tags: ['장보기'], repeat: 'weekly' },
+  ];
+  const db = new DatabaseSync(file);
+  db.exec('CREATE TABLE items (position INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, title TEXT NOT NULL, done INTEGER NOT NULL, created TEXT NOT NULL, due TEXT, tags TEXT, repeat TEXT, repeatDay INTEGER, repeated INTEGER)');
+  const insert = db.prepare('INSERT INTO items (position, id, title, done, created, due, tags, repeat, repeatDay, repeated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  items.forEach((i, n) => insert.run(n, i.id, i.title, i.done ? 1 : 0, i.created, i.due ?? null, i.tags ? JSON.stringify(i.tags) : null, i.repeat ?? null, i.repeatDay ?? null, i.repeated ? 1 : null));
+  db.close();
+  for (const time of ['first', 'second']) assert.deepEqual(await open(file).read(), items, time);
+
+  const changed = [{ ...items[0], deleted: '2026-12-24T01:02:03.000Z' }, milk, { ...items[2], deleted: '2026-12-23T01:02:03.000Z' }];
+  await open(file).update(() => changed);
+  for (const time of ['first', 'second']) assert.deepEqual(await open(file).read(), changed, time);
 });
 
 /** Makes the database the way it was made when there were tags and no repeats */

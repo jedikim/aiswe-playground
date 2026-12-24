@@ -44,6 +44,11 @@
         </p>
         <ul id="items"></ul>
         <p id="empty" hidden>Nothing to do yet.</p>
+        <button id="trash" type="button" aria-expanded="false" aria-controls="bin">Trash</button>
+        <div id="bin" hidden>
+          <ul id="deleted"></ul>
+          <p id="none" hidden>Trash is empty.</p>
+        </div>
       </div>
       <dialog id="help" aria-labelledby="help-name">
         <h2 id="help-name">Keyboard shortcuts</h2>

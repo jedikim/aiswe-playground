@@ -45,6 +45,7 @@ function lock(on) {
   at('login').hidden = !on;
   form.hidden = on;
   at('list').hidden = on;
+  if (on) unfold(false);
 }
 
 /** Remembers an element of a row, so that the focus finds its way back when the row is made again */
@@ -87,7 +88,7 @@ function tagsOf(item) {
     off.addEventListener('click', () => {
       // Safari does not move the focus to a button that is clicked
       off.focus();
-      run('PATCH', `/${item.id}`, { untag: tag });
+      run('PATCH', `/api/items/${item.id}`, { untag: tag });
     });
     part(item, `tag ${tag}`, off);
     one.append(text, off);
@@ -105,7 +106,7 @@ function tagsOf(item) {
     // Not on the field: it was the button that was clicked, in Safari
     if (document.activeElement !== field) button.focus();
     const tag = field.value;
-    if (!(await run('PATCH', `/${item.id}`, { tag }))) return;
+    if (!(await run('PATCH', `/api/items/${item.id}`, { tag }))) return;
     const next = partOf(item.id, 'new tag')?.element;
     // The person can already have typed another one
     if (next?.value === tag) next.value = '';
@@ -132,7 +133,7 @@ function repeatOf(item) {
   field.setAttribute('aria-label', `Repeat ${item.title}`);
   field.addEventListener('change', async () => {
     // A refusal leaves the row as it is, so the field has to go back to what is set
-    if (!(await run('PATCH', `/${item.id}`, { repeat: field.value || null }))) field.value = item.repeat ?? '';
+    if (!(await run('PATCH', `/api/items/${item.id}`, { repeat: field.value || null }))) field.value = item.repeat ?? '';
   });
   part(item, 'repeat', field);
   return field;
@@ -173,7 +174,7 @@ function dueOf(item) {
   let unsaved = false;
   const save = (until) => {
     unsaved = false;
-    run('PATCH', `/${item.id}`, { due: field.value || null }, until);
+    run('PATCH', `/api/items/${item.id}`, { due: field.value || null }, until);
   };
   field.type = 'date';
   field.value = item.due ?? '';
@@ -206,7 +207,7 @@ function fieldsOf(item) {
   remove.setAttribute('aria-label', `Delete ${item.title}`);
   remove.addEventListener('click', () => {
     remove.focus();
-    run('DELETE', `/${item.id}`);
+    move('DELETE', `/api/items/${item.id}`);
   });
   part(item, 'remove', remove);
   return [due, repeatOf(item), remove, tagsOf(item)];
@@ -223,7 +224,7 @@ function row(item) {
   box.type = 'checkbox';
   box.checked = item.done;
   box.setAttribute('aria-label', `Done ${item.title}`);
-  box.addEventListener('change', () => run('PATCH', `/${item.id}`, { done: box.checked, today: today(new Date()) }));
+  box.addEventListener('change', () => run('PATCH', `/api/items/${item.id}`, { done: box.checked, today: today(new Date()) }));
   title.type = 'button';
   title.className = 'title';
   title.textContent = item.title;
@@ -260,6 +261,22 @@ function row(item) {
   return li;
 }
 
+/** An item in the trash, with the day it goes for good */
+function trashed(item) {
+  const li = document.createElement('li');
+  const title = document.createElement('span');
+  const gone = document.createElement('span');
+  const restore = document.createElement('button');
+  title.textContent = item.title;
+  gone.textContent = `Gone on ${today(new Date(item.gone))}`;
+  restore.type = 'button';
+  restore.textContent = 'Restore';
+  restore.setAttribute('aria-label', `Restore ${item.title}`);
+  restore.addEventListener('click', () => move('POST', `/api/trash/${item.id}/restore`));
+  li.append(title, gone, restore);
+  return li;
+}
+
 /** The button that picks a tag to filter by, or lets go of it */
 function filter(tag) {
   const button = document.createElement('button');
@@ -281,6 +298,8 @@ function show() {
   const tags = used(items);
   // A tag that no item has any more has no button to let go of it
   picked = picked.filter((p) => tags.some((t) => t.toLowerCase() === p));
+  // A deleted item can come back from the trash, and is closed then
+  if (!items.some((i) => i.id === opened)) opened = null;
   const tag = [...at('tags').children].find((b) => b === document.activeElement)?.textContent.toLowerCase();
   at('tags').replaceChildren(...tags.map(filter));
   at('tags').children[tags.findIndex((t) => t.toLowerCase() === tag)]?.focus();
@@ -299,45 +318,94 @@ function show() {
   release?.();
 }
 
-/** How many requests were sent. Their answers can come in another order, so these are the last one that the list is from, and the last one that said what went wrong or that nothing did */
+/** How many requests were sent, and which of them gave the reason that is on the page, or 0 when there is none */
 let sent = 0;
-let listed = 0;
-let told = 0;
+let refused = 0;
 
-/** Says what went wrong with a request, or '' for nothing, unless a later one has already told how it went */
+/** Says what went wrong with a request, or '' for nothing. An earlier one can end last, and then the reason of the later one stays */
 function tell(mine, problem) {
-  if (mine < told) return;
-  told = mine;
+  if (mine < refused) return;
+  refused = problem ? mine : 0;
   at('problem').textContent = problem;
 }
 
-/** Shows the list the server answered with, after `until` when that is given, or what went wrong. Asks for the password when the server wants it */
-async function run(method, path = '', body, until) {
+/** Shows what went wrong with a request, and asks for the password when the server wants it */
+function failed(mine, e) {
+  tell(mine, e.message);
+  if (e.status === 401) {
+    lock(true);
+    at('password').focus();
+  }
+}
+
+/** How many changes the server has accepted */
+let changes = 0;
+/** The last change, done when the server has answered it */
+let last = Promise.resolve();
+
+/** Sends a change after the ones before it are answered, also when they were refused. So the last answer has the newest list */
+function change(...request) {
+  const answer = last.then(() => call(...request));
+  last = answer.catch(() => {});
+  return answer;
+}
+
+/** Shows the list the server answered with, after `until` when that is given, or what went wrong. A list asked for before an accepted change is out of date, so nothing is done with it */
+async function run(method, path = '/api/items', body, until) {
   const mine = ++sent;
+  const known = changes;
+  const outdated = () => method === 'GET' && changes !== known;
   try {
-    const got = await call(method, `/api/items${path}`, body);
-    if (mine > listed) {
-      listed = mine;
-      items = got;
-    }
+    const got = await (method === 'GET' ? call : change)(method, path, body);
+    if (outdated()) return true;
+    if (method !== 'GET') changes++;
+    items = got;
     if (until) await until;
-    // The answer to a later request has this change too, and shows itself
-    if (mine === listed) {
-      show();
-      at('left').textContent = left(items);
-      at('left').hidden = items.length === 0;
-      at('empty').hidden = items.length > 0;
-    }
+    show();
+    at('left').textContent = left(items);
+    at('left').hidden = items.length === 0;
+    at('empty').hidden = items.length > 0;
     tell(mine, '');
     return true;
   } catch (e) {
-    tell(mine, e.message);
-    if (e.status === 401) {
-      lock(true);
-      at('password').focus();
-    }
+    if (outdated()) return true;
+    failed(mine, e);
     return false;
   }
+}
+
+/** Goes up when the trash is asked for, opened or closed, so an answer from before that can be told apart */
+let turn = 0;
+
+/** Opens or closes the trash, with nothing in it until the server has answered */
+function unfold(on) {
+  turn++;
+  at('bin').hidden = !on;
+  at('trash').setAttribute('aria-expanded', String(on));
+  at('deleted').replaceChildren();
+  at('none').hidden = true;
+}
+
+/** Fills the open trash, unless it was closed or asked for again in the meantime. When it goes wrong the trash closes, so it never shows what is no longer true */
+async function fill() {
+  const mine = ++turn;
+  const asked = ++sent;
+  try {
+    const found = await call('GET', '/api/trash');
+    if (mine !== turn) return;
+    at('deleted').replaceChildren(...found.map(trashed));
+    at('none').hidden = found.length > 0;
+    tell(asked, '');
+  } catch (e) {
+    if (mine !== turn) return;
+    unfold(false);
+    failed(asked, e);
+  }
+}
+
+/** Moves an item into the trash or out of it. The trash is only asked for again when it is open */
+async function move(method, path) {
+  if ((await run(method, path)) && !at('bin').hidden) await fill();
 }
 
 at('login').addEventListener('submit', async (e) => {
@@ -365,11 +433,15 @@ function paint() {
 
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
-  if (await run('POST', '', { title: form.title.value })) form.title.value = '';
+  if (await run('POST', '/api/items', { title: form.title.value })) form.title.value = '';
   form.title.focus();
 });
 at('search').addEventListener('input', show);
 at('sorted').addEventListener('change', show);
+at('trash').addEventListener('click', () => {
+  unfold(at('bin').hidden);
+  if (!at('bin').hidden) fill();
+});
 at('theme').addEventListener('click', () => {
   chosen = other(current(chosen, device.matches));
   paint();
