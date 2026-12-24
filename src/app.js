@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
+import { createGate } from './gate.js';
 import { add, change, ListError, remove, search } from './list.js';
 import { open } from './store.js';
 
@@ -12,6 +13,7 @@ const PAGES = {
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
 };
 const LARGEST = 10_000;
+const COOKIE = 'playground';
 
 async function sent(req) {
   let text = '';
@@ -26,9 +28,16 @@ async function sent(req) {
   throw new ListError(400, 'Send JSON.');
 }
 
-/** GET /api/items, POST /api/items, PATCH and DELETE /api/items/<id>. Each answers with the whole list, only GET with ?q= leaves out what does not match */
-export function createApp({ file }) {
+/** The token in the cookie of this request, if it has one */
+const token = (req) => new RegExp(`(?:^|; *)${COOKIE}=([^;]*)`).exec(req.headers.cookie ?? '')?.[1];
+
+/**
+ * GET /api/items, POST /api/items, PATCH and DELETE /api/items/<id>. Each answers with the whole list, only GET with ?q= leaves out what does not match.
+ * With a password they need the cookie that POST /api/login gives for { password }
+ */
+export function createApp({ file, password }) {
   const store = open(file);
+  const gate = password ? createGate(password) : null;
   const answer = async (req, path, query) => {
     if (path === '/api/items') {
       if (req.method === 'GET') return search(await store.read(), query.get('q'));
@@ -50,9 +59,16 @@ export function createApp({ file }) {
     // With its "?": URLSearchParams takes one off, so a second one stays part of the name
     const query = new URLSearchParams(req.url.slice(path.length));
     const page = req.method === 'GET' && Object.hasOwn(PAGES, path) && PAGES[path];
-    const reply = (status, type, body) => res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' }).end(body);
+    const reply = (status, type, body, more) => res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store', ...more }).end(body);
     try {
       if (page) return reply(200, page[1], await readFile(new URL(`../public/${page[0]}`, import.meta.url)));
+      if (gate && path === '/api/login' && req.method === 'POST') {
+        // Not X-Forwarded-For: anybody can write that, and get around the wait
+        const address = req.socket.remoteAddress;
+        const made = gate.enter((await sent(req)).password, { address, now: Date.now() });
+        return reply(200, 'application/json', '{}', { 'set-cookie': `${COOKIE}=${made}; HttpOnly; SameSite=Strict; Path=/` });
+      }
+      if (gate && path.startsWith('/api/') && !gate.knows(token(req))) throw new ListError(401, 'Enter the password first.');
       reply(200, 'application/json', JSON.stringify(await answer(req, path, query)));
     } catch (e) {
       const known = e instanceof ListError;
