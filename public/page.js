@@ -5,7 +5,7 @@ import { left } from './left.js';
 import { search } from './search.js';
 import { tagged, used } from './tags.js';
 import { current, other } from './theme.js';
-import { applied, counted, drop, marked, newId, newKey, refusal, reject, rejected, request, store, unmade, waiting } from './waiting.js';
+import { TURN, applied, counted, drop, endTurn, marked, myTurn, newId, newKey, refusal, rejected, rejection, request, store, unmade, waiting } from './waiting.js';
 
 const at = (id) => document.getElementById(id);
 const form = at('add');
@@ -42,6 +42,10 @@ const LARGEST_FILE = 5 * 1024 * 1024;
 /** How long the server has for its answer, and how long the page waits before it asks again while offline, in milliseconds. Together they stay under the 10 seconds in which the page notices that the server is back */
 const LIMIT = 5000;
 const AGAIN = 3000;
+/** How long the page waits before it looks again whether it has the turn to send, in milliseconds. What another tab has written is there by then */
+const LOOK = 200;
+/** What tells this tab from the others then */
+const TAB = newId();
 
 /** Whether this is what the app answers when it accepts a request: the list or the trash, the list in an object for an import, and an empty object for the password */
 function fromApp(path, got) {
@@ -77,14 +81,44 @@ function keep(got) {
   save(got);
 }
 
+/** What has no room on the device: the copy of the list, or null, and the refused changes that nobody has dismissed yet, by their keys */
+let copy = null;
+const untold = new Map();
+
 /** Writes a list to the device, unless the same is there already */
 function save(list) {
   const text = JSON.stringify(list);
   try {
     if (text !== localStorage.getItem('list')) localStorage.setItem('list', text);
+    copy = null;
   } catch {
-    // Then the page has no list, or an older one, when it is opened without the server
+    // Until it is written, the page has no list, or an older one, when it is opened without the server
+    copy = list;
   }
+}
+
+/** Writes something to the device that counts more than the copy of the list, which makes room for it. Throws when there is still none. settle() has to come after it */
+function roomFor(write) {
+  try {
+    return write();
+  } catch {
+    copy ??= stored();
+    drop(localStorage, 'list');
+    return write();
+  }
+}
+
+/** Writes what had no room on the device, as far as it fits now: the refused changes first */
+function settle() {
+  for (const [key, one] of untold) {
+    try {
+      roomFor(() => store(localStorage, key, one));
+      untold.delete(key);
+    } catch {
+      // It stays on the page, and is tried again when something was taken off the device
+    }
+  }
+  if (copy) save(copy);
 }
 
 /** The list on the device, or null when there is none to show */
@@ -126,9 +160,18 @@ function lock(on) {
   notice();
 }
 
-/** Remembers an element of a row, so that the focus finds its way back when the row is made again */
-function part(item, name, element) {
-  parts.push({ id: item.id, name, element });
+/** Remembers an element of a row, so that the focus finds its way back when the row is made again. `again` is for an element that can stay: it brings it to what the item is then, and remembers it again */
+function part(item, name, element, again) {
+  parts.push({ id: item.id, name, element, again });
+}
+
+/** Puts these into an element instead of what is in it. `stays` can be one of them that is in it already. It is not taken out in between: the focus would go, and with it a date that is half typed */
+function fillWith(parent, children, stays) {
+  if (!stays) return parent.replaceChildren(...children);
+  for (const child of [...parent.children]) if (child !== stays) parent.removeChild(child);
+  const place = children.indexOf(stays);
+  for (const child of children.slice(0, place)) parent.insertBefore(child, stays);
+  parent.append(...children.slice(place + 1));
 }
 
 /** The part of an item with this name, or undefined when it is not on the page */
@@ -258,9 +301,14 @@ function dueOf(item) {
     unsaved = false;
     run('PATCH', `/api/items/${item.id}`, { due: field.value || null }, until);
   };
+  const again = (now) => {
+    const due = now.due ?? '';
+    if (!unsaved && field.value !== due) field.value = due;
+    field.setAttribute('aria-label', `Due date for ${now.title}`);
+    needing(field);
+    part(now, 'due', field, again);
+  };
   field.type = 'date';
-  field.value = item.due ?? '';
-  field.setAttribute('aria-label', `Due date for ${item.title}`);
   field.addEventListener('keydown', ({ key, altKey }) => {
     if (key === 'Enter' && unsaved) save();
     // Space, F4 and Alt with an arrow open the calendar, which can keep the keyup for itself
@@ -276,14 +324,14 @@ function dueOf(item) {
     // In another window the person can still come back to finish the date: then the field is still the active one
     if (unsaved && item.id === opened && document.activeElement !== field) save(pressed());
   });
-  needing(field);
-  part(item, 'due', field);
+  again(item);
   return field;
 }
 
-/** The fields and the button that change an item, which only the open one has */
-function fieldsOf(item) {
-  const due = dueOf(item);
+/** The fields and the button that change an item, which only the open one has. `kept` is the part with the field for the due date when that stays */
+function fieldsOf(item, kept) {
+  const due = kept?.element ?? dueOf(item);
+  kept?.again(item);
   const remove = document.createElement('button');
   remove.type = 'button';
   remove.textContent = 'Delete';
@@ -296,9 +344,9 @@ function fieldsOf(item) {
   return [due, repeatOf(item), remove, tagsOf(item)];
 }
 
-/** A row of the list. `waits` is whether a change of the item is not sent yet */
-function row(item, waits) {
-  const li = document.createElement('li');
+/** A row of the list. `waits` is whether a change of the item is not sent yet. With `kept`, the part with a field that stays, it is the row that has that already */
+function row(item, waits, kept) {
+  const li = kept?.element.parentElement ?? document.createElement('li');
   const head = document.createElement('div');
   const box = document.createElement('input');
   const title = document.createElement('button');
@@ -324,7 +372,6 @@ function row(item, waits) {
   part(item, 'done', box);
   part(item, 'title', title);
   head.append(box, title);
-  li.append(head);
   li.classList.toggle('done', item.done);
   const overdue = late(item, today(new Date()));
   li.classList.toggle('late', overdue);
@@ -341,8 +388,9 @@ function row(item, waits) {
     summary.append(mark);
   }
   if (open) {
-    li.append(...fieldsOf(item));
+    fillWith(li, [head, ...fieldsOf(item, kept)], kept?.element);
   } else {
+    li.append(head);
     const texts = (all) =>
       all.filter(Boolean).map((text) => {
         const one = document.createElement('span');
@@ -437,9 +485,12 @@ function show() {
   const from = old.find((p) => p.element === document.activeElement);
   // Somebody can be typing a tag when the answer to something else comes
   const typed = partOf(opened, 'new tag')?.element.value;
+  // Or a date, also in another window for a while. Then that field stays, with what is typed in it. Offline it is switched off like the others
+  const kept = from?.name === 'due' && from.id === opened && !offline ? from : undefined;
   parts = [];
   lines = [];
-  at('items').replaceChildren(...(at('sorted').checked ? byDue(found) : found).map((item) => row(item, marks.has(item.id))));
+  const rows = (at('sorted').checked ? byDue(found) : found).map((item) => row(item, marks.has(item.id), kept?.id === item.id ? kept : undefined));
+  fillWith(at('items'), rows, rows.find((li) => li === kept?.element.parentElement));
   fit();
   const field = partOf(opened, 'new tag')?.element;
   if (typed && field) field.value = typed;
@@ -487,7 +538,9 @@ function noticeOf(one) {
   button.setAttribute('aria-label', `Dismiss: ${unmade(one)}`);
   button.addEventListener('click', () => {
     button.focus();
+    untold.delete(one.key);
     drop(localStorage, one.key);
+    settle();
     showRejected();
   });
   li.append(text, button);
@@ -496,7 +549,7 @@ function noticeOf(one) {
 
 /** Shows the waiting changes that the server has refused, until they are dismissed. The other notices stay as they are, since a screen reader reads what is put on the page. The focus goes from a dismissed one to the next, else to the one before, else to the box for a new item */
 function showRejected() {
-  const all = onDevice(rejected);
+  const all = [...onDevice(rejected), ...Array.from(untold, ([key, one]) => ({ ...one, key }))];
   for (const one of all) {
     if (notices.has(one.key)) continue;
     notices.set(one.key, noticeOf(one));
@@ -530,7 +583,7 @@ function reached(on, mine) {
   offline = !on;
   if (offline) {
     unfold(false);
-    const kept = seen ? null : stored();
+    const kept = seen ? null : (copy ?? stored());
     if (kept) {
       items = kept;
       seen = true;
@@ -573,6 +626,8 @@ function failed(mine, e, list) {
 let changes = 0;
 /** The number of the last request that brought the list or did not reach the server, or a new one from when the password was accepted. What a request for the list with a lower number brings is out of date */
 let read = 0;
+/** The number of the last request that was sent when a list came from another tab. The list that a request up to that one brings can be older. Whether the server wants the password is not in it, so a refusal still counts */
+let heard = 0;
 /** The last change, done when the server has answered it */
 let last = Promise.resolve();
 
@@ -666,21 +721,37 @@ function send() {
   });
 }
 
-/** Does this while no other tab of this browser does it. Browsers have these locks only on https:// and localhost. Elsewhere it is sent without one, and two tabs can send the same change: the server takes every change a second time without making it twice */
-const alone = (job) => (navigator.locks ? navigator.locks.request('waiting', job) : job());
+/** Whether this tab can send its next change, since no other tab of this browser sends. Browsers have locks for that only on https:// and localhost, and deliverTo() uses them there. Elsewhere the tabs take turns with a note on the device. That the server takes a change a second time is not enough: when that comes after a later change of the same item, it undoes that one */
+function canSend() {
+  if (navigator.locks) return true;
+  try {
+    return roomFor(() => myTurn(localStorage, TAB, Date.now(), LIMIT));
+  } catch {
+    // Not even the note has room, so to wait for it would be to wait for ever
+    return true;
+  }
+}
 
 /** Sends the waiting changes up to this key one after another, the oldest first. Each is read from the device when its turn comes, and only while this is the one tab that sends: what another tab has sent before is no longer there then. Throws when one is not answered, and sends no more then */
 async function deliverTo(key) {
   const next = () => unsent().find((one) => one.key <= key);
+  const all = async () => {
+    for (let one = next(); one; one = next()) {
+      if (offline) throw unreached('PATCH');
+      if (canSend()) await deliver(one);
+      else await new Promise((done) => setTimeout(done, LOOK));
+    }
+  };
   try {
     // With nothing to send there is no reason to wait for another tab. And a browser that blocks storage can refuse the lock too
     if (!next()) return;
-    await alone(async () => {
-      for (let one = next(); one; one = next()) {
-        if (offline) throw unreached('PATCH');
-        await deliver(one);
-      }
-    });
+    if (navigator.locks) return await navigator.locks.request('waiting', all);
+    try {
+      await all();
+    } finally {
+      endTurn(localStorage, TAB);
+      settle();
+    }
   } catch (e) {
     placed = '';
     throw e;
@@ -707,23 +778,19 @@ async function deliver(one) {
     if (gone) {
       // Somebody else has deleted the item. This can be the last change, and then no newer list comes
       missing.set(one.id, sent);
-      const rest = (seen ? items : stored())?.filter((i) => i.id !== one.id);
+      const rest = (seen ? items : (copy ?? stored()))?.filter((i) => i.id !== one.id);
       if (seen) items = rest;
       if (rest) save(rest);
     }
-    // Gone is what the person wanted a deleted one to be
-    if (!gone || one.kind !== 'delete') {
-      try {
-        reject(localStorage, one, e.message);
-      } catch {
-        // Then it is said at least until something else is
-        tell(mine, `${unmade(one)}: ${e.message}`);
-      }
+    // Gone is what the person wanted a deleted one to be. And when the change is no longer on the device, another tab has sent it too and had its answer first: a notice about that can be dismissed already
+    if (!(gone && one.kind === 'delete') && unsent().some(({ key }) => key === one.key)) {
+      untold.set(...rejection(one, e.message));
+      settle();
     }
   }
   drop(localStorage, one.key);
-  // On a full device there can be room for the list only now. Where there is room keep() has written it before the drop, so that nothing is lost when the page is closed in between
-  if (seen) save(items);
+  // On a full device there can be room only now. Where there is room, all is written before the drop, so that nothing is lost when the page is closed in between
+  settle();
   accepted(mine);
 }
 
@@ -736,7 +803,7 @@ async function run(method, path = '/api/items', body, until, unanswered) {
   let kept;
   try {
     const got = await (method === 'GET' ? call(method, path) : change(method, path, body, unanswered && ((key) => (kept = unanswered(mine, key)))));
-    if (outdated()) return true;
+    if (outdated() || (method === 'GET' && mine <= heard)) return true;
     if (method === 'GET') read = mine;
     else changes++;
     // A change has its answer after that of the one before it, but a request for the list can have been on its way
@@ -822,13 +889,13 @@ async function move(moved) {
 
 /** Shows what another tab of this browser has changed on the device: the list, the changes that wait and the refused ones. `key` is null when everything was taken off */
 function shared({ key }) {
-  if (key === 'theme' || key === 'text') return;
+  if (['theme', 'text', TURN].includes(key)) return;
   const list = key === 'list' && stored();
   if (list) {
     items = list;
     seen = true;
-    // What this page has asked for before can be older
-    changes++;
+    copy = null;
+    heard = sent;
     notice();
   }
   showAll();
@@ -860,6 +927,13 @@ at('login').addEventListener('submit', async (e) => {
   at('password').value = '';
   tell(sent, '');
   lock(false);
+  if (reached(true, sent)) {
+    // The list on the page is the one as last seen, until that of the server comes
+    wanted = true;
+    showAll();
+  }
+  // Without waiting for the list, which can be refused
+  send();
   if (await run('GET')) form.title.focus();
 });
 

@@ -8,6 +8,8 @@ const LONGEST = 200;
 const PREFIX = 'waiting ';
 /** What the keys of refused changes start with. The rest is as it was while the change waited, so one that two tabs have sent is still told once */
 const REJECTED = 'rejected ';
+/** The key for whose turn it is to send, where the browser has no locks for that: the id of the tab, and when it last said so */
+export const TURN = 'sending';
 
 /** An id for a new item, with letters that the server takes. Not from crypto.randomUUID(), which browsers have only on https:// and localhost */
 export const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, '0')).join('');
@@ -44,15 +46,22 @@ export function rejected(storage) {
 export const store = (storage, key, change) => storage.setItem(key, JSON.stringify(change));
 export const drop = (storage, key) => storage.removeItem(key);
 
-/** Keeps for the person that the server has refused this waiting change. That is there before the change is dropped, so that it is not lost when the page is closed in between. Only on a full device the change makes room for it first. Throws when there is still none */
-export function reject(storage, { key, kind, title, done }, error) {
-  const put = () => store(storage, REJECTED + key.slice(PREFIX.length), { kind, title, done, error });
-  try {
-    put();
-  } catch {
-    drop(storage, key);
-    put();
-  }
+/** What is kept for the person when the server has refused this waiting change, with the reason: the key and the change to store */
+export const rejection = ({ key, kind, title, done }, error) => [REJECTED + key.slice(PREFIX.length), { kind, title, done, error }];
+
+/** Whether this tab has the turn to send, and then it has it for one more request. When no tab has it, this one asks for it, and has it the next time unless another one has asked at the same moment. What two tabs write reaches the other a little later, and the last one counts, so there has to be some time before the next time. `limit` is how long a request can take. A turn is over after twice that, since a tab can be closed in the middle. Throws when the storage is full */
+export function myTurn(storage, tab, now, limit) {
+  const [id, since] = (storage.getItem(TURN) ?? '').split(' ');
+  // Also when the clock was set back
+  const age = Math.abs(now - since);
+  if (id && id !== tab && age < 2 * limit) return false;
+  storage.setItem(TURN, `${tab} ${now}`);
+  return id === tab && age <= limit;
+}
+
+/** Lets the next tab have its turn, unless it has it already */
+export function endTurn(storage, tab) {
+  if (storage.getItem(TURN)?.startsWith(`${tab} `)) drop(storage, TURN);
 }
 
 /** Names a change that was not made */

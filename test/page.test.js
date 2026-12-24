@@ -38,12 +38,18 @@ const element = () => ({
     document.activeElement = this;
   },
   append(...children) {
+    for (const child of children) child.parentElement = this;
     this.children.push(...children);
+  },
+  insertBefore(child, next) {
+    child.parentElement = this;
+    this.children.splice(this.children.indexOf(next), 0, child);
   },
   replaceChildren(...children) {
     // What is taken off the page loses the focus, and does not hear of it
     if (this.children.flatMap(inside).includes(document.activeElement)) document.activeElement = document.body;
-    this.children = children;
+    this.children = [];
+    this.append(...children);
   },
   removeChild(child) {
     if (inside(child).includes(document.activeElement)) document.activeElement = document.body;
@@ -1541,8 +1547,8 @@ test('the focus stays on the field of the open item that was changed', async (t)
     old.focus();
     await pick(old, value);
     assert.equal(field(page.li('Report')).value, value);
-    // Not the element from before, which is no longer on the page
-    assert.equal(field(page.li('Report')) === old, false);
+    // The one for the date stays, since the next date can be half typed in it. The other is not the element from before, which is no longer on the page
+    assert.equal(field(page.li('Report')) === old, field === due);
     focused(field(page.li('Report')), value);
   }
 });
@@ -3244,28 +3250,85 @@ test('the focus goes from a dismissed notice to the next one, else to the one be
   focused(it.byId.add.title);
 });
 
-for (const [kind, room, told, problem] of [
-  ['takes the room of the change', 0, [GONE], ''],
-  ['is said without being kept when there is no room at all', -Infinity, [], GONE],
+/** Leaves this much room on a device, next to what is on it now */
+function leaveRoom(stored, room) {
+  const size = () => Object.entries(stored).reduce((sum, [key, value]) => sum + key.length + value.length, 0);
+  const limit = size() + room;
+  const { setItem } = localStorage;
+  localStorage.setItem = (key, value) => {
+    const old = key in stored ? key.length + stored[key].length : 0;
+    if (size() - old + key.length + value.length > limit) throw new Error('QuotaExceededError');
+    setItem(key, value);
+  };
+}
+
+for (const [name, act, status, error] of [
+  // The ids are short, so the reason needs more room than the change gives back
+  ['delete', (it) => it.remove('Milk'), 500, 'Something went wrong.'],
+  ['tick', (it) => it.tick('Milk'), 404, 'That item is gone.'],
 ]) {
-  test(`on a full device the notice of a refused change ${kind}`, async (t) => {
-    const it = onTheWay(t, item('Milk'), item('Bread'));
+  test(`on a full device the notice of a refused ${name} is stored, and so is the list as soon as it fits again`, async (t) => {
+    const it = onTheWay(t, item('Milk'), item('Tea'));
     await it.open();
     await it.lose();
-    it.tick('Milk');
-    it.tick('Bread');
-    const size = () => Object.entries(it.stored).reduce((sum, [key, value]) => sum + key.length + value.length, 0);
-    const limit = size() + room;
-    const { setItem } = localStorage;
-    localStorage.setItem = (key, value) => {
-      if (size() - (it.stored[key]?.length ?? 0) + key.length + value.length > limit) throw new Error('QuotaExceededError');
-      setItem(key, value);
-    };
-    await it.back((path, options) => (path.endsWith('/Milk') ? json(404, { error: 'That item is gone.' })() : it.server.answer(path, options)));
-    assert.deepEqual([it.told(), it.byId.problem.textContent, it.kept(), it.sent.length], [told, problem, [], 2]);
-    assert.deepEqual(it.rows(), [['Milk', false], ['Bread', true]]);
+    act(it);
+    it.tick('Tea');
+    leaveRoom(it.stored, 0);
+    await it.back((path, options) => (path.endsWith('/Milk') && options.method !== 'GET' ? json(status, { error })() : it.server.answer(path, options)));
+    const told = [`${name === 'tick' ? 'Complete' : 'Delete'} "Milk" was not made: ${error}`];
+    assert.deepEqual([it.told(), it.byId.problem.textContent, it.kept(), it.sent.length], [told, '', [], 2]);
+    assert.deepEqual([it.rows(), kept()], [[['Milk', false], ['Tea', true]], it.server.items]);
+    it.net = null;
+    await it.tick('Tea', false);
+    assert.deepEqual(it.told(), told);
+    it.net = gone;
+    await it.open();
+    assert.deepEqual([it.told(), it.rows()], [told, [['Milk', false], ['Tea', false]]]);
   });
 }
+
+test('a notice that has no room on the device whatever is taken off stays on the page, and is stored when there is some', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread'));
+  await it.open();
+  await it.lose();
+  it.tick('Milk');
+  it.tick('Bread');
+  const { setItem } = localStorage;
+  localStorage.setItem = () => {
+    throw new Error('QuotaExceededError');
+  };
+  await it.back((path, options) => (path.endsWith('/Milk') ? json(404, { error: 'That item is gone.' })() : it.server.answer(path, options)));
+  assert.deepEqual([it.told(), it.kept(), Object.keys(it.stored)], [[GONE], [], []]);
+  it.net = null;
+  await it.tick('Milk');
+  await it.lose();
+  // Also what cannot be kept now leaves it alone
+  it.tick('Bread', false);
+  assert.deepEqual([it.told(), it.byId.problem.textContent, it.rows()], [[GONE], NO_ROOM, [['Milk', true], ['Bread', true]]]);
+
+  localStorage.setItem = setItem;
+  it.tick('Bread', false);
+  await it.back();
+  assert.deepEqual([it.told(), it.kept(), kept()], [[GONE], [], it.server.items]);
+  await it.open();
+  assert.deepEqual(it.told(), [GONE]);
+
+  // Dismissed while it has no room
+  await it.lose();
+  it.tick('Bread');
+  localStorage.setItem = () => {
+    throw new Error('QuotaExceededError');
+  };
+  await it.back(json(500, { error: 'No.' }));
+  await it.pass(6000);
+  it.net = (path, options) => (options.method === 'GET' ? it.server.answer(path, options) : json(500, { error: 'No.' })());
+  await it.pass(3000);
+  assert.deepEqual(it.told(), [GONE, 'Complete "Bread" was not made: No.']);
+  localStorage.setItem = setItem;
+  it.dismissal(1).on.click();
+  it.dismissal(0).on.click();
+  assert.deepEqual([it.told(), Object.keys(it.stored)], [[], ['list']]);
+});
 
 test('a title that the server would refuse is refused offline with the same reason, and is not kept', async (t) => {
   const it = onTheWay(t, item('Milk'));
@@ -3673,6 +3736,66 @@ test('no waiting change is lost when the server wants the password', async (t) =
   assert.deepEqual([it.rows(), it.says(), it.kept()], [[['Milk', true], ['Bread', false]], ['1 item left', '', ''], []]);
 });
 
+for (const [kind, lost] of [['the network stayed', false], ['the network was gone in between', true]]) {
+  for (const [how, listing] of [
+    ['does not come', () => new Promise(() => {})],
+    ['is refused', json(500, { error: 'Something went wrong.' })],
+  ]) {
+    test(`after the password was accepted the waiting changes are sent in order, also when the list ${how} and ${kind}`, async (t) => {
+      const it = onTheWay(t, item('Milk'));
+      await it.open();
+      await it.lose();
+      await it.add('Bread');
+      it.tick('Milk');
+      await it.back((path, options) => (options.method === 'GET' ? it.server.answer(path, options) : refused()));
+      const enter = async () => {
+        it.byId.login.on.submit({ preventDefault() {} });
+        await settled();
+      };
+      if (lost) {
+        it.net = gone;
+        await enter();
+        assert.equal(it.byId.offline.textContent, LOCKED_NOTICE);
+      }
+      assert.deepEqual([it.byId.login.hidden, it.kept().length], [false, 2]);
+
+      it.sent.length = 0;
+      it.net = (path, options) => {
+        if (path === '/api/login') return json(200, {})();
+        return (options.method === 'GET' ? listing : it.server.answer)(path, options);
+      };
+      await enter();
+      await settled();
+      assert.deepEqual(it.sent.filter(({ path }) => path !== '/api/login').map(({ method, body }) => [method, body.title ?? body.done]), [['POST', 'Bread'], ['PATCH', true]]);
+      assert.deepEqual([it.rows(), it.byId.waiting.textContent, it.kept(), it.byId.offline.textContent], [[['Milk', true], ['Bread', false]], '', [], '']);
+      assert.equal(due(it.unfold('Milk')).disabled, false);
+    });
+  }
+}
+
+test('when the password was accepted after the network was gone, the page asks for the list until it comes', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread'));
+  await it.open();
+  it.net = refused;
+  window.on.offline();
+  await settled();
+  const enter = async () => {
+    it.byId.login.on.submit({ preventDefault() {} });
+    await settled();
+  };
+  it.net = gone;
+  await enter();
+  it.server.items = remove(it.server.items, 'Bread', { now: '' });
+  const net = refusing(it, 3);
+  it.net = (path, options) => (path === '/api/login' ? json(200, {}) : net)(path, options);
+  await enter();
+  assert.deepEqual([it.byId.offline.textContent, it.byId.list.hidden, names(it.byId)], ['', false, ['Milk', 'Bread']]);
+  await it.pass(9000);
+  assert.deepEqual([net.asked, names(it.byId), it.byId.problem.textContent], [4, ['Milk'], '']);
+  await it.pass(30_000);
+  assert.equal(net.asked, 4);
+});
+
 test('a change that is made while others are sent is not sent either when the server wants the password for those', async (t) => {
   const it = onTheWay(t, item('Milk'));
   await it.open();
@@ -3721,17 +3844,25 @@ async function tabs(t, count, ...items) {
     t.after(() => delete globalThis[name]);
   }
   // Time only goes by when the test says so
+  let now = new Date(2026, 11, 24, 12).getTime();
+  t.mock.method(Date, 'now', () => now);
   let made = 0;
-  t.mock.method(globalThis, 'setTimeout', (f) => {
-    running.getStore().timers.set(++made, f);
+  t.mock.method(globalThis, 'setTimeout', (f, ms) => {
+    running.getStore().timers.set(++made, { f, at: now + ms });
     return made;
   });
   t.mock.method(globalThis, 'clearTimeout', (id) => running.getStore().timers.delete(id));
+  t.mock.method(AbortSignal, 'timeout', (ms) => {
+    const limit = new AbortController();
+    setTimeout(() => limit.abort(new Error('signal timed out')), ms);
+    return limit.signal;
+  });
   t.mock.method(globalThis, 'fetch', async (path, options) => {
     const body = options.body && JSON.parse(options.body);
     if (options.method === 'GET') it.asked.push(it.who());
     else if (path !== '/api/login') it.sent.push([it.who(), options.method, path.split('/')[3] ?? body.title, body?.done]);
-    const got = await (it.net ?? server.answer)(path, options);
+    const over = new Promise((done, fail) => options.signal.addEventListener('abort', () => fail(options.signal.reason)));
+    const got = await Promise.race([(it.net ?? server.answer)(path, options), over]);
     // The answer takes a while too
     await settled();
     return got;
@@ -3739,14 +3870,19 @@ async function tabs(t, count, ...items) {
   it.settle = async () => {
     for (let n = 0; n < 100; n++) await settled();
   };
-  /** Lets the time go by after which a page asks again */
-  it.pass = async () => {
-    for (const tab of it.opened()) {
-      const due = [...tab.timers.values()];
-      tab.timers.clear();
-      for (const f of due) running.run(tab, f);
+  /** Lets this much time go by, or as much as a page waits before it asks again. A tab that is asleep does not notice, as one that the browser has stopped in the background */
+  it.pass = async (ms = 3000) => {
+    for (const end = now + ms; now < end; ) {
+      now += 100;
+      for (const tab of it.opened()) {
+        for (const [id, { f, at }] of tab.asleep ? [] : tab.timers) {
+          if (at > now) continue;
+          tab.timers.delete(id);
+          running.run(tab, f);
+        }
+      }
+      await it.settle();
     }
-    await it.settle();
   };
   /** The network is there or gone, and the browser tells every tab */
   it.network = async (net) => {
@@ -3756,13 +3892,15 @@ async function tabs(t, count, ...items) {
   };
   it.open = async () => {
     const byId = elements();
-    const tab = { byId, document: page(byId), window: element(), timers: new Map(), closed: false };
-    for (const [name, f] of Object.entries(hands(tab))) tab[name] = (...given) => running.run(tab, f, ...given);
-    tab.hear = (key) => running.run(tab, () => tab.window.on.storage({ key }));
+    const tab = { byId, document: page(byId), window: element(), timers: new Map(), closed: false, asleep: false };
+    /** Does something in this tab */
+    tab.do = (f, ...given) => running.run(tab, f, ...given);
+    for (const [name, f] of Object.entries(hands(tab))) tab[name] = (...given) => tab.do(f, ...given);
+    tab.hear = (key) => tab.do(() => tab.window.on.storage({ key }));
     /** Makes the page ask for the list, whether it is online or not */
-    tab.ask = () => running.run(tab, () => tab.window.on.offline());
-    tab.press = (button) => running.run(tab, () => button.on.click());
-    tab.enter = () => running.run(tab, () => byId.login.on.submit({ preventDefault() {} }));
+    tab.ask = () => tab.do(() => tab.window.on.offline());
+    tab.press = (button) => tab.do(() => button.on.click());
+    tab.enter = () => tab.do(() => byId.login.on.submit({ preventDefault() {} }));
     it.tabs.push(tab);
     await running.run(tab, () => import(`../public/page.js?start${++starts}`));
     await it.settle();
@@ -3810,12 +3948,108 @@ for (const count of [1, 2]) {
     await takingTurns(it);
     it.tabs[1].closed = count === 1;
     await it.network(null);
-    // Each at least once, and the first time in order
-    const sent = [...new Set(it.sent.map(([, ...what]) => JSON.stringify(what)))].map((one) => JSON.parse(one, (key, value) => value ?? undefined));
-    assert.deepEqual(sent.map((what) => what.slice(0, 2)), IN_TURNS.map((what) => what.slice(0, 2)));
-    if (count === 1) assert.equal(it.sent.length, 4);
+    await it.pass(1000);
+    // Each once here too, since the tabs take turns
+    assert.deepEqual(it.sent.map(([, ...what]) => what), IN_TURNS);
     assert.deepEqual([it.kept(), listed(it.server.items).map((i) => [i.title, i.done])], [[], [['Milk', false], ['Tea', false]]]);
     for (const shown of it.shows()) assert.deepEqual(shown, [[['Milk', false], ['Tea', false]], ['2 items left', '', ''], [], '']);
+    // The note about the turn is gone
+    assert.deepEqual(Object.keys(it.stored), ['list']);
+  });
+}
+
+/** Two tabs without locks, in which these changes were made offline. Then the server is back, and the second tab asks it first and has its turn first */
+async function secondFirst(t, net, ...acts) {
+  const it = await tabs(t, 2, item('Milk'), item('Bread'));
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: undefined });
+  await it.network(gone);
+  for (const act of acts) {
+    act(it.tabs[0]);
+    await it.settle();
+  }
+  it.net = (path, options) => net(it, path, options);
+  for (const tab of it.tabs.toReversed()) tab.ask();
+  await it.settle();
+  return it;
+}
+
+for (const last of [0, 1]) {
+  test(`where the browser has no locks, a request that arrives late does not undo a later change of the same item, when tab ${last + 1} is slow`, async (t) => {
+    // Its first change is held on the way until the other tab has sent both, or as long as that lasts before the page gives up
+    const slow = Promise.withResolvers();
+    let first = true;
+    const it = await secondFirst(t, async (it, path, options) => {
+      if (options.method === 'PATCH' && it.who() === last && first) {
+        first = false;
+        await slow.promise;
+      }
+      return it.server.answer(path, options);
+    }, (tab) => tab.tick('Milk'), (tab) => tab.tick('Milk', false));
+    for (let n = 0; n < 40 && it.sent.filter(([who]) => who !== last).length < 2; n++) await it.pass(100);
+    slow.resolve();
+    await it.pass(6000);
+    assert.deepEqual([it.server.items[0].done, it.kept()], [false, []]);
+    assert.deepEqual(it.sent.map(([, , , done]) => done), [true, false]);
+    assert.deepEqual(it.tabs.map((tab) => tab.rows()), twice([['Milk', false], ['Bread', false]]));
+  });
+}
+
+test('where the browser has no locks and the tab that sends is closed, the other one sends when its turn is over, and not before', async (t) => {
+  const it = await secondFirst(t, (it, path, options) => (options.method === 'PATCH' && it.who() === 1 ? new Promise(() => {}) : it.server.answer(path, options)), (tab) => tab.tick('Milk'), (tab) => tab.tick('Bread'));
+  await it.pass(1000);
+  assert.deepEqual(it.sent, [[1, 'PATCH', 'Milk', true]]);
+  it.tabs[1].closed = true;
+  await it.pass(8000);
+  assert.equal(it.sent.length, 1);
+  await it.pass(3000);
+  assert.deepEqual([it.sent.slice(1), it.kept()], [[[0, 'PATCH', 'Milk', true], [0, 'PATCH', 'Bread', true]], []]);
+  assert.deepEqual(it.shows(), [[[['Milk', true], ['Bread', true]], ['All done', '', ''], [], '']]);
+});
+
+test('where the browser has no locks, a refusal that comes late does not bring back a notice that was dismissed', async (t) => {
+  const slow = Promise.withResolvers();
+  const it = await secondFirst(t, async (it, path, options) => {
+    const got = await it.server.answer(path, options);
+    if (options.method === 'PATCH' && it.who() === 1) await slow.promise;
+    return got;
+  }, (tab) => tab.tick('Milk'));
+  // Somebody else deletes it before the change is sent
+  it.server.items = remove(it.server.items, 'Milk', { now: '' });
+  await it.pass(1000);
+  // The browser stops the tab in the background, so not even the time limit of its request ends that
+  it.tabs[1].asleep = true;
+  await it.pass(12_000);
+  assert.deepEqual([it.sent.map(([who]) => who), it.tabs.map((tab) => tab.told())], [[1, 0], twice([GONE])]);
+  it.tabs[0].press(it.tabs[0].dismissal(0));
+  await it.settle();
+  assert.deepEqual(it.tabs.map((tab) => tab.told()), twice([]));
+  slow.resolve();
+  await it.settle();
+  assert.deepEqual([it.tabs.map((tab) => tab.told()), Object.keys(it.stored)], [twice([]), ['list']]);
+  assert.deepEqual((await it.open()).told(), []);
+});
+
+for (const [kind, room] of [['only without the copy of the list', 0], ['not even without that', -Infinity]]) {
+  test(`where the browser has no locks and a full device has room for the note about the turn ${kind}, the changes are sent, and the list is stored again`, async (t) => {
+    const it = await tabs(t, 1, item('Milk'), item('Bread'));
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: undefined });
+    await it.network(gone);
+    it.tabs[0].tick('Milk');
+    it.tabs[0].tick('Bread');
+    leaveRoom(it.stored, room);
+    // The first try is not answered
+    let lost = true;
+    await it.network((path, options) => {
+      if (options.method === 'GET' || !lost) return it.server.answer(path, options);
+      lost = false;
+      return gone();
+    });
+    await it.pass(1000);
+    assert.deepEqual([it.sent.length, it.kept().length, it.tabs[0].byId.offline.textContent], [1, 2, NOTICE]);
+    if (room === 0) assert.deepEqual([JSON.parse(it.stored.list).length, 'sending' in it.stored], [2, false]);
+    await it.pass(4000);
+    assert.deepEqual([it.sent.length, it.kept(), listed(it.server.items).map((i) => i.done)], [3, [], [true, true]]);
+    if (room === 0) assert.deepEqual(JSON.parse(it.stored.list), it.server.items);
   });
 }
 
@@ -3920,6 +4154,73 @@ test('a list that one tab has asked for before another one changes something is 
   slow.resolve();
   await it.settle();
   assert.deepEqual([it.asked, one.rows(), two.rows(), JSON.parse(it.stored.list)[0].done], [[0, 1, 1], [['Milk', true]], [['Milk', true]], true]);
+});
+
+test('a tab asks for the password when the server wants it, also when a list of another tab came before that answer', async (t) => {
+  const it = await tabs(t, 1, item('Milk'));
+  const [one] = it.tabs;
+  // The server has made the change, but its answer is on the way while the server forgets the browser
+  const [added, listing] = [Promise.withResolvers(), Promise.withResolvers()];
+  it.net = async (path, options) => {
+    if (options.method === 'GET') {
+      await listing.promise;
+      return refused();
+    }
+    const got = await it.server.answer(path, options);
+    await added.promise;
+    return got;
+  };
+  one.add('Tea');
+  await it.settle();
+  const two = await it.open();
+  added.resolve();
+  await it.settle();
+  assert.deepEqual([two.rows(), two.byId.login.hidden], [[['Milk', false], ['Tea', false]], true]);
+  listing.resolve();
+  await it.settle();
+  assert.deepEqual([two.byId.login.hidden, two.byId.list.hidden, two.byId.problem.textContent], [false, true, 'Enter the password first.']);
+});
+
+test('a date that is typed and not sent yet stays when another tab changes the list, also when this one asks for it later, and is sent once', async (t) => {
+  const it = await tabs(t, 2, item('Bread'), item('Milk'), item('Report', null, '2026-12-01'));
+  const [one, two] = it.tabs;
+  one.byId.sorted.checked = true;
+  one.do(() => one.byId.sorted.on.change());
+  const field = due(one.unfold('Report'));
+  const still = (value, ...titles) => {
+    assert.deepEqual(names(one.byId), titles);
+    const li = one.li('Report');
+    assert.deepEqual([due(li) === field, field.value, one.document.activeElement === field, li.children.length], [true, value, true, 5]);
+  };
+  one.do(() => field.focus());
+  still('2026-12-01', 'Report', 'Bread', 'Milk');
+  // Nothing is typed yet, so it goes along with what the other tab does
+  await two.do(() => pick(due(two.unfold('Report')), '2026-12-02'));
+  await it.settle();
+  still('2026-12-02', 'Report', 'Bread', 'Milk');
+
+  await one.do(() => typeDate(field, '5', '2026-12-05'));
+  // The person goes to the other tab, and the field is still the active element of this one
+  one.do(() => field.on.blur());
+  // One item comes before this one and one after it, and the item itself is ticked and gets another date
+  await two.do(() => pick(due(two.unfold('Milk')), '2026-11-01'));
+  two.add('Tea');
+  two.tick('Report');
+  await it.settle();
+  await two.do(() => pick(due(two.unfold('Report')), '2026-12-03'));
+  await it.settle();
+  still('2026-12-05', 'Milk', 'Report', 'Bread', 'Tea');
+  assert.deepEqual([one.li('Report').classList.names, box(one.li('Report')).checked], [['done'], true]);
+  it.asked.length = 0;
+  await it.pass();
+  assert.equal(it.asked.includes(0), true);
+  still('2026-12-05', 'Milk', 'Report', 'Bread', 'Tea');
+
+  it.sent.length = 0;
+  for (const key of ['Enter', 'Enter']) one.do(() => field.on.keydown({ key, altKey: false }));
+  await it.settle();
+  assert.deepEqual([it.sent, it.server.items.find((i) => i.id === 'Report').due], [[[0, 'PATCH', 'Report', undefined]], '2026-12-05']);
+  still('2026-12-05', 'Milk', 'Report', 'Bread', 'Tea');
 });
 
 test('when an older list was the last to be stored, both tabs still end up with the one of the server', async (t) => {
