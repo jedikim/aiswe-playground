@@ -75,7 +75,7 @@ test('a title looks like text, goes on to the next line instead of being cut, an
 test('the line under the title is always one line that hides what does not fit, and nothing in it gets narrower', async () => {
   const css = await (await fetch(`${home}/style.css`)).text();
   const [, line] = css.match(/\n\.summary \{([^}]*)\}/);
-  for (const rule of ['flex-wrap: nowrap', 'white-space: nowrap', 'overflow: hidden', 'min-width: 0']) assert.ok(line.includes(` ${rule};`), rule);
+  for (const rule of ['flex-wrap: nowrap', 'white-space: nowrap', 'overflow: hidden', 'min-width: 0', 'font-size: 0.875rem']) assert.ok(line.includes(` ${rule};`), rule);
   assert.match(css, /\n\.summary > \* \{\s*flex: none;\s*\}/);
 });
 

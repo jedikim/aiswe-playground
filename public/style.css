@@ -107,7 +107,7 @@ li {
   text-align: left;
   overflow-wrap: anywhere;
 }
-/* Always one line. The page takes out the tags that do not fit, and measures them at their full width for it */
+/* Always one line. The page takes out the tags that do not fit, and measures them at their full width for it. Smaller than the title, so that on a phone 375px wide there is room for an overdue date, a repeat and the count of the tags */
 .summary {
   display: flex;
   grid-column: 2;
@@ -116,6 +116,7 @@ li {
   min-width: 0;
   overflow: hidden;
   color: var(--quiet);
+  font-size: 0.875rem;
   white-space: nowrap;
 }
 .summary > * {
