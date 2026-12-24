@@ -85,6 +85,13 @@ test('the buttons that switch the text size and the theme are next to the headin
   assert.match(await res.text(), /export function current/);
 });
 
+test('the module of the keyboard shortcuts is served', async () => {
+  const res = await fetch(`${home}/keys.js`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/javascript/);
+  assert.match(await res.text(), /export function action/);
+});
+
 test('large text makes the root larger, and the text of the page follows the root', async () => {
   const css = await (await fetch(`${home}/style.css`)).text();
   assert.match(css, /:root\[data-text='large'\] \{\s*font-size: 125%;/);
@@ -288,5 +295,5 @@ test('no password is repeated in an answer or in the log', async (t) => {
 
 test('the page itself opens without the cookie', async (t) => {
   const { ask } = await locked(t);
-  for (const path of ['/', '/page.js', '/left.js', '/search.js', '/style.css']) assert.equal((await ask('GET', path)).status, 200, path);
+  for (const path of ['/', '/page.js', '/left.js', '/search.js', '/keys.js', '/style.css']) assert.equal((await ask('GET', path)).status, 200, path);
 });
