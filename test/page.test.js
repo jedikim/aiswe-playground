@@ -710,6 +710,17 @@ test('keys that are typed in a field, pressed with Ctrl, Alt or Cmd, or composed
   for (const more of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }, { isComposing: true }]) nothing(byId.theme, more);
 });
 
+test('/, n and ? are typed in the field for a new tag', async (t) => {
+  const { byId, form } = await withTags(t, item('Milk', ['shop']));
+  const field = form('Milk').children[0];
+  for (const key of ['/', 'n', '?']) {
+    field.focus();
+    assert.equal(press(key), 0, key);
+    assert.equal(document.activeElement === field, true, key);
+    assert.equal(byId.help.open, false, key);
+  }
+});
+
 test('while the password is asked for, / and n move nowhere and no shortcut shows a problem', async (t) => {
   const { byId, locked } = await answered(t, 'locked', refused);
   locked(true);
