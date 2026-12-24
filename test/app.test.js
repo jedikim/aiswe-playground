@@ -80,7 +80,14 @@ test('the line under the title is one line that hides what does not fit, unless 
   assert.match(css, /\n\.summary > \* \{\s*flex: none;\s*\}/);
 });
 
-test('the module that tells how many tags fit is served', async () => {
+test('the tags of an open item and the form for a new one get as narrow as the page, and the form goes below the tags before it gets narrower', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  // Both: without it on the outer one, that stays as wide as the form would like to be
+  for (const name of ['\\.tags', '\\.tags \\.row']) assert.match(css, new RegExp(`\\n${name} \\{[^}]*(?<![\\w-])min-width: 0;`), name);
+  assert.match(css, /\n\.tags \.row \{[^}]*(?<![\w-])flex: 1 1 min-content;/);
+});
+
+test('the module that tells how many tags fit is served',async () => {
   const res = await fetch(`${home}/fit.js`);
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /text\/javascript/);

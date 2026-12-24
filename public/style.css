@@ -167,8 +167,10 @@ li button {
   align-items: center;
   gap: 0.5rem;
 }
+/* Without the min-width, here and on the form, the field for a new tag keeps both as wide as it is by itself, which in large text is wider than a phone */
 .tags {
   flex: 1 1 100%;
+  min-width: 0;
   padding-bottom: 0.75rem;
 }
 .tag {
@@ -179,8 +181,10 @@ li button {
   border: 1px solid var(--line);
   border-radius: 6px;
 }
+/* Next to the tags only when it fits there without getting narrower */
 .tags .row {
-  flex: 1 1 12rem;
+  flex: 1 1 min-content;
+  min-width: 0;
   margin: 0;
 }
 .tags input {
