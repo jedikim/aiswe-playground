@@ -1,4 +1,4 @@
-import { byDue, late, today } from './due.js';
+import { byDue, late, today, written } from './due.js';
 import { action } from './keys.js';
 import { left } from './left.js';
 import { search } from './search.js';
@@ -11,6 +11,10 @@ const form = at('add');
 let items = [];
 /** The tags that the person picked to filter by, in lower case */
 let picked = [];
+/** The id of the item that shows its fields, or null */
+let opened = null;
+/** How an item can repeat, and what the page calls it */
+const REPEATS = { '': 'No repeat', daily: 'Daily', weekly: 'Weekly', monthly: 'Monthly' };
 const device = matchMedia('(prefers-color-scheme: dark)');
 /** 'light' or 'dark', or null as long as the person has not chosen */
 let chosen = null;
@@ -80,7 +84,7 @@ function tagsOf(item) {
 /** The field that shows how an item repeats, and sets it */
 function repeatOf(item) {
   const field = document.createElement('select');
-  for (const [value, text] of [['', 'No repeat'], ['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly']]) {
+  for (const [value, text] of Object.entries(REPEATS)) {
     const option = document.createElement('option');
     option.value = value;
     option.textContent = text;
@@ -95,17 +99,10 @@ function repeatOf(item) {
   return field;
 }
 
-function row(item) {
-  const li = document.createElement('li');
-  const label = document.createElement('label');
-  const box = document.createElement('input');
-  const title = document.createElement('span');
+/** The fields and the button that change an item, which only the open one has */
+function fieldsOf(item) {
   const due = document.createElement('input');
   const remove = document.createElement('button');
-  box.type = 'checkbox';
-  box.checked = item.done;
-  box.addEventListener('change', () => run('PATCH', `/${item.id}`, { done: box.checked, today: today(new Date()) }));
-  title.textContent = item.title;
   due.type = 'date';
   due.value = item.due ?? '';
   due.setAttribute('aria-label', `Due date for ${item.title}`);
@@ -114,16 +111,54 @@ function row(item) {
   remove.textContent = 'Delete';
   remove.setAttribute('aria-label', `Delete ${item.title}`);
   remove.addEventListener('click', () => run('DELETE', `/${item.id}`));
-  label.append(box, title);
-  li.append(label, due, repeatOf(item), remove, tagsOf(item));
+  return [due, repeatOf(item), remove, tagsOf(item)];
+}
+
+function row(item) {
+  const li = document.createElement('li');
+  const head = document.createElement('div');
+  const box = document.createElement('input');
+  const title = document.createElement('button');
+  const summary = document.createElement('div');
+  const open = item.id === opened;
+  head.className = 'head';
+  box.type = 'checkbox';
+  box.checked = item.done;
+  box.setAttribute('aria-label', `Done ${item.title}`);
+  box.addEventListener('change', () => run('PATCH', `/${item.id}`, { done: box.checked, today: today(new Date()) }));
+  title.type = 'button';
+  title.className = 'title';
+  title.textContent = item.title;
+  title.setAttribute('aria-expanded', String(open));
+  title.addEventListener('click', () => {
+    const place = [...at('items').children].indexOf(li);
+    opened = open ? null : item.id;
+    show();
+    // The same title in the new row
+    at('items').children[place].children[0].children[1].focus();
+  });
+  head.append(box, title);
+  li.append(head);
   li.classList.toggle('done', item.done);
   const overdue = late(item, today(new Date()));
   li.classList.toggle('late', overdue);
+  summary.className = 'summary';
   if (overdue) {
     const mark = document.createElement('strong');
     mark.textContent = 'Overdue';
-    label.append(mark);
+    summary.append(mark);
   }
+  if (open) {
+    li.append(...fieldsOf(item));
+  } else {
+    for (const text of [item.due && written(item.due), item.repeat && REPEATS[item.repeat], ...(item.tags ?? [])]) {
+      if (!text) continue;
+      const one = document.createElement('span');
+      one.textContent = text;
+      summary.append(one);
+    }
+  }
+  if (summary.children.length > 0) head.append(summary);
   return li;
 }
 

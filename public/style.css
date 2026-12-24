@@ -90,13 +90,29 @@ li {
   border-top: 1px solid var(--line);
 }
 /* The title has a line of its own: next to all the fields a long one would be squeezed */
-li label {
-  display: flex;
+.head {
+  display: grid;
   flex: 1 1 100%;
-  gap: 0.75rem;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  column-gap: 0.75rem;
   min-width: 0;
-  padding: 0.75rem 0;
-  cursor: pointer;
+  padding: 0.5rem 0;
+}
+/* A button that looks like the text it is */
+.title {
+  padding: 0.25rem 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.summary {
+  display: flex;
+  grid-column: 2;
+  flex-wrap: wrap;
+  column-gap: 0.75rem;
+  color: var(--quiet);
 }
 li span {
   overflow-wrap: anywhere;
@@ -104,7 +120,7 @@ li span {
 li [type='checkbox'] {
   flex: none;
   width: 1.15rem;
-  margin: 0.2rem 0 0;
+  margin: 0.45rem 0 0;
   accent-color: var(--leaf);
 }
 li [type='date'] {
@@ -125,7 +141,7 @@ li button {
   background: transparent;
   color: var(--quiet);
 }
-.done label span {
+.done .title {
   color: var(--quiet);
   text-decoration: line-through;
 }
@@ -172,7 +188,8 @@ li button {
   background: var(--leaf);
   color: var(--on-leaf);
 }
-.late label {
+.late .title,
+.late strong {
   color: var(--wrong);
 }
 #left,

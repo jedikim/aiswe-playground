@@ -61,6 +61,15 @@ test('what is late has the color for what is wrong', async () => {
   assert.match(css, /\.late\b[^{}]*\{[^}]*(?<![\w-])color: var\(--wrong\)/);
 });
 
+test('a title looks like text, goes on to the next line instead of being cut, and is struck through when done', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  const [, title] = css.match(/\n\.title \{([^}]*)\}/);
+  for (const rule of ['background: transparent', 'text-align: left', 'overflow-wrap: anywhere']) assert.ok(title.includes(`${rule};`), rule);
+  assert.doesNotMatch(css, /text-overflow|line-clamp|white-space|overflow(-[xy])?: *(hidden|clip)/);
+  assert.match(css, /\n\.done \.title \{[^}]*text-decoration: line-through;/);
+  assert.match(css, /\n\.late \.title,/);
+});
+
 test('the search field has a label and comes after the form and before the list, and its module is served', async () => {
   assert.match(await (await fetch(home)).text(), /<\/form>[^]*<label for="search">Search<\/label>[^]*<input id="search" type="search"[^]*<ul id="items">/);
   const res = await fetch(`${home}/search.js`);
