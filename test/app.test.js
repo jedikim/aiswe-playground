@@ -123,7 +123,7 @@ test('the buttons of the tags have a name, are hidden at first, and come before 
 test('the password form has a label and is hidden at first, and what it takes the place of is together', async () => {
   const html = await (await fetch(home)).text();
   assert.match(html, /<\/header>\s*<form id="login" hidden>\s*<label for="password">Password<\/label>\s*<div class="row">\s*<input id="password" type="password" autocomplete="current-password" \/>\s*<button type="submit">Enter<\/button>\s*<\/div>\s*<\/form>/);
-  assert.match(html, /<form id="add">[^]*<\/form>\s*<p id="problem" role="alert"><\/p>\s*<p id="offline" role="status"><\/p>\s*<div id="list">[^]*id="search"[^]*id="left"[^]*id="items"[^]*id="empty"[^]*<\/div>\s*<dialog id="help"[^]*<\/dialog>\s*<\/main>/);
+  assert.match(html, /<form id="add">[^]*<\/form>\s*<p id="problem" role="alert"><\/p>\s*<p id="offline" role="status"><\/p>\s*<p id="waiting" role="status"><\/p>\s*<div id="list">[^]*id="search"[^]*id="left"[^]*id="items"[^]*id="empty"[^]*<\/div>\s*<dialog id="help"[^]*<\/dialog>\s*<\/main>/);
 });
 
 test('the trash is closed at first and comes after the list, in the part that the password form takes the place of', async () => {
@@ -138,16 +138,27 @@ test('the links that download the list and the field for a file, with its label,
   assert.match(after, /<label for="file">[^<]+<\/label>\s*<div class="row">\s*<input id="file" type="file" accept="\.json,\.csv" \/>\s*<\/div>\s*<p id="imported" role="status"><\/p>\s*$/);
 });
 
-test('the offline notice is a status next to what went wrong, also while the password is asked for, wraps in the page and covers nothing, and what is switched off looks so', async () => {
-  assert.match(await (await fetch(home)).text(), /<p id="problem" role="alert"><\/p>\s*<p id="offline" role="status"><\/p>\s*<div id="list">\s*<p id="needs"><\/p>/);
+test('the offline notice and the count of the waiting changes are a status next to what went wrong, also while the password is asked for, they and the mark of an item wrap in the page and cover nothing, and what is switched off looks so', async () => {
+  // Not hidden: what is not on the page yet cannot be heard to change
+  assert.match(await (await fetch(home)).text(), /<p id="problem" role="alert"><\/p>\s*<p id="offline" role="status"><\/p>\s*<p id="waiting" role="status"><\/p>\s*<div id="list">\s*<p id="needs"><\/p>/);
   const css = await (await fetch(`${home}/style.css`)).text();
-  for (const name of ['offline', 'needs']) {
-    const rules = [...css.matchAll(new RegExp(`#${name}\\b[^{}]*\\{([^}]*)\\}`, 'g'))].map(([, rule]) => rule).join('');
+  for (const name of ['#offline', '#waiting', '#needs', '\\.unsent']) {
+    const rules = [...css.matchAll(new RegExp(`${name}\\b[^{}]*\\{([^}]*)\\}`, 'g'))].map(([, rule]) => rule).join('');
     assert.notEqual(rules, '', name);
     // As wide as the page, as high as its text, and in its own place
     assert.doesNotMatch(rules, /(?<![\w-])(position|inset|top|left|right|bottom|float|transform|(min-|max-)?(width|height)|white-space|overflow|display|flex)\s*:|[: ]-[\d.]/, name);
   }
   assert.match(css, /\n:disabled,\n\[aria-disabled='true'\] \{/);
+  // The mark is in the line under the title. That has a row of its own, in the column of the title, which gets as narrow as the page
+  assert.match(css, /\n\.head \{[^}]*grid-template-columns: auto minmax\(0, 1fr\);/);
+  assert.match(css, /\n\.summary \{[^}]*grid-column: 2;/);
+});
+
+test('the module of the waiting changes is served', async () => {
+  const res = await fetch(`${home}/waiting.js`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/javascript/);
+  assert.match(await res.text(), /export function waiting/);
 });
 
 test('the buttons that switch the text size and the theme are next to the heading, and the module of the theme is served', async () => {
@@ -1093,7 +1104,7 @@ test('no password is repeated in an answer or in the log', async (t) => {
 
 test('the page itself opens without the cookie', async (t) => {
   const { ask } = await locked(t);
-  for (const path of ['/', '/page.js', '/left.js', '/search.js', '/keys.js', '/fit.js', '/sw.js', '/style.css']) assert.equal((await ask('GET', path)).status, 200, path);
+  for (const path of ['/', '/page.js', '/left.js', '/search.js', '/keys.js', '/fit.js', '/waiting.js', '/sw.js', '/style.css']) assert.equal((await ask('GET', path)).status, 200, path);
 });
 
 test('with a password no tag is put on or taken off without the cookie', async (t) => {

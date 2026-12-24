@@ -5,10 +5,11 @@ import { left } from './left.js';
 import { search } from './search.js';
 import { tagged, used } from './tags.js';
 import { current, other } from './theme.js';
+import { applied, counted, drop, marked, newId, newKey, refusal, request, store, waiting } from './waiting.js';
 
 const at = (id) => document.getElementById(id);
 const form = at('add');
-/** The whole list, as the server last answered */
+/** The whole list, as the server last answered. What is shown has the waiting changes too */
 let items = [];
 /** Whether there is such a list, from the server or from the device */
 let seen = false;
@@ -48,7 +49,10 @@ function fromApp(path, got) {
   return Array.isArray(path === '/api/import' ? got.items : got);
 }
 
-/** What the server answers. A file is sent as it is, anything else as JSON. When the server refuses, the error has its reason and its status. When it cannot be reached, the error is marked as `unreached`, and has a message only for a change: that the page is offline is said elsewhere */
+/** The error when the server cannot be reached. It has a message only for a change: that the page is offline is said elsewhere */
+const unreached = (method) => Object.assign(new Error(method === 'GET' ? '' : 'The server cannot be reached, so the change was not made.'), { unreached: true });
+
+/** What the server answers. A file is sent as it is, anything else as JSON. When the server refuses, the error has its reason and its status. When it cannot be reached, the error is marked as `unreached` */
 async function call(method, path, body) {
   const file = body instanceof File;
   const type = file && /\.csv$/i.test(body.name) ? 'text/csv' : 'application/json';
@@ -60,9 +64,7 @@ async function call(method, path, body) {
   }).catch(() => null);
   const got = await res?.json().catch(() => null);
   // The app gives a reason with every refusal, and no status over 500. Anything else comes from something in between, such as a proxy
-  if (!got || (res.ok ? !fromApp(path, got) : !got.error || res.status > 500)) {
-    throw Object.assign(new Error(method === 'GET' ? '' : 'The server cannot be reached, so the change was not made.'), { unreached: true });
-  }
+  if (!got || (res.ok ? !fromApp(path, got) : !got.error || res.status > 500)) throw unreached(method);
   if (!res.ok) throw Object.assign(new Error(got.error), { status: res.status });
   return got;
 }
@@ -76,6 +78,15 @@ function keep(got) {
     if (text !== localStorage.getItem('list')) localStorage.setItem('list', text);
   } catch {
     // Then the page has no list, or an older one, when it is opened without the server
+  }
+}
+
+/** The changes that wait on this device for the server, the oldest first. A browser that blocks storage has none */
+function unsent() {
+  try {
+    return waiting(localStorage);
+  } catch {
+    return [];
   }
 }
 
@@ -262,13 +273,14 @@ function fieldsOf(item) {
   remove.setAttribute('aria-label', `Delete ${item.title}`);
   remove.addEventListener('click', () => {
     remove.focus();
-    move('DELETE', `/api/items/${item.id}`);
+    move(make({ kind: 'delete', id: item.id, title: item.title }));
   });
   part(item, 'remove', remove);
   return [due, repeatOf(item), remove, tagsOf(item)];
 }
 
-function row(item) {
+/** A row of the list. `waits` is whether a change of the item is not sent yet */
+function row(item, waits) {
   const li = document.createElement('li');
   const head = document.createElement('div');
   const box = document.createElement('input');
@@ -281,7 +293,7 @@ function row(item) {
   box.setAttribute('aria-label', `Done ${item.title}`);
   box.addEventListener('change', async () => {
     // As with the repeat: what was not made is not shown
-    if (!(await run('PATCH', `/api/items/${item.id}`, { done: box.checked, today: today(new Date()) }))) box.checked = item.done;
+    if (!(await make({ kind: 'done', id: item.id, title: item.title, done: box.checked, today: today(new Date()) }))) box.checked = item.done;
   });
   title.type = 'button';
   title.className = 'title';
@@ -303,6 +315,12 @@ function row(item) {
   if (overdue) {
     const mark = document.createElement('strong');
     mark.textContent = 'Overdue';
+    summary.append(mark);
+  }
+  if (waits) {
+    const mark = document.createElement('span');
+    mark.className = 'unsent';
+    mark.textContent = 'Not sent yet';
     summary.append(mark);
   }
   if (open) {
@@ -362,7 +380,7 @@ function trashed(item) {
   restore.type = 'button';
   restore.textContent = 'Restore';
   restore.setAttribute('aria-label', `Restore ${item.title}`);
-  restore.addEventListener('click', () => move('POST', `/api/trash/${item.id}/restore`));
+  restore.addEventListener('click', () => move(run('POST', `/api/trash/${item.id}/restore`)));
   li.append(title, gone, restore);
   return li;
 }
@@ -385,23 +403,26 @@ function filter(tag) {
 
 /** Shows the items that have the picked tags and match what is in the search field, in the order that the checkbox asks for. The focus stays where it is in the list and on the tags above it */
 function show() {
-  const tags = used(items);
+  const waits = unsent();
+  const all = applied(items, waits);
+  const marks = marked(waits);
+  const tags = used(all);
   // A tag that no item has any more has no button to let go of it
   picked = picked.filter((p) => tags.some((t) => t.toLowerCase() === p));
   // A deleted item can come back from the trash, and is closed then
-  if (!items.some((i) => i.id === opened)) opened = null;
+  if (!all.some((i) => i.id === opened)) opened = null;
   const tag = [...at('tags').children].find((b) => b === document.activeElement)?.textContent.toLowerCase();
   at('tags').replaceChildren(...tags.map(filter));
   at('tags').children[tags.findIndex((t) => t.toLowerCase() === tag)]?.focus();
   at('tags').hidden = tags.length === 0;
-  const found = tagged(search(items, at('search').value), picked);
+  const found = tagged(search(all, at('search').value), picked);
   const old = parts;
   const from = old.find((p) => p.element === document.activeElement);
   // Somebody can be typing a tag when the answer to something else comes
   const typed = partOf(opened, 'new tag')?.element.value;
   parts = [];
   lines = [];
-  at('items').replaceChildren(...(at('sorted').checked ? byDue(found) : found).map(row));
+  at('items').replaceChildren(...(at('sorted').checked ? byDue(found) : found).map((item) => row(item, marks.has(item.id))));
   fit();
   const field = partOf(opened, 'new tag')?.element;
   if (typed && field) field.value = typed;
@@ -423,7 +444,8 @@ function tell(mine, problem) {
 
 /** Says that the page is offline when it is, and which list this is unless that is hidden */
 function notice() {
-  const list = seen ? 'This is the list as last seen.' : 'No items are stored on this device.';
+  // Items that wait to be added can be there without the list
+  const list = seen ? 'This is the list as last seen.' : 'The list is not stored on this device.';
   at('offline').textContent = offline ? `You are offline: the server cannot be reached.${at('list').hidden ? '' : ` ${list}`}` : '';
 }
 
@@ -453,7 +475,9 @@ function reached(on, mine) {
     }
   }
   notice();
-  at('needs').textContent = offline ? 'Due dates, repeats, tags, the trash, downloads and adding from a file need the server.' : '';
+  at('needs').textContent = offline
+    ? 'Due dates, repeats, tags, the trash, downloads and adding from a file need the server. Items can be added, completed and deleted, and that is sent when the server is back.'
+    : '';
   needing(at('trash'), at('file'));
   for (const link of at('export').children) {
     // A link has no disabled
@@ -484,34 +508,125 @@ let read = 0;
 /** The last change, done when the server has answered it */
 let last = Promise.resolve();
 
-/** Sends a change after the ones before it are answered, also when they were refused. So the last answer has the newest list */
-function change(...request) {
-  const answer = last.then(() => call(...request));
-  last = answer.catch(() => {});
-  return answer;
+/** Does this after the changes before it are answered, also when they were refused. So the last answer has the newest list */
+function inLine(job) {
+  const done = last.then(job);
+  last = done.catch(() => {});
+  return done;
 }
 
-/** Shows the list, and how much is left in it */
+/** Sends a change in its turn. `unanswered` is called when there is no answer, before the next change has its turn */
+function change(method, path, body, unanswered) {
+  return inLine(async () => {
+    try {
+      // One from before is still waiting, and this one would overtake it
+      if (offline && unsent().length) throw unreached(method);
+      return await call(method, path, body);
+    } catch (e) {
+      if (e.unreached) unanswered?.();
+      throw e;
+    }
+  });
+}
+
+/** Shows the list, how much is left in it, and how many changes wait for the server */
 function showAll() {
   show();
-  at('left').textContent = left(items);
-  at('left').hidden = items.length === 0;
-  at('empty').hidden = !seen || items.length > 0;
+  const waits = unsent();
+  const all = applied(items, waits);
+  at('left').textContent = left(all);
+  at('left').hidden = all.length === 0;
+  at('empty').hidden = !seen || all.length > 0;
+  at('waiting').textContent = counted(waits);
 }
 
-/** Shows the list after a request that went well. When that was sent before the page went offline, the page stays so and asks again */
+/** Shows the list after a request that went well, and sends what waits. When the request was sent before the page went offline, the page stays so and asks again */
 function accepted(mine) {
   reached(!offline || mine >= read, mine);
   showAll();
+  if (!offline) send();
 }
 
-/** Shows the list the server answered with, after `until` when that is given, or what went wrong. A list asked for before an accepted change, before a list that is here already, before a request that did not reach the server, or before the password was accepted, is out of date, so nothing is done with it */
-async function run(method, path = '/api/items', body, until) {
+/** Keeps a change on the device until the server has answered it, and then shows it, or says why it was not made. Answers whether it is kept */
+function hold(mine, key, one) {
+  let problem = refusal(one);
+  try {
+    if (!problem) store(localStorage, key, one);
+  } catch {
+    problem = 'The change could not be stored on this device, so it was not made.';
+  }
+  tell(mine, problem);
+  showAll();
+  return !problem;
+}
+
+/** Makes a change that can wait: an item that is added, ticked, unticked or deleted. The server gets it at once, unless it cannot be reached or others wait already. Then the change is kept on the device. Answers whether it was made or is kept */
+async function make(one) {
+  const before = unsent();
+  // Now and not when it is stored: until the server has not answered this one, a later one can be stored first
+  const key = newKey(before);
+  if (!offline && !before.length) {
+    return run(...request(one), undefined, (mine) => {
+      reached(false, mine);
+      return hold(mine, key, one);
+    });
+  }
+  const kept = hold(++sent, key, one);
+  if (!offline) send();
+  return kept;
+}
+
+/** Whether the waiting changes are being sent, or have their place in the line */
+let sending = false;
+
+/** Sends the waiting changes one after another, the oldest first, until there are none or one is not answered. Each is read from the device when its turn comes, so one that is made meanwhile is sent too */
+function send() {
+  if (sending || !unsent().length) return;
+  sending = true;
+  inLine(async () => {
+    try {
+      for (let one = unsent()[0]; one; one = unsent()[0]) {
+        if (!(await deliver(one))) break;
+      }
+    } finally {
+      sending = false;
+    }
+    // What was deleted is there now. It has the number 0, so that a reason that came meanwhile stays
+    if (!at('bin').hidden) fill(0);
+  });
+}
+
+/** Sends one waiting change, and takes it off the device when the server has answered. Resolves to whether it has */
+async function deliver(one) {
+  const mine = ++sent;
+  try {
+    const got = await call(...request(one));
+    changes++;
+    keep(got);
+  } catch (e) {
+    // It goes on waiting, also when the server did not look at it because it wants the password
+    if (e.unreached || e.status === 401) {
+      failed(mine, e.unreached ? { unreached: true } : e);
+      return false;
+    }
+    // Somebody else has deleted it already, and gone is what the person wanted it to be
+    if (one.kind === 'delete' && e.status === 404) keep(applied(items, [one]));
+    else tell(mine, e.message);
+  }
+  drop(localStorage, one.key);
+  accepted(mine);
+  return true;
+}
+
+/** Shows the list the server answered with, after `until` when that is given, or what went wrong. A list asked for before an accepted change, before a list that is here already, before a request that did not reach the server, or before the password was accepted, is out of date, so nothing is done with it. `unanswered` is for a change that can wait: it gets the number of the request that did not reach the server, and answers whether the change is kept */
+async function run(method, path = '/api/items', body, until, unanswered) {
   const mine = ++sent;
   const known = changes;
   const outdated = () => method === 'GET' && (changes !== known || mine < read);
+  /** What unanswered() has answered */
+  let kept;
   try {
-    const got = await (method === 'GET' ? call : change)(method, path, body);
+    const got = await (method === 'GET' ? call(method, path) : change(method, path, body, unanswered && (() => (kept = unanswered(mine)))));
     if (outdated()) return true;
     if (method === 'GET') read = mine;
     else changes++;
@@ -523,6 +638,7 @@ async function run(method, path = '/api/items', body, until) {
     return true;
   } catch (e) {
     if (outdated()) return true;
+    if (kept !== undefined) return kept;
     // Going offline makes new rows too
     if (e.unreached) await until;
     failed(mine, e);
@@ -587,10 +703,9 @@ async function fill(asked = ++sent) {
   }
 }
 
-/** Moves an item into the trash or out of it. The trash is only asked for again when it is open */
-async function move(method, path) {
-  const moved = run(method, path);
-  // The number that run() has just taken. Reading the trash belongs to it, and is not newer than what the person did since
+/** Takes a change that was just sent, and moves an item into the trash or out of it. The trash is only asked for again when it is open */
+async function move(moved) {
+  // The number that the change has just taken. Reading the trash belongs to it, and is not newer than what the person did since
   const asked = sent;
   if ((await moved) && !at('bin').hidden) await fill(asked);
 }
@@ -628,7 +743,9 @@ function paint() {
 
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
-  if (await run('POST', '/api/items', { title: form.title.value })) form.title.value = '';
+  const typed = form.title.value;
+  // Without the network the answer takes seconds, and the person can already have typed another one
+  if ((await make({ kind: 'add', id: newId(), title: typed.trim() })) && form.title.value === typed) form.title.value = '';
   form.title.focus();
 });
 at('search').addEventListener('input', show);

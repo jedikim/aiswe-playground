@@ -88,8 +88,14 @@ button {
   margin: 0.5rem 0 1rem;
   color: var(--quiet);
 }
+#waiting:not(:empty) {
+  margin: 0.5rem 0;
+  color: var(--quiet);
+}
+/* Empty and not hidden: a screen reader only hears of a change in what was on the page before */
 #offline:empty,
-#needs:empty {
+#needs:empty,
+#waiting:empty {
   margin: 0;
 }
 :disabled,
@@ -144,6 +150,9 @@ li {
 }
 .summary > * {
   flex: none;
+}
+.unsent {
+  color: var(--ink);
 }
 /* Every digit as wide as the others, so that no count is wider than the one that was measured */
 .more {

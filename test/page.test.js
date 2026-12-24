@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { mock, test } from 'node:test';
 import { setTimeout as later, setImmediate as settled } from 'node:timers/promises';
-import { add, change, listed, remove } from '../src/list.js';
+import { add, change, listed, remove, trash } from '../src/list.js';
 
 /** How wide an element is. Only the tests about the width set it, for the others everything fits */
 let widthOf = () => 0;
@@ -67,6 +67,7 @@ const elements = () => ({
   add: Object.assign(element(), { title: Object.assign(element(), { tagName: 'INPUT', type: 'text', value: '' }) }),
   problem: Object.assign(element(), { textContent: '' }),
   offline: Object.assign(element(), { textContent: '' }),
+  waiting: Object.assign(element(), { textContent: '' }),
   needs: Object.assign(element(), { textContent: '' }),
   list: element(),
   search: Object.assign(element(), { tagName: 'INPUT', type: 'search', value: '' }),
@@ -129,7 +130,15 @@ globalThis.document = page(byId);
 // What the browser remembers and what the device prefers
 const browser = (stored = {}, dark = false) => {
   const device = Object.assign(element(), { matches: dark });
-  const localStorage = { getItem: (key) => stored[key] ?? null, setItem: (key, value) => (stored[key] = value) };
+  const localStorage = {
+    get length() {
+      return Object.keys(stored).length;
+    },
+    key: (n) => Object.keys(stored)[n] ?? null,
+    getItem: (key) => stored[key] ?? null,
+    setItem: (key, value) => (stored[key] = value),
+    removeItem: (key) => delete stored[key],
+  };
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, writable: true, value: localStorage });
   globalThis.matchMedia = () => device;
   globalThis.window = element();
@@ -979,24 +988,35 @@ test('a browser that blocks storage still shows the list and switches the text s
   assert.deepEqual(page.showsText(), ['normal', 'Large text']);
 });
 
+/** A server that has these items and keeps the rules of src/list.js. `asked` is every change that it got */
+function serverOf(...items) {
+  const server = {
+    items,
+    asked: [],
+    async answer(path, { method, body }) {
+      const sent = body && JSON.parse(body);
+      const id = path.split('/')[3];
+      if (method !== 'GET') server.asked.push({ method, path, body: sent });
+      try {
+        if (path === '/api/trash') return json(200, trash(server.items))();
+        if (method === 'POST') server.items = add(server.items, sent, { now: '' });
+        if (method === 'PATCH') server.items = change(server.items, id, sent, { id: `after ${id}`, now: '' });
+        if (method === 'DELETE') server.items = remove(server.items, id, { now: '2026-12-24T12:00:00.000Z' });
+        return json(200, listed(server.items))();
+      } catch (e) {
+        return json(e.status, { error: e.message })();
+      }
+    },
+  };
+  return server;
+}
+
 let tagPages = 0;
-/** A page of its own with these items, whose server keeps the rules of src/list.js */
+/** A page of its own with these items */
 async function withTags(t, ...items) {
   const byId = elements();
-  const asked = [];
-  t.mock.method(globalThis, 'fetch', async (path, { method, body }) => {
-    const sent = body && JSON.parse(body);
-    const id = path.split('/')[3];
-    if (method !== 'GET') asked.push({ method, path, body: sent });
-    try {
-      if (method === 'POST') items = add(items, sent, { id: sent.title, now: '' });
-      if (method === 'PATCH') items = change(items, id, sent, { id: `after ${id}`, now: '' });
-      if (method === 'DELETE') items = remove(items, id, { now: '2026-12-24T12:00:00.000Z' });
-      return json(200, listed(items))();
-    } catch (e) {
-      return json(e.status, { error: e.message })();
-    }
-  });
+  const { asked, answer } = serverOf(...items);
+  t.mock.method(globalThis, 'fetch', answer);
   browser();
   globalThis.document = page(byId);
   t.after(() => delete globalThis.document);
@@ -2134,6 +2154,7 @@ const UNREACHED = {
   'an error without a reason': json(404, { message: 'no route' }),
 };
 const NOTICE = 'You are offline: the server cannot be reached. This is the list as last seen.';
+const NOT_STORED_LIST = 'You are offline: the server cannot be reached. The list is not stored on this device.';
 const NOT_MADE = 'The server cannot be reached, so the change was not made.';
 
 /** Stops the clock, also for the time limits of requests, and gives what lets time go by */
@@ -2231,7 +2252,7 @@ test('without a stored list the page starts offline without claiming that there 
     const byId = await startWith(t, stored, gone);
     assert.deepEqual(names(byId), []);
     assert.deepEqual([byId.left.hidden, byId.empty.hidden, byId.problem.textContent], [true, true, '']);
-    assert.equal(byId.offline.textContent, 'You are offline: the server cannot be reached. No items are stored on this device.');
+    assert.equal(byId.offline.textContent, NOT_STORED_LIST);
   }
 });
 
@@ -2252,13 +2273,11 @@ for (const [kind, answer] of Object.entries(UNREACHED)) {
     const page = await withTags(t, item('Milk'));
     const net = network(t);
     net.is(answer);
-    page.byId.add.title.value = 'Bread';
-    page.byId.add.on.submit({ preventDefault() {} });
-    await settled();
+    await pick(due(page.open('Milk')), '9999-01-01');
     await pass(5000);
     assert.equal(page.byId.offline.textContent, NOTICE);
     assert.equal(page.byId.problem.textContent, NOT_MADE);
-    assert.equal(page.byId.add.title.value, 'Bread');
+    assert.equal(due(page.li('Milk')).value, '');
     assert.deepEqual(page.titles(), ['Milk']);
 
     // It stays offline, and asks again and again
@@ -2484,7 +2503,7 @@ test('offline, what needs the server is switched off and points to the text that
   net.is(gone);
   window.on.offline();
   await settled();
-  assert.equal(byId.needs.textContent, 'Due dates, repeats, tags, the trash, downloads and adding from a file need the server.');
+  assert.equal(byId.needs.textContent, 'Due dates, repeats, tags, the trash, downloads and adding from a file need the server. Items can be added, completed and deleted, and that is sent when the server is back.');
   for (const e of off()) assert.deepEqual([e.disabled, e.attributes['aria-describedby']], [true, 'needs']);
   assert.equal(byId.export.children.length, 2);
   for (const { attributes } of byId.export.children) assert.deepEqual([attributes['aria-disabled'], attributes['aria-describedby']], ['true', 'needs']);
@@ -2508,11 +2527,6 @@ for (const [name, act] of Object.entries({
   repeat: (page) => pick(repeat(page.li('Report')), 'daily'),
   'new tag': (page) => page.put('Report', 'home'),
   'tag taken off': (page) => click(page.off('Report', 'work')),
-  tick(page) {
-    box(page.li('Report')).checked = true;
-    return box(page.li('Report')).on.change();
-  },
-  delete: (page) => click(removal(page.li('Report'))),
 })) {
   test(`a change that does not reach the server is not shown as made: ${name}`, async (t) => {
     stopped(t);
@@ -2520,15 +2534,12 @@ for (const [name, act] of Object.entries({
     page.open('Report');
     const net = network(t);
     net.is(gone);
-    // The second time the page is offline already
-    for (const time of name === 'tick' || name === 'delete' ? [1, 2] : [1]) {
-      page.byId.problem.textContent = '';
-      await act(page);
-      await settled();
-      const li = page.li('Report');
-      assert.deepEqual([page.byId.offline.textContent, page.byId.problem.textContent], [NOTICE, NOT_MADE], String(time));
-      assert.deepEqual([box(li).checked, due(li).value, repeat(li).value, page.tags('Report')], [false, '9999-01-01', 'weekly', ['work']], String(time));
-    }
+    await act(page);
+    await settled();
+    const li = page.li('Report');
+    assert.deepEqual([page.byId.offline.textContent, page.byId.problem.textContent], [NOTICE, NOT_MADE]);
+    assert.deepEqual([box(li).checked, due(li).value, repeat(li).value, page.tags('Report')], [false, '9999-01-01', 'weekly', ['work']]);
+    assert.deepEqual([page.byId.waiting.textContent, summary(li)], ['', undefined]);
   });
 }
 
@@ -2554,21 +2565,27 @@ test('going offline does not take away the button that is being pressed', async 
   button.on.click();
   await pass(100);
   assert.deepEqual(net.asked, ['PATCH /api/items/Report', 'DELETE /api/items/Report']);
-  assert.equal(due(page.li('Report')).value, '2026-12-01');
   assert.equal(page.byId.offline.textContent, NOTICE);
+  // The date was not set, and the press on the button counts
+  assert.deepEqual([page.titles(), page.byId.waiting.textContent], [['Milk'], '1 change waiting']);
 });
 
 test('a refusal while offline shows that the server is back, keeps its reason and brings the list', async (t) => {
   stopped(t);
-  const { byId, titles } = await withTags(t, item('Milk'));
+  const { byId, titles, open } = await withTags(t, item('Milk'));
   const net = network(t);
+  // Sent before the page went offline, and answered after it
+  const slow = Promise.withResolvers();
+  net.is(() => slow.promise);
+  await pick(due(open('Milk')), '9999-01-01');
   net.is(gone);
   window.on.offline();
   await settled();
-  net.is(async (path, { method }) => (method === 'GET' ? json(200, [MILK, TEA]) : json(400, { error: 'Write something first.' }))());
-  byId.add.on.submit({ preventDefault() {} });
+  assert.equal(byId.offline.textContent, NOTICE);
+  net.is(json(200, [MILK, TEA]));
+  slow.resolve(json(400, { error: 'Pick a real date.' })());
   await settled();
-  assert.deepEqual([byId.offline.textContent, byId.problem.textContent], ['', 'Write something first.']);
+  assert.deepEqual([byId.offline.textContent, byId.problem.textContent], ['', 'Pick a real date.']);
   assert.deepEqual(titles(), ['Milk', 'Tea']);
 });
 
@@ -2733,4 +2750,523 @@ test('a file has no time limit, and one that is too large does not say anything 
   await settled();
   assert.deepEqual([byId.offline.textContent, byId.problem.textContent, byId.imported.textContent], [NOTICE, 'Keep the file to 5 MB.', '']);
   assert.deepEqual(net.asked, ['POST /api/import']);
+});
+
+/** A device and a server with these items, and the network between them. `net` is null, or what answers instead of the server. `sent` is every change that left the page, also when it did not arrive */
+function onTheWay(t, ...items) {
+  const server = serverOf(...items);
+  const pass = stopped(t);
+  const it = {
+    server,
+    pass,
+    stored: {},
+    sent: [],
+    net: null,
+    /** What the clock says, when that matters */
+    now: null,
+    /** Opens the page. One that was open before is closed, and nothing in it goes on */
+    async open() {
+      t.mock.timers.reset();
+      t.mock.timers.enable(it.now ? { apis: ['setTimeout', 'Date'], now: it.now } : { apis: ['setTimeout'] });
+      it.byId = await startWith(t, it.stored, async (path, options) => {
+        if (options.method !== 'GET') it.sent.push({ method: options.method, path, body: options.body && JSON.parse(options.body) });
+        return (it.net ?? server.answer)(path, options);
+      });
+    },
+    /** Loses the network, and the page notices */
+    async lose() {
+      it.net = gone;
+      window.on.offline();
+      await settled();
+      assert.notEqual(it.byId.offline.textContent, '');
+    },
+    /** The network is back, and the page asks by itself */
+    async back(net = null) {
+      it.net = net;
+      await pass(3000);
+    },
+    li: (name) => it.byId.items.children.find((li) => title(li).textContent === name),
+    unfold: (name) => openRow(it.byId, names(it.byId).indexOf(name)),
+    add(name) {
+      it.byId.add.title.value = name;
+      return it.byId.add.on.submit({ preventDefault() {} });
+    },
+    tick(name, done = true) {
+      box(it.li(name)).checked = done;
+      return box(it.li(name)).on.change();
+    },
+    remove: (name) => removal(it.unfold(name)).on.click(),
+    /** The rows, each with whether it is done and what the line under its title says */
+    rows: () => it.byId.items.children.map((li) => [title(li).textContent, box(li).checked, ...(summary(li) ?? [])]),
+    says: () => [it.byId.left.textContent, it.byId.waiting.textContent, it.byId.problem.textContent],
+    /** The changes on the device, in their order */
+    kept: () => Object.keys(it.stored).filter((key) => key.startsWith('waiting')).sort().map((key) => JSON.parse(it.stored[key])),
+  };
+  return it;
+}
+const MARK = 'Not sent yet';
+
+test('offline, adding, ticking, unticking and deleting change the list at once, with what is left, the marks and the count', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread', ['home'], '2000-01-01'));
+  await it.open();
+  assert.deepEqual([it.rows(), it.says()], [[['Milk', false], ['Bread', false, 'Overdue', 'Jan 1, 2000', 'home']], ['2 items left', '', '']]);
+  await it.lose();
+  // Something from before does not stay next to a change that works
+  it.byId.problem.textContent = 'Pick a real date.';
+
+  // None of these waits for anything before the list shows it
+  it.add(' Eggs ');
+  assert.deepEqual([it.rows().at(-1), it.says()], [['Eggs', false, MARK], ['3 items left', '1 change waiting', '']]);
+  await settled();
+  assert.equal(it.byId.add.title.value, '');
+  it.tick('Milk');
+  assert.deepEqual([it.rows()[0], it.says()], [['Milk', true, MARK], ['2 items left', '2 changes waiting', '']]);
+  it.tick('Bread');
+  assert.deepEqual([it.rows()[1], it.says()], [['Bread', true, MARK, 'Jan 1, 2000', 'home'], ['1 item left', '3 changes waiting', '']]);
+  it.tick('Bread', false);
+  assert.deepEqual([it.rows()[1], it.says()], [['Bread', false, 'Overdue', MARK, 'Jan 1, 2000', 'home'], ['2 items left', '4 changes waiting', '']]);
+  // An open item has its mark too, and a deleted one is counted without a row
+  assert.deepEqual(summary(it.unfold('Milk')), [MARK]);
+  it.remove('Milk');
+  assert.deepEqual([names(it.byId), it.says()], [['Bread', 'Eggs'], ['2 items left', '5 changes waiting', '']]);
+
+  await settled();
+  assert.deepEqual([it.sent, it.byId.offline.textContent], [[], NOTICE]);
+  // Searching goes on with what is shown, and the list of the server stays as it was
+  it.byId.search.value = 'eggs';
+  it.byId.search.on.input();
+  assert.deepEqual(names(it.byId), ['Eggs']);
+  assert.deepEqual(kept(), it.server.items);
+});
+
+for (const [kind, answer] of Object.entries(UNREACHED)) {
+  test(`an item that is added while the page thinks that it is online, and does not reach the server, waits: ${kind}`, async (t) => {
+    const it = onTheWay(t, item('Milk'));
+    await it.open();
+    it.net = answer;
+    it.add('Bread');
+    // The next one is typed before the time is over
+    it.byId.add.title.value = 'Tea';
+    await settled();
+    await it.pass(5000);
+    assert.deepEqual([it.rows(), it.says(), it.byId.offline.textContent], [[['Milk', false], ['Bread', false, MARK]], ['2 items left', '1 change waiting', ''], NOTICE]);
+    assert.equal(it.byId.add.title.value, 'Tea');
+
+    await it.pass(10_000);
+    assert.equal(it.sent.length, 1);
+    await it.back();
+    await it.pass(6000);
+    assert.deepEqual([it.rows(), it.says(), it.byId.offline.textContent], [[['Milk', false], ['Bread', false]], ['2 items left', '', ''], '']);
+    // The same id and the same body as the first time
+    assert.equal(it.sent.length, 2);
+    assert.deepEqual(it.sent[1], it.sent[0]);
+  });
+}
+
+for (const [name, act, rows] of [
+  ['tick', (it) => it.tick('Milk'), [['Milk', true, MARK], ['Tea', true]]],
+  ['untick', (it) => it.tick('Tea', false), [['Milk', false], ['Tea', false, MARK]]],
+  ['delete', (it) => it.remove('Milk'), [['Tea', true]]],
+]) {
+  test(`a change that does not reach the server waits, and is sent when the server is back: ${name}`, async (t) => {
+    const it = onTheWay(t, item('Milk'), { ...item('Tea'), done: true });
+    await it.open();
+    it.net = gone;
+    act(it);
+    await settled();
+    assert.deepEqual([it.rows(), it.says().slice(1), it.byId.offline.textContent], [rows, ['1 change waiting', ''], NOTICE]);
+
+    await it.back();
+    assert.deepEqual([it.rows(), it.says().slice(1), it.byId.offline.textContent], [rows.map((row) => row.filter((text) => text !== MARK)), ['', ''], '']);
+    assert.deepEqual(it.rows(), listed(it.server.items).map((i) => [i.title, i.done]));
+    assert.deepEqual(it.sent[1], it.sent[0]);
+    assert.deepEqual(it.kept(), []);
+  });
+}
+
+test('a change is on the device before the page shows it', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  await it.open();
+  await it.lose();
+  const { setItem } = localStorage;
+  const shown = [];
+  localStorage.setItem = (key, value) => {
+    shown.push([names(it.byId), it.byId.waiting.textContent]);
+    setItem(key, value);
+  };
+  await it.add('Bread');
+  it.remove('Milk');
+  assert.deepEqual(shown, [[['Milk'], ''], [['Milk', 'Bread'], '1 change waiting']]);
+});
+
+test('after a restart without the server the changes are still there, and at a start with the server they are sent without a press', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread'), item('Tea'));
+  await it.open();
+  await it.lose();
+  await it.add('Eggs');
+  it.tick('Eggs');
+  it.tick('Milk');
+  it.remove('Tea');
+  const before = [it.rows(), it.says()];
+  assert.deepEqual(before, [[['Milk', true, MARK], ['Bread', false], ['Eggs', true, MARK]], ['1 item left', '4 changes waiting', '']]);
+
+  await it.open();
+  assert.deepEqual([it.rows(), it.says(), it.byId.offline.textContent], [...before, NOTICE]);
+  // One more, after those of the page before
+  it.tick('Milk', false);
+  assert.deepEqual(it.sent, []);
+
+  it.net = null;
+  await it.open();
+  assert.deepEqual(it.sent.map(({ method, path, body }) => [method, path.split('/')[3] ?? body.title, body?.done]), [
+    ['POST', 'Eggs', undefined],
+    ['PATCH', it.sent[0].body.id, true],
+    ['PATCH', 'Milk', true],
+    ['DELETE', 'Tea', undefined],
+    ['PATCH', 'Milk', false],
+  ]);
+  assert.deepEqual([it.rows(), it.says()], [[['Milk', false], ['Bread', false], ['Eggs', true]], ['2 items left', '', '']]);
+  assert.deepEqual(it.kept(), []);
+});
+
+test('the changes are sent one after another, each is taken off the device when it is answered, and one that is made meanwhile comes last', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread'));
+  await it.open();
+  await it.lose();
+  it.tick('Milk');
+  it.remove('Bread');
+  /** Answers the oldest change that has no answer yet */
+  const waits = [];
+  const answer = async () => {
+    waits.shift()();
+    await settled();
+  };
+  await it.back(async (path, options) => {
+    if (options.method !== 'GET') await new Promise((done) => waits.push(done));
+    return it.server.answer(path, options);
+  });
+  assert.deepEqual([it.sent.map((s) => s.method), it.kept().length, it.byId.offline.textContent], [['PATCH'], 2, '']);
+  assert.deepEqual([it.rows(), it.byId.waiting.textContent], [[['Milk', true, MARK]], '2 changes waiting']);
+
+  await it.add('Eggs');
+  assert.deepEqual([it.rows().at(-1), it.byId.waiting.textContent, it.sent.length], [['Eggs', false, MARK], '3 changes waiting', 1]);
+  // This one cannot wait, but it has its place in the line
+  await pick(due(it.unfold('Milk')), '9999-01-01');
+  assert.equal(it.sent.length, 1);
+
+  await answer();
+  assert.deepEqual([it.sent.map((s) => s.method), it.kept().map((c) => c.kind)], [['PATCH', 'DELETE'], ['delete', 'add']]);
+  assert.deepEqual([names(it.byId), it.byId.waiting.textContent], [['Milk', 'Eggs'], '2 changes waiting']);
+  await answer();
+  assert.deepEqual([it.sent.map((s) => s.method), it.kept().map((c) => c.kind)], [['PATCH', 'DELETE', 'POST'], ['add']]);
+  await answer();
+  assert.deepEqual([it.sent.map((s) => s.method), it.kept()], [['PATCH', 'DELETE', 'POST', 'PATCH'], []]);
+  await answer();
+  assert.deepEqual([it.rows(), it.says()], [[['Milk', true], ['Eggs', false]], ['1 item left', '', '']]);
+  assert.equal(due(it.unfold('Milk')).value, '9999-01-01');
+});
+
+test('a new item is sent with an id that the page made, also online', async (t) => {
+  const it = onTheWay(t);
+  await it.open();
+  await it.add('Milk');
+  await it.add('Milk');
+  const [first, second] = it.sent.map(({ body }) => body);
+  assert.deepEqual([Object.keys(first), first.title], [['id', 'title'], 'Milk']);
+  assert.match(first.id, /^[\w-]{1,200}$/);
+  assert.notEqual(first.id, second.id);
+  assert.deepEqual(it.server.items.map((i) => i.id), [first.id, second.id]);
+});
+
+test('an item that is added offline and then completed or deleted ends up the same way on the server', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  await it.open();
+  await it.lose();
+  for (const name of ['Bread', 'Tea']) await it.add(name);
+  it.tick('Bread');
+  it.remove('Tea');
+  await it.back();
+  assert.deepEqual(listed(it.server.items).map((i) => [i.title, i.done]), [['Milk', false], ['Bread', true]]);
+  assert.deepEqual(trash(it.server.items).map((i) => i.title), ['Tea']);
+  assert.deepEqual([it.rows(), it.says()], [[['Milk', false], ['Bread', true]], ['1 item left', '', '']]);
+});
+
+test('when the answers get lost each change is sent again as it was, the ones after it wait, and nothing is made twice', async (t) => {
+  const it = onTheWay(t, { ...item('Report', null, '2026-12-28'), repeat: 'daily' });
+  it.now = new Date(2026, 11, 30, 12).getTime();
+  await it.open();
+  await it.lose();
+  await it.add('Milk');
+  it.tick('Report');
+  it.tick('Milk');
+  // The server makes all of them, but these answers do not come back: twice that to the add, then one for each of the others
+  const lost = [1, 2, 4, 6];
+  const net = async (path, options) => {
+    const got = await it.server.answer(path, options);
+    if (options.method !== 'GET' && lost.includes(it.sent.length)) throw new TypeError('Failed to fetch');
+    return got;
+  };
+  for (const [count, waits] of [[1, '3 changes waiting'], [2, '3 changes waiting'], [4, '2 changes waiting'], [6, '1 change waiting']]) {
+    await it.back(net);
+    assert.deepEqual([it.sent.length, it.byId.waiting.textContent], [count, waits]);
+    assert.deepEqual([it.byId.offline.textContent, it.byId.problem.textContent], [NOTICE, '']);
+  }
+  await it.back(net);
+  const [first, , , report, , milk] = it.sent;
+  assert.deepEqual(it.sent, [first, first, first, report, report, milk, milk]);
+  assert.deepEqual([first.body.title, report.path, milk.path], ['Milk', '/api/items/Report', `/api/items/${first.body.id}`]);
+  assert.deepEqual(it.rows(), [['Report', true, 'Dec 28, 2026', 'Daily'], ['Milk', true], ['Report', false, 'Dec 31, 2026', 'Daily']]);
+  assert.deepEqual([it.says(), it.kept()], [['1 item left', '', ''], []]);
+});
+
+test('a repeating item is sent with the day on which it was ticked, also on a later day', async (t) => {
+  const it = onTheWay(t, { ...item('Report', null, '2026-12-28'), repeat: 'daily' });
+  it.now = new Date(2026, 11, 30, 23, 59).getTime();
+  await it.open();
+  await it.lose();
+  it.tick('Report');
+  // The next one comes from the server
+  assert.deepEqual(it.rows(), [['Report', true, MARK, 'Dec 28, 2026', 'Daily']]);
+  it.now = new Date(2027, 0, 5, 12).getTime();
+  it.net = null;
+  await it.open();
+  assert.deepEqual(it.sent, [{ method: 'PATCH', path: '/api/items/Report', body: { done: true, today: '2026-12-30' } }]);
+  assert.deepEqual(listed(it.server.items).map((i) => i.due), ['2026-12-28', '2026-12-31']);
+});
+
+test('only what the person did is sent, and what somebody else changed meanwhile is on the page', async (t) => {
+  const it = onTheWay(t, item('Milk', ['home']), item('Bread'));
+  await it.open();
+  await it.lose();
+  it.tick('Milk');
+  it.server.items = change(it.server.items, 'Milk', { title: 'Oat milk', due: '9999-01-01', untag: 'home' });
+  it.server.items = add(it.server.items, { id: 'tea', title: 'Tea' }, { now: '' });
+  await it.back();
+  const [{ body, ...rest }] = it.sent;
+  assert.deepEqual([rest, Object.keys(body), body.done], [{ method: 'PATCH', path: '/api/items/Milk' }, ['done', 'today'], true]);
+  assert.deepEqual(it.rows(), [['Oat milk', true, 'Jan 1, 9999'], ['Bread', false], ['Tea', false]]);
+});
+
+test('a waiting delete of an item that somebody else has deleted counts as made', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread'));
+  await it.open();
+  await it.lose();
+  it.remove('Milk');
+  it.tick('Bread');
+  // Deleted after the page has read the list, and before the change arrives
+  await it.back((path, options) => {
+    if (options.method === 'DELETE') it.server.items = remove(it.server.items, 'Milk', { now: '' });
+    return it.server.answer(path, options);
+  });
+  assert.deepEqual([it.rows(), it.says()], [[['Bread', true]], ['All done', '', '']]);
+  assert.deepEqual([it.sent.map((s) => s.method), it.kept(), kept().map((i) => i.title)], [['DELETE', 'PATCH'], [], ['Bread']]);
+
+  // Also as the last one, when no list comes after it
+  await it.lose();
+  it.remove('Bread');
+  await it.back((path, options) => {
+    if (options.method === 'DELETE') it.server.items = [];
+    return it.server.answer(path, options);
+  });
+  assert.deepEqual([it.rows(), it.says(), it.kept(), kept()], [[], ['', '', ''], [], []]);
+});
+
+test('a waiting change that the server refuses is taken off the device with its reason, and the ones after it are sent', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread'), item('Tea'));
+  await it.open();
+  for (const [status, error] of [[404, 'That item is gone.'], [400, 'Pick a real date.'], [500, 'Something went wrong.']]) {
+    await it.lose();
+    it.sent.length = 0;
+    const done = !box(it.li('Tea')).checked;
+    it.tick('Bread', done);
+    it.tick('Milk');
+    it.tick('Tea', done);
+    await it.back((path, options) => (path.endsWith('/Milk') ? json(status, { error })() : it.server.answer(path, options)));
+    assert.deepEqual(it.sent.map((s) => s.path), ['Bread', 'Milk', 'Tea'].map((id) => `/api/items/${id}`), error);
+    // What was not made is not shown as made
+    assert.deepEqual([it.rows(), it.kept()], [[['Milk', false], ['Bread', done], ['Tea', done]], []], error);
+    assert.deepEqual([it.says().slice(1), it.byId.offline.textContent], [['', error], ''], error);
+  }
+});
+
+test('a title that the server would refuse is refused offline with the same reason, and is not kept', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  await it.open();
+  for (const [title, reason] of [['', 'Write something first.'], ['   ', 'Write something first.'], ['x'.repeat(201), 'Keep it to 200 characters.']]) {
+    // Online the server says it
+    it.net = null;
+    await it.back();
+    await it.add(title);
+    assert.equal(it.byId.problem.textContent, reason);
+    // Not known to be offline yet, and then known
+    it.byId.problem.textContent = '';
+    it.net = gone;
+    await it.add(title);
+    assert.deepEqual([it.byId.problem.textContent, it.byId.offline.textContent], [reason, NOTICE]);
+    it.byId.problem.textContent = '';
+    it.sent.length = 0;
+    it.add(title);
+    assert.equal(it.byId.problem.textContent, reason);
+    await settled();
+    assert.deepEqual([it.sent, it.kept(), it.byId.waiting.textContent, names(it.byId), it.byId.add.title.value], [[], [], '', ['Milk'], title]);
+  }
+  await it.add('x'.repeat(200));
+  assert.deepEqual([it.byId.problem.textContent, it.kept().length], ['', 1]);
+});
+
+const NO_ROOM = 'The change could not be stored on this device, so it was not made.';
+
+for (const [kind, blocked] of [['full', false], ['blocked', true]]) {
+  test(`a change that the device cannot store is not made, and the page says so at once: ${kind}`, async (t) => {
+    const it = onTheWay(t, item('Milk'), item('Bread'));
+    await it.open();
+    const fails = () => {
+      throw new Error('no room');
+    };
+    localStorage.setItem = fails;
+    if (blocked) Object.defineProperty(globalThis, 'localStorage', { configurable: true, get: fails });
+    it.net = gone;
+    // The first of them is sent, since the page does not know yet
+    for (const time of [1, 2]) {
+      await it.add('Eggs');
+      assert.deepEqual([it.rows(), it.says()], [[['Milk', false], ['Bread', false]], ['2 items left', '', NO_ROOM]], String(time));
+      assert.deepEqual([it.byId.add.title.value, it.byId.offline.textContent], ['Eggs', NOTICE]);
+    }
+    for (const act of [() => it.tick('Milk'), () => it.remove('Milk')]) {
+      it.byId.problem.textContent = '';
+      act();
+      assert.deepEqual([it.rows(), it.says()], [[['Milk', false], ['Bread', false]], ['2 items left', '', NO_ROOM]]);
+    }
+    assert.deepEqual([it.sent.length, it.kept()], [1, []]);
+  });
+}
+
+test('changes are sent in the order in which they were made, also when an earlier one fails after a later one was stored', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  await it.open();
+  const slow = Promise.withResolvers();
+  it.net = () => slow.promise;
+  it.tick('Milk');
+  await settled();
+  await it.lose();
+  it.tick('Milk', false);
+  assert.deepEqual(it.kept().map((c) => c.done), [false]);
+  slow.reject(new TypeError('Failed to fetch'));
+  await settled();
+  assert.deepEqual([it.kept().map((c) => c.done), it.rows()], [[true, false], [['Milk', false, MARK]]]);
+  await it.back();
+  assert.deepEqual(it.sent.map(({ body }) => body.done), [true, true, false]);
+  assert.deepEqual([it.server.items[0].done, it.rows()], [false, [['Milk', false]]]);
+});
+
+test('a change does not overtake one from before it that did not reach the server', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread'));
+  await it.open();
+  const slow = Promise.withResolvers();
+  it.net = () => slow.promise;
+  it.tick('Milk');
+  // Both are in the line behind it
+  it.remove('Bread');
+  due(it.unfold('Milk')).value = '9999-01-01';
+  due(it.li('Milk')).on.change();
+  await settled();
+  it.net = null;
+  slow.reject(new TypeError('Failed to fetch'));
+  await settled();
+  assert.deepEqual([it.sent.length, it.kept().map((c) => c.kind)], [1, ['done', 'delete']]);
+  assert.deepEqual([due(it.li('Milk')).value, it.says()], ['', ['All done', '2 changes waiting', NOT_MADE]]);
+  await it.back();
+  assert.deepEqual([it.sent.map((s) => s.method), it.rows(), it.byId.waiting.textContent], [['PATCH', 'PATCH', 'DELETE'], [['Milk', true]], '']);
+});
+
+test('an answer that comes late while the page is offline does not take away what was done after it, and the page goes on to send that', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  await it.open();
+  const slow = Promise.withResolvers();
+  it.net = async (path, options) => {
+    await slow.promise;
+    return it.server.answer(path, options);
+  };
+  it.tick('Milk');
+  await settled();
+  await it.lose();
+  await it.add('Bread');
+  slow.resolve();
+  await settled();
+  assert.deepEqual([it.rows(), it.byId.waiting.textContent, it.byId.offline.textContent], [[['Milk', true], ['Bread', false, MARK]], '1 change waiting', NOTICE]);
+  await it.back();
+  assert.deepEqual([it.rows(), it.byId.waiting.textContent, it.byId.offline.textContent], [[['Milk', true], ['Bread', false]], '', '']);
+});
+
+test('no waiting change is lost when the server wants the password', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  await it.open();
+  await it.lose();
+  await it.add('Bread');
+  it.tick('Milk');
+  // The server answers with the list, and forgets the browser right after it
+  await it.back(async (path, options) => (options.method === 'GET' ? it.server.answer(path, options) : refused()));
+  assert.deepEqual([it.byId.login.hidden, it.byId.list.hidden, it.byId.problem.textContent], [false, true, 'Enter the password first.']);
+  assert.deepEqual([it.sent.length, it.kept().map((c) => c.kind)], [1, ['add', 'done']]);
+
+  it.net = (path, options) => (path === '/api/login' ? json(200, {})() : it.server.answer(path, options));
+  it.byId.login.on.submit({ preventDefault() {} });
+  await settled();
+  assert.deepEqual([it.rows(), it.says(), it.kept()], [[['Milk', true], ['Bread', false]], ['1 item left', '', ''], []]);
+});
+
+test('an open trash has what was deleted offline when that is sent, and leaves the reason of a refusal', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread'));
+  await it.open();
+  await it.lose();
+  it.tick('Bread');
+  it.remove('Milk');
+  const slow = Promise.withResolvers();
+  await it.back(async (path, options) => {
+    if (options.method === 'PATCH') await slow.promise;
+    return options.method === 'PATCH' ? json(404, { error: 'That item is gone.' })() : it.server.answer(path, options);
+  });
+  await click(it.byId.trash);
+  assert.deepEqual([it.byId.bin.hidden, it.byId.deleted.children.length], [false, 0]);
+  slow.resolve();
+  await settled();
+  assert.deepEqual(it.byId.deleted.children.map((li) => li.children[0].textContent), ['Milk']);
+  assert.equal(it.byId.problem.textContent, 'That item is gone.');
+});
+
+test('without a stored list an item can still be added offline, and the page does not say that nothing is stored', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  it.net = gone;
+  await it.open();
+  assert.deepEqual([it.rows(), it.byId.empty.hidden, it.byId.offline.textContent], [[], true, NOT_STORED_LIST]);
+  await it.add('Bread');
+  assert.deepEqual([it.rows(), it.says()], [[['Bread', false, MARK]], ['1 item left', '1 change waiting', '']]);
+  await it.back();
+  assert.deepEqual([it.rows(), it.says()], [[['Milk', false], ['Bread', false]], ['2 items left', '', '']]);
+});
+
+test('the mark stays in the line of a closed item when that gets narrow, and the line goes on below when there is no room', async (t) => {
+  const resize = lay(t, 420);
+  const it = onTheWay(t, LONG);
+  await it.open();
+  await it.lose();
+  it.tick('Report');
+  const line = () => [summary(it.li('Report')), it.li('Report').children[0].children[2].classList.names.includes('wraps')];
+  // The mark takes 130 with what is between, the date and the repeat 210, a tag 50 and the count 30
+  assert.deepEqual(line(), [[MARK, ...SET, 'tag0', '+9'], false]);
+  resize(370);
+  assert.deepEqual(line(), [[MARK, ...SET, '+10'], false]);
+  resize(369);
+  assert.deepEqual(line(), [[MARK, ...SET, '+10'], true]);
+});
+
+test('the focus stays in the list when the open item is deleted offline', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread'));
+  await it.open();
+  await it.lose();
+  box(it.li('Milk')).focus();
+  it.tick('Milk');
+  focused(box(it.li('Milk')));
+  it.remove('Milk');
+  focused(title(it.li('Bread')));
 });
