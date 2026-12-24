@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { mock, test } from 'node:test';
 import { setImmediate as settled } from 'node:timers/promises';
+import { add, change, remove } from '../src/list.js';
 
 // Just enough of a browser to run public/page.js
 const element = () => ({
@@ -40,6 +41,7 @@ const elements = () => ({
   problem: element(),
   list: element(),
   search: Object.assign(element(), { tagName: 'INPUT', type: 'search', value: '' }),
+  tags: element(),
   left: element(),
   sorted: Object.assign(element(), { tagName: 'INPUT', type: 'checkbox', checked: false }),
   items: element(),
@@ -469,6 +471,181 @@ test('a browser that blocks storage still shows the list and switches the text s
   assert.deepEqual(page.showsText(), ['normal', 'Large text']);
 });
 
+let tagPages = 0;
+/** A page of its own with these items, whose server keeps the rules of src/list.js */
+async function withTags(t, ...items) {
+  const byId = elements();
+  const asked = [];
+  t.mock.method(globalThis, 'fetch', async (path, { method, body }) => {
+    const sent = body && JSON.parse(body);
+    const id = path.split('/')[3];
+    if (method !== 'GET') asked.push({ method, path, body: sent });
+    try {
+      if (method === 'POST') items = add(items, sent, { id: sent.title, now: '' });
+      if (method === 'PATCH') items = change(items, id, sent);
+      if (method === 'DELETE') items = remove(items, id);
+      return json(200, items)();
+    } catch (e) {
+      return json(e.status, { error: e.message })();
+    }
+  });
+  browser();
+  globalThis.document = page(byId);
+  t.after(() => delete globalThis.document);
+  await import(`../public/page.js?tags${++tagPages}`);
+  await settled();
+  const li = (title) => byId.items.children.find((li) => li.children[0].children[1].textContent === title);
+  const parts = (title) => li(title).children[3].children;
+  return {
+    byId,
+    asked,
+    li,
+    titles: () => byId.items.children.map((li) => li.children[0].children[1].textContent),
+    tags: (title) => parts(title).slice(0, -1).map((one) => one.children[0].textContent),
+    off: (title, tag) => parts(title).find((one) => one.children[0].textContent === tag).children[1],
+    form: (title) => parts(title).at(-1),
+    async put(title, tag) {
+      const form = parts(title).at(-1);
+      form.children[0].value = tag;
+      form.on.submit({ preventDefault() {} });
+      await settled();
+    },
+    buttons: () => byId.tags.children.map((b) => [b.textContent, b.attributes['aria-pressed']]),
+    press: (tag) => byId.tags.children.find((b) => b.textContent === tag).on.click(),
+    type(value) {
+      byId.search.value = value;
+      byId.search.on.input();
+    },
+    sort(on) {
+      byId.sorted.checked = on;
+      byId.sorted.on.change();
+    },
+  };
+}
+const item = (title, tags, due) => ({ id: title, title, done: false, ...(tags && { tags }), ...(due && { due }) });
+
+test('the tags of an item are shown in their order, put on and taken off one at a time', async (t) => {
+  const page = await withTags(t, item('Milk'), item('Report', ['work', 'Alpha']));
+  assert.deepEqual(page.tags('Milk'), []);
+  assert.deepEqual(page.tags('Report'), ['work', 'Alpha']);
+  const [field, button] = page.form('Milk').children;
+  assert.deepEqual([field.maxLength, field.attributes['aria-label']], [30, 'New tag for Milk']);
+  assert.deepEqual([button.type, button.textContent, button.attributes['aria-label']], ['submit', 'Add tag', 'Add tag to Milk']);
+  assert.equal(page.off('Report', 'work').attributes['aria-label'], 'Take tag work off Report');
+
+  await page.put('Milk', 'shop');
+  assert.deepEqual(page.asked, [{ method: 'PATCH', path: '/api/items/Milk', body: { tag: 'shop' } }]);
+  assert.deepEqual(page.tags('Milk'), ['shop']);
+
+  page.asked.length = 0;
+  page.off('Report', 'work').on.click();
+  await settled();
+  assert.deepEqual(page.asked, [{ method: 'PATCH', path: '/api/items/Report', body: { untag: 'work' } }]);
+  assert.deepEqual(page.tags('Report'), ['Alpha']);
+  assert.deepEqual(page.tags('Milk'), ['shop']);
+});
+
+test('a refused tag shows the reason of the server and leaves the list, until something works', async (t) => {
+  const ten = Array.from({ length: 10 }, (_, n) => `t${n}`);
+  const page = await withTags(t, item('Full', ten), item('Milk'));
+  for (const [title, tag, reason] of [
+    ['Milk', ' ', 'Write something first.'],
+    ['Milk', 'x'.repeat(31), 'Keep it to 30 characters.'],
+    ['Full', 'one more', 'Keep it to 10 tags.'],
+  ]) {
+    await page.put(title, tag);
+    assert.equal(page.byId.problem.textContent, reason);
+    assert.deepEqual(page.tags('Full'), ten);
+    assert.deepEqual(page.tags('Milk'), []);
+  }
+  await page.put('Milk', 'shop');
+  assert.equal(page.byId.problem.textContent, '');
+});
+
+test('every tag in use has one button above the list, and without tags there are none', async (t) => {
+  const page = await withTags(t, item('Milk'), item('Report', ['Work']), item('Desk', ['home', 'work']));
+  assert.deepEqual(page.buttons(), [['Work', 'false'], ['home', 'false']]);
+  assert.equal(page.byId.tags.hidden, false);
+  page.byId.items.children[1].children[2].on.click();
+  await settled();
+  page.byId.items.children[1].children[2].on.click();
+  await settled();
+  assert.deepEqual(page.buttons(), []);
+  assert.equal(page.byId.tags.hidden, true);
+});
+
+test('picking tags narrows the list to the items that have them all, and letting go widens it', async (t) => {
+  const page = await withTags(t, item('Milk'), item('Report', ['Work']), item('Desk', ['home', 'work']));
+  page.press('Work');
+  assert.deepEqual(page.buttons(), [['Work', 'true'], ['home', 'false']]);
+  assert.deepEqual(page.titles(), ['Report', 'Desk']);
+  page.press('home');
+  assert.deepEqual(page.titles(), ['Desk']);
+  page.press('Work');
+  assert.deepEqual(page.buttons(), [['Work', 'false'], ['home', 'true']]);
+  assert.deepEqual(page.titles(), ['Desk']);
+  page.press('home');
+  assert.deepEqual(page.titles(), ['Milk', 'Report', 'Desk']);
+  assert.deepEqual(page.asked, []);
+});
+
+test('tags, search and sorting work together, whichever comes first', async (t) => {
+  const page = await withTags(
+    t,
+    item('Tea now', ['shop'], '9999-03-01'),
+    item('Tea later', ['shop']),
+    item('Tea first', ['Shop'], '9999-01-01'),
+    item('Tea at work', ['work'], '9999-02-01'),
+    item('Bread', ['shop'], '9999-01-15'),
+  );
+  const steps = {
+    tag: [() => page.press('shop'), () => page.press('shop')],
+    search: [() => page.type('tea'), () => page.type('')],
+    sort: [() => page.sort(true), () => page.sort(false)],
+  };
+  const all = page.titles();
+  for (const order of [['tag', 'search', 'sort'], ['tag', 'sort', 'search'], ['search', 'tag', 'sort'], ['search', 'sort', 'tag'], ['sort', 'tag', 'search'], ['sort', 'search', 'tag']]) {
+    for (const name of order) steps[name][0]();
+    assert.deepEqual(page.titles(), ['Tea first', 'Tea now', 'Tea later'], order.join());
+    for (const name of order) steps[name][1]();
+    assert.deepEqual(page.titles(), all, order.join());
+  }
+});
+
+test('a picked tag stays picked while the list changes, until no item has it', async (t) => {
+  const page = await withTags(t, item('Milk'), item('Report', ['Work']), item('Desk', ['work']));
+  page.press('Work');
+  page.byId.add.title.value = 'Bread';
+  page.byId.add.on.submit({ preventDefault() {} });
+  await settled();
+  assert.deepEqual(page.titles(), ['Report', 'Desk']);
+
+  // The button is now written as the next item has it, and is still picked
+  page.off('Report', 'Work').on.click();
+  await settled();
+  assert.deepEqual(page.buttons(), [['work', 'true']]);
+  assert.deepEqual(page.titles(), ['Desk']);
+
+  page.off('Desk', 'work').on.click();
+  await settled();
+  assert.deepEqual(page.buttons(), []);
+  assert.deepEqual(page.titles(), ['Milk', 'Report', 'Desk', 'Bread']);
+
+  await page.put('Milk', 'work');
+  assert.deepEqual(page.buttons(), [['work', 'false']]);
+  page.press('work');
+  page.li('Milk').children[2].on.click();
+  await settled();
+  assert.deepEqual(page.titles(), ['Report', 'Desk', 'Bread']);
+});
+
+test('a tag is shown as the text it is, never as HTML', async (t) => {
+  const page = await withTags(t, item('Milk', ['<b>x</b>']));
+  assert.deepEqual(page.tags('Milk'), ['<b>x</b>']);
+  assert.deepEqual(page.buttons(), [['<b>x</b>', 'false']]);
+  assert.doesNotMatch(await readFile(new URL('../public/page.js', import.meta.url), 'utf8'), /innerHTML|outerHTML|insertAdjacentHTML/);
+});
+
 /** Presses a key and answers how often the page cancelled it */
 const press = (key, more = {}) => {
   let cancelled = 0;
@@ -531,6 +708,17 @@ test('keys that are typed in a field, pressed with Ctrl, Alt or Cmd, or composed
   assert.equal(due.type, 'date');
   for (const field of [byId.add.title, byId.search, byId.password, due]) nothing(field);
   for (const more of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }, { isComposing: true }]) nothing(byId.theme, more);
+});
+
+test('/, n and ? are typed in the field for a new tag', async (t) => {
+  const { byId, form } = await withTags(t, item('Milk', ['shop']));
+  const field = form('Milk').children[0];
+  for (const key of ['/', 'n', '?']) {
+    field.focus();
+    assert.equal(press(key), 0, key);
+    assert.equal(document.activeElement === field, true, key);
+    assert.equal(byId.help.open, false, key);
+  }
 });
 
 test('while the password is asked for, / and n move nowhere and no shortcut shows a problem', async (t) => {

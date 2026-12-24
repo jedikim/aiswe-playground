@@ -116,9 +116,52 @@ li button {
   background: transparent;
   color: var(--quiet);
 }
-.done span {
+.done label span {
   color: var(--quiet);
   text-decoration: line-through;
+}
+.tags,
+#tags:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.tags {
+  flex: 1 1 100%;
+  padding-bottom: 0.75rem;
+}
+.tag {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding-left: 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.tags .row {
+  flex: 1 1 12rem;
+  margin: 0;
+}
+.tags input {
+  padding: 0.35rem 0.6rem;
+  border-color: var(--line);
+}
+#tags {
+  margin-top: 0.75rem;
+}
+#tags button {
+  min-width: 0;
+  padding: 0.35rem 0.6rem;
+  border: 1px solid var(--quiet);
+  background: transparent;
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+#tags [aria-pressed='true'] {
+  border-color: var(--leaf);
+  background: var(--leaf);
+  color: var(--on-leaf);
 }
 .late label {
   color: var(--wrong);

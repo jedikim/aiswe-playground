@@ -87,6 +87,81 @@ test('a change that is refused or cannot be written leaves the list as it was, a
   assert.deepEqual(await open(file).read(), [milk, bread, eggs]);
 });
 
+test('tags come back as they were, in their order, and an item without any has no tags', async () => {
+  const file = join(folder, 'tags.db');
+  const items = [{ ...milk, tags: ['shop', 'Home', 'a'] }, eggs, { ...bread, tags: ['shop'] }];
+  await open(file).update(() => items);
+  assert.deepEqual(await open(file).read(), items);
+
+  await open(file).update(() => [{ ...milk, tags: [] }]);
+  assert.deepEqual(await open(file).read(), [milk]);
+});
+
+test('a tag that was taken off does not come back', async () => {
+  const file = join(folder, 'untagged.db');
+  await open(file).update(() => [{ ...milk, tags: ['shop', 'home', 'soon'] }, { ...bread, tags: ['shop'] }]);
+  const fewer = [{ ...milk, tags: ['shop', 'soon'] }, bread];
+  await open(file).update(() => fewer);
+  assert.deepEqual(await open(file).read(), fewer);
+});
+
+test('a tag comes back exactly as it was, also with a NUL or half of a surrogate pair', async () => {
+  const file = join(folder, 'letters.db');
+  const items = [{ ...milk, tags: ['Shop', 'shop', '장보기', 'two  words', ' "a", \\b ', '🥛', 'a\0b', 'a\ud800b', '\udc00', '우유 \ud83d'] }];
+  await open(file).update(() => items);
+  assert.deepEqual(await open(file).read(), items);
+  // Read and written once more, as every change does with the whole list
+  await open(file).update((all) => [...all, eggs]);
+  assert.deepEqual(await open(file).read(), [...items, eggs]);
+});
+
+test('a change that is refused or cannot be written leaves the tags as they were', async () => {
+  const file = join(folder, 'refused-tags.db');
+  const store = open(file);
+  const items = [{ ...milk, tags: ['shop', 'home'] }, bread];
+  await store.update(() => items);
+  const refused = new ListError(400, 'No.');
+  await assert.rejects(store.update(() => { throw refused; }), refused);
+  // The first item can be written, with its other tags, and the last one cannot
+  await assert.rejects(store.update(() => [{ ...milk, tags: ['other'] }, { ...bread, tags: ['new'] }, bread]), /UNIQUE/);
+  assert.deepEqual(await store.read(), items);
+  assert.deepEqual(await open(file).read(), items);
+});
+
+/** Makes the database the way it was made before there were tags */
+function untagged(file, items, version) {
+  const db = new DatabaseSync(file);
+  db.exec(`CREATE TABLE IF NOT EXISTS items (
+  position INTEGER PRIMARY KEY,
+  id TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  done INTEGER NOT NULL,
+  created TEXT NOT NULL,
+  due TEXT
+)`);
+  const insert = db.prepare('INSERT INTO items (position, id, title, done, created, due) VALUES (?, ?, ?, ?, ?, ?)');
+  items.forEach((i, n) => insert.run(n, i.id, i.title, i.done ? 1 : 0, i.created, i.due ?? null));
+  db.exec(`PRAGMA user_version = ${version}`);
+  db.close();
+}
+
+test('a database from before there were tags keeps its items, and they can be tagged', async () => {
+  // Its items.json was taken over then, and the eggs in it were deleted since
+  const { file } = await used([milk, bread, eggs]);
+  untagged(file, [milk, bread], 1);
+  for (const time of ['first', 'second']) assert.deepEqual(await open(file).read(), [milk, bread], time);
+
+  const tagged = [milk, { ...bread, tags: ['shop', '장보기'] }];
+  await open(file).update(() => tagged);
+  for (const time of ['first', 'second']) assert.deepEqual(await open(file).read(), tagged, time);
+});
+
+test('an old items.json is also taken over into a database from before there were tags', async () => {
+  const { file } = await used([milk, bread]);
+  untagged(file, [eggs], 0);
+  for (const time of ['first', 'second']) assert.deepEqual(await open(file).read(), [milk, bread, eggs], time);
+});
+
 /** A folder of its own with the JSON file used before SQLite, written the way it was then */
 async function used(items) {
   const own = await mkdtemp(join(folder, 'used-'));
