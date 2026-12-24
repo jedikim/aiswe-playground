@@ -6,6 +6,8 @@ import { add, change, listed, remove } from '../src/list.js';
 
 /** How wide an element is. Only the tests about the width set it, for the others everything fits */
 let widthOf = () => 0;
+/** How high the bar with the number of selected items is */
+let barHeight = 0;
 /** What is between two elements in a line */
 let gap = 0;
 globalThis.getComputedStyle = () => ({ columnGap: `${gap}px` });
@@ -71,7 +73,11 @@ const elements = () => ({
   tags: element(),
   left: element(),
   sorted: Object.assign(element(), { tagName: 'INPUT', type: 'checkbox', checked: false }),
+  select: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
   items: element(),
+  bar: Object.assign(element(), { hidden: true, getBoundingClientRect: () => ({ height: barHeight }) }),
+  count: element(),
+  all: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
   empty: element(),
   trash: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
   bin: Object.assign(element(), { hidden: true }),
@@ -2080,7 +2086,191 @@ test('while the password is asked for, / and n move nowhere and no shortcut show
   assert.equal(byId.problem.textContent, '');
 });
 
-test('the help panel is a dialog with a name that says what the four keys do', async () => {
+/** What a browser does for a press on something in a row, or Space on its checkbox: a checkbox switches first, everything around it hears of the click too, and a checkbox that is still on the page then reports the change */
+const tap = async (page, name, find = title) => {
+  const li = page.li(name);
+  const target = find(li);
+  const isBox = target.type === 'checkbox';
+  if (isBox) target.checked = !target.checked;
+  // From the inside out
+  const around = inside(li).filter((e) => inside(e).includes(target)).reverse();
+  for (const e of around) e.on.click?.({ target });
+  if (isBox && inside(page.byId.items).includes(target)) target.on.change?.();
+  await settled();
+};
+const selection = (page) => page.titles().filter((name) => box(page.li(name)).checked);
+const names = (page) => page.byId.items.children.map((li) => box(li).attributes['aria-label']);
+/** The rows as they are on the page: what they are made of, say and have ticked */
+const picture = (page) => page.byId.items.children.map((li) => inside(li).map((e) => [e.tagName, e.className, e.type, e.value, e.checked, e.textContent, { ...e.attributes }, [...e.classList.names]]));
+
+test('the button shows a checkbox to select each item, and pressed again the list as it was, with the open item and nothing selected', async (t) => {
+  const page = await withTags(t, item('Milk'), FULL, { ...item('Desk'), done: true });
+  const { select, bar, count, items } = page.byId;
+  page.open('Report');
+  page.form('Report').children[0].value = 'half a t';
+  const before = picture(page);
+  assert.deepEqual(names(page), ['Done Milk', 'Done Report', 'Done Desk']);
+  assert.equal(bar.hidden, true);
+
+  await click(select, true);
+  focused(select);
+  assert.equal(select.attributes['aria-pressed'], 'true');
+  assert.deepEqual(items.classList.names, ['selecting']);
+  assert.deepEqual(names(page), ['Select Milk', 'Select Report', 'Select Desk']);
+  assert.deepEqual(items.children.map((li) => li.children.length), [1, 1, 1]);
+  // The item that is done is not selected for that
+  assert.deepEqual(selection(page), []);
+  assert.deepEqual([Boolean(bar.hidden), count.textContent], [false, '0 selected']);
+  await tap(page, 'Milk');
+  await tap(page, 'Report');
+  assert.deepEqual(selection(page), ['Milk', 'Report']);
+
+  await click(select, true);
+  focused(select);
+  assert.equal(select.attributes['aria-pressed'], 'false');
+  assert.deepEqual(items.classList.names, []);
+  assert.equal(bar.hidden, true);
+  assert.deepEqual(picture(page), before);
+
+  await click(select);
+  assert.deepEqual([selection(page), count.textContent], [[], '0 selected']);
+  assert.deepEqual(page.asked, []);
+});
+
+test('while selecting a press anywhere in the row selects the item or lets go of it, once, and opens and changes nothing', async (t) => {
+  const page = await withTags(t, item('Milk'), FULL);
+  await click(page.byId.select);
+  const line = (li) => li.children[0].children[2];
+  for (const [name, find] of Object.entries({ box, title, line, text: (li) => line(li).children[0], head: (li) => li.children[0], row: (li) => li })) {
+    await tap(page, 'Report', find);
+    assert.deepEqual([selection(page), page.byId.count.textContent], [['Report'], '1 selected'], name);
+    focused(box(page.li('Report')), name);
+    await tap(page, 'Report', find);
+    assert.deepEqual([selection(page), page.byId.count.textContent], [[], '0 selected'], name);
+    assert.deepEqual(page.byId.items.children.map((li) => li.children.length), [1, 1], name);
+  }
+  assert.deepEqual(page.asked, []);
+});
+
+test('Select all selects only what search and tags leave, and what they take away is no longer selected, also when it comes back', async (t) => {
+  const page = await withTags(t, item('Milk'), item('Tea', ['shop']), item('Teapot', ['shop']), item('Team', ['work']));
+  const { select, all, count } = page.byId;
+  const shows = (...titles) => assert.deepEqual([selection(page), count.textContent], [titles, `${titles.length} selected`]);
+  await click(select);
+  page.type('tea');
+  page.press('shop');
+  await click(all);
+  focused(all);
+  shows('Tea', 'Teapot');
+  page.type('');
+  page.press('shop');
+  shows('Tea', 'Teapot');
+
+  await click(all);
+  shows('Milk', 'Tea', 'Teapot', 'Team');
+  page.type('tea');
+  shows('Tea', 'Teapot', 'Team');
+  page.type('');
+  shows('Tea', 'Teapot', 'Team');
+  page.press('work');
+  shows('Team');
+  page.press('work');
+  shows('Team');
+  assert.deepEqual(page.asked, []);
+});
+
+test('what is selected and the focus stay when the rows are made again, and a deleted item is no longer selected', async (t) => {
+  const page = await withTags(t, item('Milk', null, '9999-01-02'), item('Report', null, '9999-01-01'), item('Desk'));
+  await click(page.byId.select);
+  await tap(page, 'Milk', box);
+  await tap(page, 'Report', box);
+  const old = box(page.li('Report'));
+  page.sort(true);
+  assert.deepEqual(page.titles(), ['Report', 'Milk', 'Desk']);
+  assert.deepEqual(selection(page), ['Report', 'Milk']);
+  assert.equal(box(page.li('Report')) === old, false);
+  focused(box(page.li('Report')));
+
+  page.byId.add.title.value = 'Bread';
+  page.byId.add.on.submit({ preventDefault() {} });
+  await settled();
+  assert.deepEqual(page.titles(), ['Report', 'Milk', 'Desk', 'Bread']);
+  assert.deepEqual([selection(page), page.byId.count.textContent], [['Report', 'Milk'], '2 selected']);
+
+  // The answer to what was pressed before can come after the selecting began
+  const late = async (send, name) => {
+    await click(page.byId.select);
+    send();
+    page.byId.select.on.click();
+    page.byId.all.on.click();
+    const was = box(page.li(name));
+    was.focus();
+    await settled();
+    assert.equal(inside(page.byId.items).includes(was), false);
+  };
+  await late(() => pick(due(page.open('Desk')), '9999-01-03'), 'Report');
+  assert.deepEqual([selection(page), page.byId.count.textContent], [['Report', 'Milk', 'Desk', 'Bread'], '4 selected']);
+  focused(box(page.li('Report')));
+  await late(() => removal(page.open('Report')).on.click(), 'Report');
+  assert.deepEqual([selection(page), page.byId.count.textContent], [['Milk', 'Desk', 'Bread'], '3 selected']);
+  focused(box(page.li('Milk')));
+});
+
+test('Esc ends the selecting from anywhere and moves the focus to its button, but not while composing or while the help is open', async (t) => {
+  const page = await withTags(t, item('Milk'), item('Report', ['work']));
+  const { select, search, help } = page.byId;
+  page.open('Report');
+  for (const from of [() => box(page.li('Report')), () => box(page.li('Milk')), () => search, () => document.body]) {
+    await click(select);
+    await tap(page, 'Milk', box);
+    from().focus();
+    assert.equal(press('Escape', { isComposing: true }), 0);
+    press('?');
+    if (help.open) {
+      assert.equal(press('Escape'), 1);
+      assert.equal(help.open, false);
+    }
+    assert.deepEqual([select.attributes['aria-pressed'], selection(page)], ['true', ['Milk']]);
+    focused(from());
+
+    assert.equal(press('Escape'), 1);
+    assert.equal(select.attributes['aria-pressed'], 'false');
+    assert.deepEqual(names(page), ['Done Milk', 'Done Report']);
+    assert.equal(isOpen(page.li('Report')), true);
+    focused(select);
+  }
+  assert.deepEqual(page.asked, []);
+});
+
+test('the page has as much room under it as the bar is high, only while the bar is there, which it is not while the password is asked for', async (t) => {
+  t.after(() => (barHeight = 0));
+  barHeight = 61;
+  const { byId, answers, enter } = await answered(t, 'bar', json(200, [MILK]));
+  const { style } = document.documentElement;
+  const room = (value) => assert.deepEqual([style.paddingBottom, style.scrollPaddingBottom], [value, value]);
+  room('');
+  await click(byId.select);
+  room('61px');
+  barHeight = 110;
+  window.on.resize();
+  room('110px');
+
+  answers.push(refused);
+  byId.add.on.submit({ preventDefault() {} });
+  await settled();
+  assert.equal(byId.bar.hidden, true);
+  room('');
+  // What Esc would end is not on the page
+  assert.equal(press('Escape'), 0);
+  await enter(json(200, {}), json(200, [MILK]));
+  assert.equal(byId.bar.hidden, false);
+  room('110px');
+  await click(byId.select);
+  assert.equal(byId.bar.hidden, true);
+  room('');
+});
+
+test('the help panel is a dialog with a name that says what the four keys do',async () => {
   const html = await readFile(new URL('../public/index.html', import.meta.url), 'utf8');
   const [, name, panel] = html.match(/<dialog id="help" aria-labelledby="([^"]+)">(.*?)<\/dialog>/s);
   assert.match(panel, new RegExp(`<h2 id="${name}">[^<]+</h2>`));

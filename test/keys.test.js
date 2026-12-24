@@ -75,6 +75,18 @@ test('Escape closes the open item from anywhere in it, also from its fields, but
   }
 });
 
+test('Escape stops selecting from anywhere, also from the item that was open, but not while composing, and the help goes first', () => {
+  for (const focus of [{ tag: 'BODY' }, { tag: 'BUTTON', type: 'button' }, { tag: 'INPUT', type: 'checkbox' }, { tag: 'INPUT', type: 'search' }]) {
+    for (const inItem of [false, true]) {
+      const press = { ...ESCAPE, ...focus, inItem, selecting: true };
+      assert.equal(action(press), 'unselect', focus.type);
+      assert.equal(action({ ...press, helpOpen: true }), 'close', focus.type);
+    }
+  }
+  for (const flag of ['isComposing', 'ctrlKey', 'altKey', 'metaKey']) nothing({ selecting: true, [flag]: true });
+  assert.deepEqual([SLASH, N, QUESTION].map((press) => action({ ...press, selecting: true })), ['search', 'add', 'help']);
+});
+
 test('in the open item the other keys mean what they mean elsewhere', () => {
   for (const focus of [{ tag: 'BUTTON', type: 'button' }, { tag: 'INPUT', type: 'checkbox' }]) {
     assert.deepEqual([SLASH, N, QUESTION].map((press) => action({ ...press, ...focus, inItem: true })), ['search', 'add', 'help'], focus.type);

@@ -51,7 +51,22 @@ test('the checkbox that sorts has a label, is off, and comes right before the li
   assert.match(css, /#sort\b[^{}]*\{[^}]*(?<![\w-])color: var\(--quiet\)/);
 });
 
-test('the module that tells what is late is served', async () => {
+test('the button that starts selecting comes before the list and says that it is off, and the bar with the number is hidden at first and read out', async () => {
+  const html = await (await fetch(home)).text();
+  assert.match(html, /<div id="list">[^]*<button id="select" type="button" aria-pressed="false">Select<\/button>[^]*<ul id="items">/);
+  assert.match(html, /<ul id="items">[^]*<div id="bar" hidden>\s*<span id="count" role="status"><\/span>\s*<button id="all" type="button">Select all<\/button>\s*<\/div>[^]*<\/div>\s*<dialog id="help"/);
+});
+
+test('while selecting the rows are high enough for a finger, and the bar stays at the bottom of the window and wraps', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  assert.match(css, /\n\.selecting li \{[^}]*(?<![\w-])min-height: 44px;/);
+  // A display without the :not would show it in spite of hidden
+  assert.doesNotMatch(css, /#bar(?=[\s,{])[^{}]*\{[^}]*(?<![\w-])display:/);
+  const [, bar] = css.match(/\n#bar:not\(\[hidden\]\) \{([^}]*)\}/);
+  for (const rule of ['position: fixed', 'right: 0', 'bottom: 0', 'left: 0', 'flex-wrap: wrap', 'background: var(--paper)']) assert.ok(bar.includes(` ${rule};`), rule);
+});
+
+test('the module that tells what is late is served',async () => {
   const res = await fetch(`${home}/due.js`);
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /text\/javascript/);

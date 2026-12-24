@@ -39,6 +39,7 @@
         </div>
         <div id="tags" role="group" aria-label="Filter by tag" hidden></div>
         <p id="left" hidden></p>
+        <button id="select" type="button" aria-pressed="false">Select</button>
         <p id="sort">
           <label><input id="sorted" type="checkbox" autocomplete="off" /> Sort by due date</label>
         </p>
@@ -48,6 +49,10 @@
         <div id="bin" hidden>
           <ul id="deleted"></ul>
           <p id="none" hidden>Trash is empty.</p>
+        </div>
+        <div id="bar" hidden>
+          <span id="count" role="status"></span>
+          <button id="all" type="button">Select all</button>
         </div>
         <p id="export">
           <a href="/api/export?format=json" download>Download as JSON</a>

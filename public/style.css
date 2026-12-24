@@ -194,7 +194,11 @@ li button {
 #tags {
   margin-top: 0.75rem;
 }
-#tags button {
+#select {
+  margin-top: 0.75rem;
+}
+#tags button,
+#select {
   min-width: 0;
   padding: 0.35rem 0.6rem;
   border: 1px solid var(--quiet);
@@ -202,10 +206,34 @@ li button {
   color: inherit;
   overflow-wrap: anywhere;
 }
-#tags [aria-pressed='true'] {
+#tags [aria-pressed='true'],
+#select[aria-pressed='true'] {
   border-color: var(--leaf);
   background: var(--leaf);
   color: var(--on-leaf);
+}
+/* While selecting, a press anywhere in the row counts, so it is as high as a finger needs */
+.selecting li {
+  min-height: 44px;
+  cursor: pointer;
+}
+/* As wide as the window, with what is in it below the list. The page makes room under itself for the height it has */
+#bar:not([hidden]) {
+  display: flex;
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.5rem max(1.25rem, 50% - 15.75rem);
+  border-top: 1px solid var(--line);
+  background: var(--paper);
+}
+#bar button {
+  min-height: 44px;
 }
 .late .title,
 .late strong {

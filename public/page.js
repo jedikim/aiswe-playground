@@ -14,6 +14,12 @@ let items = [];
 let picked = [];
 /** The id of the item that shows its fields, or null */
 let opened = null;
+/** Whether the person is selecting items. All rows are closed then, and `opened` waits for the end */
+let selecting = false;
+/** The ids of the selected items, which are all on the page */
+const selected = new Set();
+/** The tag that was being typed in the open item when the selecting began */
+let unfinished = '';
 /** What can have the focus in the list, in its order: the element, the id of its item and the name of the part of the item it is */
 let parts = [];
 /** The lines under the titles of closed items: the line, what always stays in it, all the tags, and the mark that counts the ones that do not fit */
@@ -53,6 +59,7 @@ function lock(on) {
   at('login').hidden = !on;
   form.hidden = on;
   at('list').hidden = on;
+  tally();
   if (on) unfold(false);
   // What is hidden has no width, so what was measured in the meantime is wrong
   else fit();
@@ -66,17 +73,20 @@ function part(item, name, element) {
 /** The part of an item with this name, or undefined when it is not on the page */
 const partOf = (id, name) => parts.find((p) => p.id === id && p.name === name);
 
+/** Whether a part is the one that every row has once: its title, or its checkbox while selecting */
+const isMain = ({ name }) => name === 'title' || name === 'select';
+
 /** Puts the focus on what is now in the place of a part that had it. `old` is what `parts` was then */
 function refocus(from, old) {
   const same = parts.filter((p) => p.id === from.id);
   // After the last tag comes the field for a new one, so that is what takes the place of its button
   const there = same.find((p) => p.name === from.name) ?? same[old.filter((p) => p.id === from.id).indexOf(from)];
-  const ids = old.filter((p) => p.name === 'title').map((p) => p.id);
+  const ids = old.filter(isMain).map((p) => p.id);
   const place = ids.indexOf(from.id);
   // The item itself when it is closed now, or else the next one, or else the one before
   const near = [...ids.slice(place), ...ids.slice(0, place).reverse()];
-  const title = near.map((id) => partOf(id, 'title')).find(Boolean);
-  ((there ?? title)?.element ?? form.title).focus();
+  const main = near.map((id) => parts.find((p) => p.id === id && isMain(p))).find(Boolean);
+  ((there ?? main)?.element ?? form.title).focus();
 }
 
 /** The tags of an item, each with a button that takes it off, and the field that puts on one more */
@@ -120,6 +130,7 @@ function tagsOf(item) {
     const next = partOf(item.id, 'new tag')?.element;
     // The person can already have typed another one
     if (next?.value === tag) next.value = '';
+    if (unfinished === tag) unfinished = '';
     // After a press on the button the next tag can be typed, unless the person has gone somewhere else
     if (partOf(item.id, 'add tag')?.element === document.activeElement) next.focus();
   });
@@ -227,25 +238,39 @@ function row(item) {
   const li = document.createElement('li');
   const head = document.createElement('div');
   const box = document.createElement('input');
-  const title = document.createElement('button');
+  // While selecting it opens nothing, so it is only text
+  const title = document.createElement(selecting ? 'span' : 'button');
   const summary = document.createElement('div');
-  const open = item.id === opened;
+  const open = !selecting && item.id === opened;
   head.className = 'head';
   box.type = 'checkbox';
-  box.checked = item.done;
-  box.setAttribute('aria-label', `Done ${item.title}`);
-  box.addEventListener('change', () => run('PATCH', `/api/items/${item.id}`, { done: box.checked, today: today(new Date()) }));
-  title.type = 'button';
   title.className = 'title';
   title.textContent = item.title;
-  title.setAttribute('aria-expanded', String(open));
-  title.addEventListener('click', () => {
-    title.focus();
-    opened = open ? null : item.id;
-    show();
-  });
-  part(item, 'done', box);
-  part(item, 'title', title);
+  if (selecting) {
+    box.checked = selected.has(item.id);
+    box.setAttribute('aria-label', `Select ${item.title}`);
+    // A press on the checkbox, or Space, comes up to here too, so the checkbox does not listen itself
+    li.addEventListener('click', () => {
+      if (!selected.delete(item.id)) selected.add(item.id);
+      box.checked = selected.has(item.id);
+      box.focus();
+      tally();
+    });
+    part(item, 'select', box);
+  } else {
+    box.checked = item.done;
+    box.setAttribute('aria-label', `Done ${item.title}`);
+    box.addEventListener('change', () => run('PATCH', `/api/items/${item.id}`, { done: box.checked, today: today(new Date()) }));
+    title.type = 'button';
+    title.setAttribute('aria-expanded', String(open));
+    title.addEventListener('click', () => {
+      title.focus();
+      opened = open ? null : item.id;
+      show();
+    });
+    part(item, 'done', box);
+    part(item, 'title', title);
+  }
   head.append(box, title);
   li.append(head);
   li.classList.toggle('done', item.done);
@@ -335,6 +360,37 @@ function filter(tag) {
   return button;
 }
 
+/** The items that have the picked tags and match what is in the search field */
+const matching = () => tagged(search(items, at('search').value), picked);
+
+/** Shows how many items are selected, in the bar that is only there while selecting, and makes as much room under the page as the bar covers */
+function tally() {
+  const bar = at('bar');
+  const text = `${selected.size} selected`;
+  bar.hidden = !selecting || at('list').hidden;
+  // The same text again could be read out again
+  if (at('count').textContent !== text) at('count').textContent = text;
+  const room = bar.hidden ? '' : `${bar.getBoundingClientRect().height}px`;
+  const { style } = document.documentElement;
+  style.paddingBottom = room;
+  // What gets the focus does not stay behind the bar either
+  style.scrollPaddingBottom = room;
+}
+
+/** Starts or ends the selecting, with nothing selected and the focus on its button */
+function choose(on) {
+  // First, because a date that was typed in the open item is sent when the focus leaves it
+  at('select').focus();
+  if (on) unfinished = partOf(opened, 'new tag')?.element.value ?? '';
+  selecting = on;
+  selected.clear();
+  at('select').setAttribute('aria-pressed', String(on));
+  at('items').classList.toggle('selecting', on);
+  show();
+  const field = partOf(opened, 'new tag')?.element;
+  if (!on && field) field.value = unfinished;
+}
+
 /** Shows the items that have the picked tags and match what is in the search field, in the order that the checkbox asks for. The focus stays where it is in the list and on the tags above it */
 function show() {
   const tags = used(items);
@@ -346,7 +402,10 @@ function show() {
   at('tags').replaceChildren(...tags.map(filter));
   at('tags').children[tags.findIndex((t) => t.toLowerCase() === tag)]?.focus();
   at('tags').hidden = tags.length === 0;
-  const found = tagged(search(items, at('search').value), picked);
+  const found = matching();
+  const ids = new Set(found.map((i) => i.id));
+  // What is not on the page must not change together with what is
+  for (const id of selected) if (!ids.has(id)) selected.delete(id);
   const old = parts;
   const from = old.find((p) => p.element === document.activeElement);
   // Somebody can be typing a tag when the answer to something else comes
@@ -355,6 +414,7 @@ function show() {
   lines = [];
   at('items').replaceChildren(...(at('sorted').checked ? byDue(found) : found).map(row));
   fit();
+  tally();
   const field = partOf(opened, 'new tag')?.element;
   if (typed && field) field.value = typed;
   if (from) refocus(from, old);
@@ -508,6 +568,7 @@ function paint() {
   document.documentElement.dataset.text = large ? 'large' : 'normal';
   at('text').textContent = large ? 'Normal text' : 'Large text';
   fit();
+  tally();
 }
 
 form.addEventListener('submit', async (e) => {
@@ -517,6 +578,12 @@ form.addEventListener('submit', async (e) => {
 });
 at('search').addEventListener('input', show);
 at('sorted').addEventListener('change', show);
+at('select').addEventListener('click', () => choose(!selecting));
+at('all').addEventListener('click', () => {
+  at('all').focus();
+  for (const { id } of matching()) selected.add(id);
+  show();
+});
 at('trash').addEventListener('click', () => {
   unfold(at('bin').hidden);
   if (!at('bin').hidden) fill();
@@ -550,7 +617,7 @@ document.addEventListener('keydown', (e) => {
   const { key, code, ctrlKey, altKey, metaKey, isComposing } = e;
   const { tagName: tag, type } = document.activeElement ?? {};
   const inItem = parts.some((p) => p.id === opened && p.element === document.activeElement);
-  const does = action({ key, code, ctrlKey, altKey, metaKey, isComposing, tag, type, inItem, helpOpen: at('help').open });
+  const does = action({ key, code, ctrlKey, altKey, metaKey, isComposing, tag, type, inItem, selecting: selecting && !at('list').hidden, helpOpen: at('help').open });
   if (!does) return;
   // While the password is asked for, these boxes are hidden
   if ((does === 'search' && at('list').hidden) || (does === 'add' && form.hidden)) return;
@@ -562,6 +629,7 @@ document.addEventListener('keydown', (e) => {
     at('help').showModal();
   }
   if (does === 'close') at('help').close();
+  if (does === 'unselect') choose(false);
   if (does === 'fold') {
     const title = partOf(opened, 'title').element;
     // Before the focus leaves the due date, so that a date that is only half typed is not sent
@@ -574,5 +642,6 @@ document.addEventListener('keydown', (e) => {
 at('help').addEventListener('close', () => before?.focus());
 device.addEventListener('change', paint);
 window.addEventListener('resize', fit);
+window.addEventListener('resize', tally);
 paint();
 run('GET');
