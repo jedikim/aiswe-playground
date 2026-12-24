@@ -1,7 +1,9 @@
 // The list as CSV text (RFC 4180) and back. No files and no network here, so everything can be tested with plain values
 import { ListError } from './list.js';
 
-const COLUMNS = ['id', 'title', 'done', 'created', 'due', 'tags', 'repeat', 'repeatDay', 'repeated'];
+const COLUMNS = ['id', 'title', 'done', 'created', 'due', 'tags', 'repeat', 'repeatDay', 'repeated', 'note'];
+// The first lines that toCsv writes, and wrote before there were notes
+const HEADERS = [COLUMNS, COLUMNS.slice(0, 9)];
 // Without it Excel does not take the file for UTF-8 and breaks every letter that is not ASCII
 const BOM = '\uFEFF';
 
@@ -9,17 +11,17 @@ const quoted = (text) => (/[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')
 const line = (cells) => `${cells.map(quoted).join(',')}\r\n`;
 
 /**
- * The cell for a title. UTF-8 has no place for half of a surrogate pair, so a title with one is written as a JSON string, which escapes it.
- * So is a title that looks like such a string already, or it would be read as another one
+ * The cell for a title or a note. UTF-8 has no place for half of a surrogate pair, so a text with one is written as a JSON string, which escapes it.
+ * So is a text that looks like such a string already, or it would be read as another one
  */
-const titleCell = (title) => (title.isWellFormed() && titleIn(title) === title ? title : JSON.stringify(title));
+const textCell = (text) => (text.isWellFormed() && textIn(text) === text ? text : JSON.stringify(text));
 
-/** The title in a cell that titleCell wrote. Only what it would write in just this way is taken for a JSON string, any other cell is the title itself */
-function titleIn(cell) {
+/** The text in a cell that textCell wrote. Only what it would write in just this way is taken for a JSON string, any other cell is the text itself */
+function textIn(cell) {
   if (!cell.startsWith('"') || !cell.includes('\\ud')) return cell;
   try {
-    const title = JSON.parse(cell);
-    return titleCell(title) === cell ? title : cell;
+    const text = JSON.parse(cell);
+    return textCell(text) === cell ? text : cell;
   } catch {
     return cell;
   }
@@ -28,7 +30,7 @@ function titleIn(cell) {
 /** The items as CSV, in their order. The tags are one cell with a JSON list, because a tag may hold any separator */
 export function toCsv(items) {
   const rows = items.map((item) => {
-    const cells = { ...item, title: titleCell(item.title), tags: item.tags?.length ? JSON.stringify(item.tags) : '' };
+    const cells = { ...item, title: textCell(item.title), tags: item.tags?.length ? JSON.stringify(item.tags) : '', note: textCell(item.note ?? '') };
     return line(COLUMNS.map((name) => String(cells[name] ?? '')));
   });
   return BOM + line(COLUMNS) + rows.join('');
@@ -94,15 +96,15 @@ const READ = { done: flag, repeated: flag, tags: list, repeatDay: number };
 /**
  * The items in CSV, as plain values like those of a JSON file. They are not checked here: a cell that cannot be read stays text,
  * so that the rules of the list refuse it and say which item it is.
- * A title is what its cell says, letter by letter. Only when the first line is just the one that toCsv writes, titleIn reads it
+ * A title or a note is what its cell says, letter by letter. Only when the first line is just one of HEADERS, textIn reads it
  */
 export function fromCsv(text) {
   const [header = [], ...rows] = parse(text.startsWith(BOM) ? text.slice(1) : text);
   const names = header.map((name) => name.trim().toLowerCase());
   const places = COLUMNS.map((name) => [name, names.indexOf(name.toLowerCase())]).filter(([, place]) => place !== -1);
   if (!names.includes('title')) throw new ListError(400, 'The first line of the CSV needs a title column.');
-  const ours = header.length === COLUMNS.length && COLUMNS.every((name, n) => name === header[n]);
-  const read = ours ? { ...READ, title: titleIn } : READ;
+  const ours = HEADERS.some((columns) => header.length === columns.length && columns.every((name, n) => name === header[n]));
+  const read = ours ? { ...READ, title: textIn, note: textIn } : READ;
   return rows.map((row) => {
     const item = {};
     for (const [name, place] of places) {

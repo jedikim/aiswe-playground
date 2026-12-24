@@ -633,9 +633,9 @@ test('the whole list is exported as a CSV file that Excel takes for UTF-8, witho
     assert.equal(headers.get('content-disposition'), 'attachment; filename="todo.csv"');
     assert.deepEqual([...bytes.subarray(0, 3)], [0xef, 0xbb, 0xbf]);
     assert.deepEqual(bytes.subarray(3).toString().split('\r\n'), [
-      'id,title,done,created,due,tags,repeat,repeatDay,repeated',
-      `${milk.id},우유,false,${milk.created},,,,,`,
-      `${eggs.id},Eggs,false,${eggs.created},,,,,`,
+      'id,title,done,created,due,tags,repeat,repeatDay,repeated,note',
+      `${milk.id},우유,false,${milk.created},,,,,,`,
+      `${eggs.id},Eggs,false,${eggs.created},,,,,,`,
       '',
     ]);
   }
