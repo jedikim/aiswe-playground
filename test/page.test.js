@@ -1006,6 +1006,29 @@ test('a closed item shows the first tags that fit and counts the others, again w
   assert.deepEqual(page.asked, []);
 });
 
+test('only the line of an item without room for the count, or for what always stays, goes on below', async (t) => {
+  const resize = lay(t, 240);
+  const page = await withTags(t, LONG, { ...item('Rent', null, '2000-01-01'), repeat: 'daily' }, item('Desk', ['home', 'work']));
+  const wraps = () => page.titles().filter((name) => page.li(name).children[0].children[2].classList.names.includes('wraps'));
+  // Report needs 210 and 30 for the count, Rent 70 + 10 + 110 + 10 + 50
+  resize(250);
+  assert.deepEqual(wraps(), []);
+  resize(249);
+  assert.deepEqual(wraps(), ['Rent']);
+  resize(240);
+  assert.deepEqual(wraps(), ['Rent']);
+  resize(239);
+  assert.deepEqual(wraps(), ['Report', 'Rent']);
+  assert.deepEqual(summary(page.li('Report')), [...SET, '+10']);
+  assert.deepEqual(summary(page.li('Rent')), ['Overdue', 'Jan 1, 2000', 'Daily']);
+  resize(400);
+  assert.deepEqual(wraps(), []);
+  page.byId.text.on.click();
+  assert.deepEqual(wraps(), ['Report', 'Rent']);
+  page.byId.text.on.click();
+  assert.deepEqual(wraps(), []);
+});
+
 test('an open item shows all its tags without a count, and closed again it counts them', async (t) => {
   const resize = lay(t, 390);
   const page = await withTags(t, LONG);

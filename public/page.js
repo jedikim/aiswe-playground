@@ -16,7 +16,7 @@ let picked = [];
 let opened = null;
 /** What can have the focus in the list, in its order: the element, the id of its item and the name of the part of the item it is */
 let parts = [];
-/** The lines under the titles of closed items that have tags: the line, what always stays in it, all the tags, and the mark that counts the ones that do not fit */
+/** The lines under the titles of closed items: the line, what always stays in it, all the tags, and the mark that counts the ones that do not fit */
 let lines = [];
 /** How an item can repeat, and what the page calls it */
 const REPEATS = { '': 'No repeat', daily: 'Daily', weekly: 'Weekly', monthly: 'Monthly' };
@@ -263,18 +263,18 @@ function row(item) {
       });
     summary.append(...texts([item.due && written(item.due), item.repeat && REPEATS[item.repeat]]));
     const tags = texts(item.tags ?? []);
-    if (tags.length > 0) {
-      const more = document.createElement('span');
-      more.className = 'more';
-      lines.push({ summary, always: [...summary.children], tags, more });
-      summary.append(...tags);
-    }
+    const more = document.createElement('span');
+    more.className = 'more';
+    const always = [...summary.children];
+    summary.append(...tags);
+    // An empty line does not go on the page
+    if (summary.children.length > 0) lines.push({ summary, always, tags, more });
   }
   if (summary.children.length > 0) head.append(summary);
   return li;
 }
 
-/** Leaves only the tags in each line that fit, and counts the others. First everything is put in, then all is measured, and only then is anything taken out: in turns the browser would lay out the page again for every line */
+/** Leaves only the tags in each line that fit, and counts the others. Where there is not even room for the count, or for what always stays, the line goes on below. First everything is put in, then all is measured, and only then is anything taken out: in turns the browser would lay out the page again for every line */
 function fit() {
   const width = (element) => element.getBoundingClientRect().width;
   for (const { summary, always, tags, more } of lines) {
@@ -282,15 +282,19 @@ function fit() {
     more.textContent = `+${tags.length}`;
     summary.replaceChildren(...always, ...tags, more);
   }
-  const counts = lines.map(({ summary, always, tags, more }) => {
+  const measured = lines.map(({ summary, always, tags, more }) => {
     const gap = parseFloat(getComputedStyle(summary).columnGap);
     const room = always.reduce((left, one) => left - width(one) - gap, width(summary));
-    return fits(room, tags.map(width), gap, width(more));
+    const count = fits(room, tags.map(width), gap, width(more));
+    // Without a count the last gap is not there
+    return { count, wraps: room < (count < tags.length ? width(more) : -gap) };
   });
   lines.forEach(({ summary, always, tags, more }, i) => {
-    const over = tags.length - counts[i];
+    const { count, wraps } = measured[i];
+    const over = tags.length - count;
     more.textContent = `+${over}`;
-    summary.replaceChildren(...always, ...tags.slice(0, counts[i]), ...(over > 0 ? [more] : []));
+    summary.replaceChildren(...always, ...tags.slice(0, count), ...(over > 0 ? [more] : []));
+    summary.classList.toggle('wraps', wraps);
   });
 }
 
