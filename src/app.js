@@ -38,7 +38,7 @@ const token = (req) => new RegExp(`(?:^|; *)${COOKIE}=([^;]*)`).exec(req.headers
 /**
  * GET /api/items, POST /api/items, PATCH and DELETE /api/items/<id>. Each answers with the whole list, only GET with ?q= leaves out what does not match.
  * With a password they need the cookie that POST /api/login gives for { password }.
- * Only with a password there is /api/share, for who has the cookie: POST makes a new share token, GET tells the one that works now, both as { share }.
+ * Only with a password there is /api/share, for who has the cookie: POST makes a new share token, GET tells the one that works now, DELETE ends it, each as { share }, null when there is none.
  * GET /api/items?share=<token> needs no cookie
  */
 export function createApp({ file, password }) {
@@ -61,6 +61,7 @@ export function createApp({ file, password }) {
     if (gate && path === '/api/share') {
       if (req.method === 'GET') return { share: gate.share() };
       if (req.method === 'POST') return { share: gate.newShare() };
+      if (req.method === 'DELETE') return { share: gate.endShare() };
     }
     throw new ListError(404, 'Nothing here.');
   };

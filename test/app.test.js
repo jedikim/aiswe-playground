@@ -76,8 +76,8 @@ test('the password form has a label and is hidden at first, and what it takes th
   assert.match(html, /<form id="add">[^]*<\/form>\s*<p id="problem" role="alert"><\/p>\s*<div id="list">[^]*id="search"[^]*id="left"[^]*id="items"[^]*id="empty"[^]*<\/div>\s*<\/main>/);
 });
 
-test('the share link has a label and a button, comes after the list, and is hidden at first', async () => {
-  assert.match(await (await fetch(home)).text(), /<ul id="items">[^]*<div id="share" hidden>\s*<button id="make" type="button">Share link<\/button>\s*<div id="made" hidden>\s*<label for="link">[^<]+<\/label>\s*<div class="row">\s*<input id="link" readonly autocomplete="off" \/>/);
+test('the share link has a label and a button that ends it, comes after the list and the button that makes it, and is hidden at first', async () => {
+  assert.match(await (await fetch(home)).text(), /<ul id="items">[^]*<div id="share" hidden>\s*<button id="make" type="button">Share link<\/button>\s*<div id="made" hidden>\s*<label for="link">[^<]+<\/label>\s*<div class="row">\s*<input id="link" readonly autocomplete="off" \/>\s*<button id="stop" type="button">Stop sharing<\/button>\s*<\/div>\s*<\/div>\s*<\/div>/);
 });
 
 test('the buttons that switch the text size and the theme are next to the heading, and the module of the theme is served', async () => {
@@ -322,7 +322,7 @@ test('a share token shows the list without the cookie, also what is searched for
   assert.deepEqual(await ask('GET', `/api/items?share=${token}`, { cookie: 'playground=old' }), { status: 200, body: items });
 });
 
-test('a share token changes nothing, and neither makes nor tells a share token', async (t) => {
+test('a share token changes nothing, and neither makes nor tells nor ends a share token', async (t) => {
   const { file, ask, share, cookie, items } = await shared(t);
   const token = await share();
   const kept = await readFile(file);
@@ -332,6 +332,7 @@ test('a share token changes nothing, and neither makes nor tells a share token',
     ['DELETE', `/api/items/${items[0].id}`],
     ['POST', '/api/share'],
     ['GET', '/api/share'],
+    ['DELETE', '/api/share'],
     ['GET', '/api/other'],
   ]) {
     assert.deepEqual(await ask(method, `${path}?share=${token}`, { body }), FIRST, `${method} ${path}`);
@@ -339,6 +340,7 @@ test('a share token changes nothing, and neither makes nor tells a share token',
   }
   assert.deepEqual(await readFile(file), kept);
   assert.deepEqual(await ask('GET', '/api/share', { cookie }), { status: 200, body: { share: token } });
+  assert.deepEqual(await ask('GET', `/api/items?share=${token}`), { status: 200, body: items });
 });
 
 test('a share token is no cookie, and the token in the cookie is no share token', async (t) => {
@@ -366,6 +368,26 @@ test('a new share token takes the place of the old one, and what is no share tok
   assert.deepEqual(await ask('GET', '/api/items?share'), GONE);
 });
 
+test('who has the cookie can end the share link without a new one, and make one again later', async (t) => {
+  const { ask, share, cookie, items } = await shared(t);
+  const look = (token) => ask('GET', `/api/items?share=${token}`);
+  const end = () => ask('DELETE', '/api/share', { cookie });
+  const none = { status: 200, body: { share: null } };
+  assert.deepEqual(await end(), none, 'before there is a link');
+  const old = await share();
+  assert.equal((await look(old)).status, 200);
+  for (let n = 0; n < 2; n++) {
+    assert.deepEqual(await end(), none);
+    assert.deepEqual(await ask('GET', '/api/share', { cookie }), none);
+    for (const token of [old, '', 'null']) assert.deepEqual(await look(token), GONE, token);
+  }
+  assert.deepEqual(await ask('GET', '/api/items', { cookie }), { status: 200, body: items });
+  const made = await share();
+  assert.notEqual(made, old);
+  assert.deepEqual(await look(made), { status: 200, body: items });
+  assert.deepEqual(await look(old), GONE);
+});
+
 test('who has the cookie sees and changes the list as before, whatever ?share= says', async (t) => {
   const { ask, share, cookie, items } = await shared(t);
   for (const query of ['', `?share=${await share()}`, '?share=made-up', '?share=']) {
@@ -377,11 +399,11 @@ test('who has the cookie sees and changes the list as before, whatever ?share= s
     assert.deepEqual(await ask('DELETE', path, { cookie }), { status: 200, body: items });
     assert.equal((await ask('GET', `/api/share${query}`, { cookie })).status, 200);
   }
-  assert.equal((await ask('DELETE', '/api/share', { cookie })).status, 404);
+  assert.equal((await ask('PATCH', '/api/share', { cookie })).status, 404);
 });
 
 test('without a password there is no share link, and ?share= changes nothing', async () => {
-  for (const method of ['GET', 'POST']) assert.deepEqual(await call(method, '/api/share'), { status: 404, body: { error: 'Nothing here.' } });
+  for (const method of ['GET', 'POST', 'DELETE']) assert.deepEqual(await call(method, '/api/share'), { status: 404, body: { error: 'Nothing here.' } });
   const all = await call('GET', '/api/items');
   assert.equal(all.status, 200);
   for (const query of ['?share=', '?share=made-up']) assert.deepEqual(await call('GET', `/api/items${query}`), all);

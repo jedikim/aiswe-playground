@@ -113,10 +113,12 @@ async function run(method, path = '', body) {
   }
 }
 
-/** Shows the button that makes a share link, and the link if there is one. GET asks for the link of now, POST for a new one */
+/** Shows the button that makes a share link, and the link if there is one. GET asks for the link of now, POST for a new one, DELETE for none */
 async function offer(method) {
   try {
     const { share } = await call(method, '/api/share');
+    // The button that was pressed goes away, and would take the focus with it
+    if (share === null && document.activeElement === at('stop')) at('make').focus();
     at('link').value = share === null ? '' : `${location.origin}${location.pathname}?share=${encodeURIComponent(share)}`;
     at('made').hidden = share === null;
     at('share').hidden = false;
@@ -143,18 +145,21 @@ at('login').addEventListener('submit', async (e) => {
   form.title.focus();
   offer('GET');
 });
-/** Whether a new share link is on its way */
-let making = false;
-at('make').addEventListener('click', async () => {
-  // Two answers could arrive the wrong way round, and leave the link that was cut on the page. Not disabled: that takes the focus off the button
-  if (making) return;
-  making = true;
+/** Whether the server is making or ending a share link */
+let sharing = false;
+/** Makes or ends the share link, one press at a time */
+async function reshare(method) {
+  // Two answers could arrive the wrong way round, and leave a link that was cut on the page. Not disabled: that takes the focus off the button
+  if (sharing) return;
+  sharing = true;
   try {
-    await offer('POST');
+    await offer(method);
   } finally {
-    making = false;
+    sharing = false;
   }
-});
+}
+at('make').addEventListener('click', () => reshare('POST'));
+at('stop').addEventListener('click', () => reshare('DELETE'));
 
 /** Puts the chosen theme on the page, or leaves it to the device, and the text size. Each button says what a press switches to */
 function paint() {

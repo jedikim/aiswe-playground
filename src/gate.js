@@ -14,7 +14,7 @@ const newToken = () => randomBytes(32).toString('base64url');
 export function createGate(password) {
   const right = hash(password);
   const tokens = new Set();
-  /** The token of the only share link that works, or null when none was made. Apart from tokens: it lets somebody look, not come in */
+  /** The token of the only share link that works, or null when there is none. Apart from tokens: it lets somebody look, not come in */
   let share = null;
   /** For each address: how many wrong passwords in a row, and until when it has to wait */
   const wrong = new Map();
@@ -41,6 +41,8 @@ export function createGate(password) {
     knows: (token) => tokens.has(token),
     /** Makes a new share token. The one before it stops working */
     newShare: () => (share = newToken()),
+    /** From here on no share token works, until a new one is made */
+    endShare: () => (share = null),
     share: () => share,
     isShare: (token) => share !== null && token === share,
   };

@@ -45,6 +45,7 @@ const elements = () => ({
   make: element(),
   made: Object.assign(element(), { hidden: true }),
   link: Object.assign(element(), { value: '' }),
+  stop: element(),
   theme: element(),
   text: element(),
 });
@@ -386,7 +387,7 @@ async function visited(t, name, { search = '', items = json(200, [MILK]), share 
   });
   await import(`../public/page.js?${name}`);
   await settled();
-  /** Whether the button is seen, and the link if that is seen */
+  /** Whether the button that makes a link is seen, and the link if that is seen, which the button that ends it is next to */
   const sees = () => [!byId.share.hidden, !byId.share.hidden && !byId.made.hidden ? byId.link.value : null];
   return { byId, asked, server, sees };
 }
@@ -405,34 +406,73 @@ test('the button makes a share link of the address of the page, and a new one ta
   assert.deepEqual(asked.slice(2), ['POST /api/share', 'POST /api/share']);
 });
 
-test('a press while a new share link is on its way asks for no other one, and the button works again after the answer', async (t) => {
-  const { byId, asked, server, sees } = await visited(t, 'share-twice');
-  const waiting = [];
-  server['/api/share'] = () => new Promise((resolve) => waiting.push(resolve));
-  const press = async () => {
-    byId.make.on.click();
+test('the other button ends the share link, and a new one can be made after it', async (t) => {
+  const { byId, asked, server, sees } = await visited(t, 'share-stop', { share: json(200, { share: 'one' }) });
+  assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=one']);
+  const focused = t.mock.method(byId.make, 'focus');
+  document.activeElement = byId.stop;
+
+  server['/api/share'] = json(200, { share: null });
+  byId.stop.on.click();
+  await settled();
+  assert.deepEqual(asked.slice(2), ['DELETE /api/share']);
+  assert.deepEqual(sees(), [true, null]);
+  assert.equal(byId.link.value, '');
+  // The button that had the focus is gone
+  assert.equal(focused.mock.callCount(), 1);
+
+  server['/api/share'] = json(200, { share: 'two' });
+  byId.make.on.click();
+  await settled();
+  assert.deepEqual(asked.slice(3), ['POST /api/share']);
+  assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=two']);
+});
+
+test('when the end of sharing is refused the link stays, and without the cookie the password is asked for', async (t) => {
+  const { byId, server, sees } = await visited(t, 'share-stay', { share: json(200, { share: 'one' }) });
+  const stop = async () => {
+    byId.stop.on.click();
     await settled();
   };
-  const posts = () => asked.filter((a) => a === 'POST /api/share').length;
-
-  await press();
-  await press();
-  assert.equal(posts(), 1);
-  waiting.shift()(json(200, { share: 'one' })());
-  await settled();
+  server['/api/share'] = json(500, { error: 'Something went wrong.' });
+  await stop();
+  assert.equal(byId.problem.textContent, 'Something went wrong.');
   assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=one']);
 
-  // Also after an answer that says no
-  await press();
-  assert.equal(posts(), 2);
-  waiting.shift()(json(500, { error: 'Something went wrong.' })());
-  await settled();
-  assert.equal(byId.problem.textContent, 'Something went wrong.');
-  await press();
-  assert.equal(posts(), 3);
-  waiting.shift()(json(200, { share: 'two' })());
-  await settled();
-  assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=two']);
+  server['/api/share'] = refused;
+  await stop();
+  assert.deepEqual(sees(), [false, null]);
+  assert.deepEqual([byId.login.hidden, byId.list.hidden, byId.problem.textContent], [false, true, 'Enter the password first.']);
+});
+
+test('while a share link is made or ended neither button asks for anything, and both work again after the answer', async (t) => {
+  const { byId, asked, server, sees } = await visited(t, 'share-twice', { share: json(200, { share: 'one' }) });
+  const waiting = [];
+  server['/api/share'] = () => new Promise((resolve) => waiting.push(resolve));
+  const press = async (id) => {
+    byId[id].on.click();
+    await settled();
+  };
+  const reply = async (status, body) => {
+    waiting.shift()(json(status, body)());
+    await settled();
+  };
+  asked.length = 0;
+
+  for (const [id, method] of [['make', 'POST'], ['stop', 'DELETE']]) {
+    // Also after an answer that says no
+    for (const [status, body] of [[500, { error: 'Something went wrong.' }], [200, { share: id === 'make' ? 'two' : null }]]) {
+      await press(id);
+      await press('make');
+      await press('stop');
+      assert.deepEqual(asked.splice(0), [`${method} /api/share`]);
+      await reply(status, body);
+      assert.equal(byId.problem.textContent, body.error ?? '');
+    }
+    assert.deepEqual(sees(), [true, id === 'make' ? 'http://localhost:3000/list?share=two' : null]);
+  }
+  await press('make');
+  assert.deepEqual(asked, ['POST /api/share']);
 });
 
 test('a share link that was made before is shown', async (t) => {

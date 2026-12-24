@@ -84,6 +84,22 @@ test('only the newest share token works, and before the first there is none', ()
   assert.equal(createGate(RIGHT).isShare(made), false);
 });
 
+test('after the end of sharing no share token works, and a new one does not bring the old one back', () => {
+  const gate = createGate(RIGHT);
+  const token = gate.enter(RIGHT, at(0));
+  assert.equal(gate.endShare(), null);
+  const old = gate.newShare();
+  for (let n = 0; n < 2; n++) {
+    assert.equal(gate.endShare(), null);
+    assert.equal(gate.share(), null);
+    for (const tried of [old, undefined, null, '', 'null']) assert.equal(gate.isShare(tried), false);
+  }
+  const made = gate.newShare();
+  assert.notEqual(made, old);
+  assert.deepEqual([gate.isShare(made), gate.isShare(old)], [true, false]);
+  assert.equal(gate.knows(token), true);
+});
+
 test('a share token is as long as the one for who is in, and neither is taken for the other', () => {
   const gate = createGate(RIGHT);
   const [token, share] = [gate.enter(RIGHT, at(0)), gate.newShare()];
