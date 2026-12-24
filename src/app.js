@@ -37,7 +37,9 @@ const token = (req) => new RegExp(`(?:^|; *)${COOKIE}=([^;]*)`).exec(req.headers
 
 /**
  * GET /api/items, POST /api/items, PATCH and DELETE /api/items/<id>. Each answers with the whole list, only GET with ?q= leaves out what does not match.
- * With a password they need the cookie that POST /api/login gives for { password }
+ * With a password they need the cookie that POST /api/login gives for { password }.
+ * Only with a password there is /api/share, for who has the cookie: POST makes a new share token, GET tells the one that works now, both as { share }.
+ * GET /api/items?share=<token> needs no cookie
  */
 export function createApp({ file, password }) {
   const store = open(file);
@@ -56,6 +58,10 @@ export function createApp({ file, password }) {
       return store.update((items) => change(items, id, input));
     }
     if (id && req.method === 'DELETE') return store.update((items) => remove(items, id));
+    if (gate && path === '/api/share') {
+      if (req.method === 'GET') return { share: gate.share() };
+      if (req.method === 'POST') return { share: gate.newShare() };
+    }
     throw new ListError(404, 'Nothing here.');
   };
   return http.createServer(async (req, res) => {
@@ -74,7 +80,12 @@ export function createApp({ file, password }) {
         const made = gate.enter((await sent(req)).password, { address, now: Date.now() });
         return reply(200, 'application/json', '{}', { 'set-cookie': `${COOKIE}=${made}; HttpOnly; SameSite=Strict; Path=/` });
       }
-      if (gate && path.startsWith('/api/') && !gate.knows(token(req))) throw new ListError(401, 'Enter the password first.');
+      if (gate && path.startsWith('/api/') && !gate.knows(token(req))) {
+        const share = query.get('share');
+        if (share !== null && !gate.isShare(share)) throw new ListError(401, 'This link no longer works.');
+        // The link is for looking at the list and nothing else
+        if (share === null || req.method !== 'GET' || path !== '/api/items') throw new ListError(401, 'Enter the password first.');
+      }
       reply(200, 'application/json', JSON.stringify(await answer(req, path, query)));
     } catch (e) {
       const known = e instanceof ListError;
