@@ -103,6 +103,15 @@ test('a note keeps its line breaks and spaces, and a long address in it goes on 
   for (const rule of ['white-space: pre-wrap', 'overflow-wrap: anywhere', 'min-width: 0', 'flex: 1 1 100%']) assert.ok(note.includes(` ${rule};`), rule);
 });
 
+test('the field for a note is as wide as the item and several lines high, and its buttons are below it and wrap', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  assert.match(css, /\ninput:not\(\[type='checkbox'\]\),\ntextarea \{[^}]*(?<![\w-])min-width: 0;[^}]*(?<![\w-])font: inherit;/);
+  const [, field] = css.match(/\nli textarea \{([^}]*)\}/);
+  for (const rule of ['flex: 1 1 100%', 'min-height: 10rem', 'resize: none']) assert.ok(field.includes(` ${rule};`), rule);
+  const [, buttons] = css.match(/\nli > \.row \{([^}]*)\}/);
+  for (const rule of ['flex: 1 1 100%', 'flex-wrap: wrap']) assert.ok(buttons.includes(` ${rule};`), rule);
+});
+
 test('the module that finds the addresses in a note is served', async () => {
   const res = await fetch(`${home}/links.js`);
   assert.equal(res.status, 200);

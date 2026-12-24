@@ -15,6 +15,8 @@ let items = [];
 let picked = [];
 /** The id of the item that shows its fields, or null */
 let opened = null;
+/** The note that is being written, or null: the id of its item, which is the open one, the text and the cursor as they were when the rows were last made, and whether it is being saved */
+let editing = null;
 /** What can have the focus in the list, in its order: the element, the id of its item and the name of the part of the item it is */
 let parts = [];
 /** The lines under the titles of closed items: the line, what always stays in it, all the tags, and the mark that counts the ones that do not fit */
@@ -230,10 +232,82 @@ function noteOf(item) {
   return all;
 }
 
-/** What only the open item has: its note, when there is one, and the fields and the button that change it */
+/** The button that opens the field for the note of an item */
+function editOf(item) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = item.note ? 'Edit note' : 'Add note';
+  button.setAttribute('aria-label', item.note ? `Edit note for ${item.title}` : `Add note to ${item.title}`);
+  button.addEventListener('click', () => {
+    button.focus();
+    const text = item.note ?? '';
+    editing = { id: item.id, text, start: text.length, end: text.length, saving: false };
+    show();
+    partOf(item.id, 'note').element.focus();
+  });
+  part(item, 'edit note', button);
+  return button;
+}
+
+/** Closes the field for a note. The focus goes to the button that opens it, unless the person has gone somewhere else */
+function leaveNote(id) {
+  const here = ['note', 'save note', 'cancel note'].some((name) => partOf(id, name)?.element === document.activeElement);
+  editing = null;
+  show();
+  if (here) partOf(id, 'edit note').element.focus();
+}
+
+/** The field for the note that is being written, and the buttons that save it or leave it as it was */
+function writingOf(item) {
+  const field = document.createElement('textarea');
+  const buttons = document.createElement('div');
+  const save = document.createElement('button');
+  const cancel = document.createElement('button');
+  const send = async () => {
+    const mine = editing;
+    if (mine.saving) return;
+    mine.saving = true;
+    const note = field.value;
+    const saved = await run('PATCH', `/api/items/${item.id}`, { note });
+    mine.saving = false;
+    // What the person wrote after it was sent is not saved yet
+    if (saved && editing === mine && mine.text === note) leaveNote(item.id);
+  };
+  // No maxLength: the browser would cut a long text that is pasted without a word, and the server says why it refuses it
+  field.value = editing.text;
+  field.setSelectionRange(editing.start, editing.end);
+  field.setAttribute('aria-label', `Note for ${item.title}`);
+  field.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || !(e.ctrlKey || e.metaKey) || e.isComposing) return;
+    e.preventDefault();
+    send();
+  });
+  buttons.className = 'row';
+  save.type = 'button';
+  save.textContent = 'Save';
+  save.setAttribute('aria-label', `Save note for ${item.title}`);
+  save.addEventListener('click', () => {
+    save.focus();
+    send();
+  });
+  cancel.type = 'button';
+  cancel.textContent = 'Cancel';
+  cancel.setAttribute('aria-label', `Cancel note for ${item.title}`);
+  cancel.addEventListener('click', () => {
+    cancel.focus();
+    leaveNote(item.id);
+  });
+  part(item, 'note', field);
+  part(item, 'save note', save);
+  part(item, 'cancel note', cancel);
+  buttons.append(save, cancel);
+  return [field, buttons];
+}
+
+/** What only the open item has: its note with the button that changes it, or the field while it is being written, and the other fields and the button that deletes it */
 function fieldsOf(item) {
   // First, because `parts` has the order of the page
-  const note = item.note ? [noteOf(item)] : [];
+  const note = editing ? writingOf(item) : [...(item.note ? [noteOf(item)] : []), editOf(item)];
   const due = dueOf(item);
   const remove = document.createElement('button');
   remove.type = 'button';
@@ -366,6 +440,10 @@ function show() {
   picked = picked.filter((p) => tags.some((t) => t.toLowerCase() === p));
   // A deleted item can come back from the trash, and is closed then
   if (!items.some((i) => i.id === opened)) opened = null;
+  if (editing?.id !== opened) editing = null;
+  // Not on the page when the button was only just pressed, or while the search or a tag hides the item
+  const writing = editing && partOf(editing.id, 'note')?.element;
+  if (writing) Object.assign(editing, { text: writing.value, start: writing.selectionStart, end: writing.selectionEnd });
   const tag = [...at('tags').children].find((b) => b === document.activeElement)?.textContent.toLowerCase();
   at('tags').replaceChildren(...tags.map(filter));
   at('tags').children[tags.findIndex((t) => t.toLowerCase() === tag)]?.focus();
