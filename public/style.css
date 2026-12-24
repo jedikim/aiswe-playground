@@ -8,6 +8,9 @@
   --on-leaf: light-dark(#ffffff, #10231a);
   --wrong: light-dark(#a3341f, #ffb09e);
 }
+:root[data-text='large'] {
+  font-size: 125%;
+}
 * {
   box-sizing: border-box;
 }
@@ -15,7 +18,7 @@ body {
   margin: 0;
   background: var(--paper);
   color: var(--ink);
-  font: 17px/1.5 system-ui, sans-serif;
+  font: 1.0625rem/1.5 system-ui, sans-serif;
 }
 main {
   max-width: 34rem;
@@ -24,13 +27,22 @@ main {
 }
 header {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 0.5rem;
 }
 h1 {
-  margin: 0 0 1.5rem;
+  margin: 0 auto 1.5rem 0;
   font-size: 2rem;
+}
+/* One item of the header, so the buttons go below the heading together when they do not fit next to it. Only then is the margin seen */
+.switches {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
 }
 .row {
   display: flex;
