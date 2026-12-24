@@ -29,6 +29,12 @@ function find(items, id) {
   return item;
 }
 
+/** The items with these letters in the title, in the same order. Nothing to look for: all of them */
+export function search(items, q) {
+  const text = typeof q === 'string' ? q.trim().toLowerCase() : '';
+  return text ? items.filter((i) => i.title.toLowerCase().includes(text)) : items;
+}
+
 export const add = (items, { title }, { id, now }) => [...items, { id, title: clean(title), done: false, created: now }];
 
 export function change(items, id, { title, done, due }) {

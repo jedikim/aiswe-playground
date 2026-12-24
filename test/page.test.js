@@ -29,8 +29,8 @@ const element = () => ({
   },
 });
 
-// page.js is loaded once, so the tests share one page
-const byId = { items: element(), left: element(), empty: element(), problem: element() };
+// page.js is loaded once, so the tests share one page. Only the search test loads its own
+const byId = { items: element(), left: element(), empty: element(), problem: element(), search: Object.assign(element(), { value: '' }) };
 const form = Object.assign(element(), { title: Object.assign(element(), { value: '' }) });
 globalThis.document = { getElementById: (id) => byId[id], querySelector: () => form, createElement: element };
 let ok = true;
@@ -126,4 +126,61 @@ test('an item past its due date is marked and says so, unless it is done', async
     { classes: [], texts: ['Future'] },
     { classes: [], texts: ['No date'] },
   ]);
+});
+
+test('typing in the search field filters the list without asking the server', async (t) => {
+  const byId = { items: element(), left: element(), empty: element(), problem: element(), search: Object.assign(element(), { value: '' }) };
+  const form = Object.assign(element(), { title: Object.assign(element(), { value: '' }) });
+  const milk = { id: 'a', title: 'Milk', done: false };
+  const bread = { id: 'b', title: 'Bread', done: false };
+  const oat = { id: 'c', title: 'Oat milk', done: false };
+  let answer = [milk, bread];
+  const asked = [];
+  t.mock.method(globalThis, 'fetch', async (url, { method }) => {
+    asked.push(`${method} ${url}`);
+    return { ok: true, json: async () => answer };
+  });
+  globalThis.document = { getElementById: (id) => byId[id], querySelector: () => form, createElement: element };
+  t.after(() => delete globalThis.document);
+  const shows = async (titles, text) => {
+    await settled();
+    assert.deepEqual(byId.items.children.map((li) => li.children[0].children[1].textContent), titles);
+    assert.equal(byId.left.textContent, text);
+    assert.equal(byId.left.hidden, false);
+    assert.equal(byId.empty.hidden, true);
+  };
+  const type = (value) => {
+    byId.search.value = value;
+    byId.search.on.input();
+  };
+
+  // The query makes it a fresh copy of the module: the tests above have run the other one
+  await import('../public/page.js?search');
+  await shows(['Milk', 'Bread'], '2 items left');
+
+  type('b');
+  await shows(['Bread'], '2 items left');
+  type('eggs');
+  await shows([], '2 items left');
+  type('');
+  await shows(['Milk', 'Bread'], '2 items left');
+  type(' MILK ');
+  await shows(['Milk'], '2 items left');
+  assert.deepEqual(asked, ['GET /api/items']);
+
+  answer = [milk, bread, oat];
+  form.on.submit({ preventDefault() {} });
+  await shows(['Milk', 'Oat milk'], '3 items left');
+
+  answer = [{ ...milk, done: true }, bread, oat];
+  byId.items.children[0].children[0].children[0].on.change();
+  await shows(['Milk', 'Oat milk'], '2 items left');
+
+  answer = [bread, oat];
+  byId.items.children[0].children[2].on.click();
+  await shows(['Oat milk'], '2 items left');
+  assert.deepEqual(asked, ['GET /api/items', 'POST /api/items', 'PATCH /api/items/a', 'DELETE /api/items/a']);
+
+  type('');
+  await shows(['Bread', 'Oat milk'], '2 items left');
 });

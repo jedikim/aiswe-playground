@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { add, change, ListError, LONGEST, remove } from '../src/list.js';
+import { add, change, ListError, LONGEST, remove, search } from '../src/list.js';
 
 const made = (id) => ({ id, now: '2026-01-02T03:04:05.000Z' });
 const two = add(add([], { title: 'Milk' }, made('a')), { title: 'Bread' }, made('b'));
@@ -48,4 +48,18 @@ test('one item can be deleted, and only once', () => {
   const left = remove(two, 'a');
   assert.deepEqual(left.map((i) => i.id), ['b']);
   assert.throws(() => remove(left, 'a'), { status: 404 });
+});
+
+test('a search keeps the items with these letters in the title, in their order', () => {
+  const items = ['Oat milk', 'Bread', 'Milk (50%)', '우유 사기'].reduce((all, title, n) => add(all, { title }, made(String(n))), []);
+  const found = (q) => search(items, q).map((i) => i.title);
+  assert.deepEqual(found('milk'), ['Oat milk', 'Milk (50%)']);
+  assert.deepEqual(found('  BREAD '), ['Bread']);
+  assert.deepEqual(found('유 사'), ['우유 사기']);
+  assert.deepEqual(found('(50%)'), ['Milk (50%)']);
+  assert.deepEqual(found('.*'), []);
+});
+
+test('a search for nothing gives the whole list', () => {
+  for (const q of ['', '   ', undefined, null, 7]) assert.deepEqual(search(two, q), two);
 });

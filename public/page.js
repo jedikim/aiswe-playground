@@ -1,8 +1,11 @@
 import { late, today } from './due.js';
 import { left } from './left.js';
+import { search } from './search.js';
 
 const at = (id) => document.getElementById(id);
 const form = document.querySelector('form');
+/** The whole list, as the server last answered */
+let items = [];
 
 async function call(method, path = '', body) {
   const res = await fetch(`/api/items${path}`, {
@@ -46,11 +49,16 @@ function row(item) {
   return li;
 }
 
+/** Shows the items that match what is in the search field */
+function show() {
+  at('items').replaceChildren(...search(items, at('search').value).map(row));
+}
+
 /** Shows the list the server answered with, or what went wrong */
 async function run(...request) {
   try {
-    const items = await call(...request);
-    at('items').replaceChildren(...items.map(row));
+    items = await call(...request);
+    show();
     at('left').textContent = left(items);
     at('left').hidden = items.length === 0;
     at('empty').hidden = items.length > 0;
@@ -67,4 +75,5 @@ form.addEventListener('submit', async (e) => {
   if (await run('POST', '', { title: form.title.value })) form.title.value = '';
   form.title.focus();
 });
+at('search').addEventListener('input', show);
 run('GET');
