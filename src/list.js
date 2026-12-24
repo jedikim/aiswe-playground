@@ -1,5 +1,6 @@
 // The rules of the list. No files and no network here, so everything can be tested with plain values
 export const LONGEST = 200;
+export const LONGEST_NOTE = 5000;
 export const LONGEST_TAG = 30;
 export const MOST_TAGS = 10;
 /** For an id from a file. Node.js refuses a request whose path is too long, and then nobody could change or delete the item */
@@ -23,6 +24,14 @@ function clean(value, longest = LONGEST) {
   if (!text) throw new ListError(400, 'Write something first.');
   if (text.length > longest) throw new ListError(400, `Keep it to ${longest} characters.`);
   return text;
+}
+
+/** A note, exactly as it was written, or '' when there is nothing but spaces and line breaks in it */
+function written(note) {
+  if (typeof note !== 'string') throw new ListError(400, 'Write the note as text.');
+  if (!note.trim()) return '';
+  if (note.length > LONGEST_NOTE) throw new ListError(400, `Keep the note to ${LONGEST_NOTE} characters.`);
+  return note;
 }
 
 /** A day as 'YYYY-MM-DD'. Written back it must be the same, because Date turns February 30 into March 2 */
@@ -72,10 +81,10 @@ export const listed = (items) => items.filter((i) => !inTrash(i));
 /** What is compared: spaces around it and upper or lower case make no difference */
 const plain = (value) => (typeof value === 'string' ? value.trim().toLowerCase() : '');
 
-/** The items with these letters in the title, in the same order. Nothing to look for: all of them */
+/** The items with these letters in the title or the note, in the same order. Nothing to look for: all of them */
 export function search(items, q) {
   const text = plain(q);
-  return text ? items.filter((i) => i.title.toLowerCase().includes(text)) : items;
+  return text ? items.filter((i) => [i.title, i.note ?? ''].some((t) => t.toLowerCase().includes(text))) : items;
 }
 
 /** The items that have every one of these tags, in the same order. No tags to look for: all of them */
@@ -98,11 +107,13 @@ export const add = (items, { title }, { id, now }) => [...items, { id, title: cl
 
 /**
  * `tag` puts one tag on the item and `untag` takes one off. Never all at once: that would undo what somebody else just did.
+ * `noteWas` is the note that the person began to edit, '' for none. When it is another one by now, `note` is refused.
  * `repeat` needs a due date and goes with it. Finishing an item that repeats adds the next one, once, with the id and the time in `made`.
  * `today` is the date where the person is who finishes it
  */
-export function change(items, id, { title, done, due, tag, untag, repeat, today }, made) {
+export function change(items, id, { title, done, due, note, noteWas, tag, untag, repeat, today }, made) {
   const item = find(listed(items), id);
+  if (note !== undefined && noteWas !== undefined && noteWas !== (item.note ?? '')) throw new ListError(409, 'Somebody else changed this note.');
   const left = (item.tags ?? []).filter((t) => plain(t) !== plain(untag));
   const tags = tag === undefined ? left : withTag(left, tag);
   const next = {
@@ -110,10 +121,12 @@ export function change(items, id, { title, done, due, tag, untag, repeat, today 
     ...(title === undefined ? {} : { title: clean(title) }),
     ...(done === undefined ? {} : { done: done === true }),
     ...(due === undefined || due === null ? {} : { due: day(due) }),
+    ...(note === undefined ? {} : { note: note === null ? '' : written(note) }),
     ...(repeat === undefined ? {} : { repeat }),
     tags,
   };
   if (due === null) delete next.due;
+  if (!next.note) delete next.note;
   if (!tags.length) delete next.tags;
   if (repeat !== undefined && repeat !== null) rhythm(repeat, next.due);
   if (!next.due || next.repeat === null) delete next.repeat;
@@ -150,7 +163,7 @@ function flag(value, name) {
 
 /** An item from a file, checked and with nothing in it that an item of the list does not have. Only the title has to be there. Without an id it comes back without one */
 function read(item, now) {
-  const { id, title, done = false, created = now, due, tags = [], repeat, repeatDay, repeated = false } = item ?? {};
+  const { id, title, done = false, created = now, due, note, tags = [], repeat, repeatDay, repeated = false } = item ?? {};
   const next = { title: clean(title), done: flag(done, 'done'), created };
   // The letters that the path /api/items/<id> takes. With others nobody could change or delete the item
   if (id !== undefined && !(typeof id === 'string' && /^[\w-]+$/.test(id))) throw new ListError(400, 'Write the id as text with only A-Z, a-z, 0-9, _ and -.');
@@ -158,6 +171,7 @@ function read(item, now) {
   if (id !== undefined) next.id = id;
   if (typeof created !== 'string' || Number.isNaN(Date.parse(created))) throw new ListError(400, 'Write created as a date.');
   if (due !== undefined) next.due = day(due);
+  if (note !== undefined && written(note)) next.note = note;
   if (!Array.isArray(tags)) throw new ListError(400, 'Write the tags as a list.');
   if (tags.length) next.tags = tags.reduce((all, tag) => withTag(all, tag), []);
   if (repeat !== undefined) next.repeat = rhythm(repeat, next.due);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { add, addAll, change, expire, listed, ListError, LONGEST, LONGEST_ID, LONGEST_TAG, MOST_AT_ONCE, MOST_TAGS, remove, restore, search, tagged, trash } from '../src/list.js';
+import { add, addAll, change, expire, listed, ListError, LONGEST, LONGEST_ID, LONGEST_NOTE, LONGEST_TAG, MOST_AT_ONCE, MOST_TAGS, remove, restore, search, tagged, trash } from '../src/list.js';
 
 const made = (id) => ({ id, now: '2026-01-02T03:04:05.000Z' });
 const two = add(add([], { title: 'Milk' }, made('a')), { title: 'Bread' }, made('b'));
@@ -322,6 +322,69 @@ test('nothing is added for an item that does not repeat, that is not finished, o
   assert.deepEqual(remove(items, '0', { now: DELETED }), [{ ...items[0], deleted: DELETED }]);
 });
 
+const NOTE = '  Two "litres",\n\n  유기농 🥛\n';
+const noted = change(two, 'a', { note: NOTE });
+
+test('a note is kept exactly as it was written, and another change leaves it', () => {
+  assert.deepEqual(noted, [{ ...two[0], note: NOTE }, two[1]]);
+  assert.equal(change(noted, 'a', { note: 'Less' })[0].note, 'Less');
+  for (const input of [{ title: 'Oat milk' }, { done: true }, { due: '2026-12-31' }, { due: null }, { tag: 'shop' }, { untag: 'shop' }, { due: '2026-12-31', repeat: 'daily' }, { repeat: null }]) {
+    assert.equal(change(noted, 'a', input)[0].note, NOTE, JSON.stringify(input));
+    assert.equal('note' in change(two, 'a', input)[0], false, JSON.stringify(input));
+  }
+});
+
+test('a note with nothing in it is no note', () => {
+  for (const note of ['', '  ', '\n \r\n\t', null, ' '.repeat(LONGEST_NOTE + 1)]) {
+    assert.deepEqual(change(noted, 'a', { note }), two);
+    assert.deepEqual(change(two, 'a', { note }), two);
+  }
+});
+
+test('a note that is too long or not text is refused', () => {
+  const before = structuredClone(noted);
+  const longest = 'x'.repeat(5000);
+  assert.equal(change(two, 'a', { note: longest })[0].note, longest);
+  // The spaces around it count, as they are kept
+  for (const note of [`${longest}x`, `${longest} `]) assert.throws(() => change(noted, 'a', { note }), { constructor: ListError, status: 400, message: 'Keep the note to 5000 characters.' });
+  for (const note of [7, false, ['Less'], {}]) assert.throws(() => change(noted, 'a', { note }), { constructor: ListError, status: 400, message: 'Write the note as text.' }, String(note));
+  assert.deepEqual(noted, before);
+});
+
+test('a note that somebody else changed in the meantime is not written over', () => {
+  const before = structuredClone(noted);
+  const conflict = { constructor: ListError, status: 409, message: 'Somebody else changed this note.' };
+  for (const noteWas of ['', 'Older', NOTE.trim()]) {
+    for (const note of ['Mine', '', null]) assert.throws(() => change(noted, 'a', { note, noteWas }), conflict);
+  }
+  assert.throws(() => change(two, 'a', { note: 'Mine', noteWas: 'Deleted since' }), conflict);
+  assert.deepEqual(noted, before);
+
+  assert.equal(change(noted, 'a', { note: 'Mine', noteWas: NOTE })[0].note, 'Mine');
+  assert.deepEqual(change(noted, 'a', { note: '', noteWas: NOTE }), two);
+  assert.equal(change(two, 'a', { note: 'Mine', noteWas: '' })[0].note, 'Mine');
+});
+
+test('a search also looks into the notes, whatever the case', () => {
+  const items = change(noted, 'b', { note: 'Goes with MILK\nor butter' });
+  const found = (q) => search(items, q).map((i) => i.id);
+  assert.deepEqual(found('milk'), ['a', 'b']);
+  assert.deepEqual(found('LITRES'), ['a']);
+  assert.deepEqual(found('유기농'), ['a']);
+  assert.deepEqual(found('Butter'), ['b']);
+  assert.deepEqual(found('undefined'), []);
+  assert.deepEqual(search(two, 'milk'), [two[0]]);
+  assert.deepEqual(search(two, 'undefined'), []);
+});
+
+test('the next one of an item that repeats has the same note, and so has a restored item', () => {
+  const items = change(repeating('2026-01-31', 'daily'), '0', { note: NOTE });
+  assert.deepEqual(finish(items, '2026-01-31').map((i) => i.note), [NOTE, NOTE]);
+  const left = remove(noted, 'a', { now: DELETED });
+  assert.equal(trash(left)[0].note, NOTE);
+  assert.deepEqual(restore(left, 'a'), [two[1], noted[0]]);
+});
+
 const IMPORTED = '2026-04-01T08:00:00.000Z';
 /** Brings a file into the list. New ids are new-1, new-2 and so on, and the other id for 'a' is 'a-x' */
 const bring = (items, file) => {
@@ -368,6 +431,12 @@ test('an item from a file has nothing in it that an item of the list would not h
   assert.deepEqual(only({ due: '2026-01-31', repeat: 'daily', repeatDay: 31 }), { ...item, due: '2026-01-31', repeat: 'daily' });
   const tags = Array.from({ length: MOST_TAGS }, (_, n) => String(n).repeat(LONGEST_TAG));
   assert.deepEqual(only({ title: 'x'.repeat(LONGEST), tags: [...tags, tags[0]] }), { ...item, title: 'x'.repeat(LONGEST), tags });
+});
+
+test('a note from a file is kept as it was written, and one with nothing in it is no note', () => {
+  const item = { id: 'c', title: 'Eggs', done: false, created: IMPORTED };
+  for (const note of [NOTE, 'x'.repeat(LONGEST_NOTE)]) assert.deepEqual(bring([], [{ ...item, note }]), [{ ...item, note }]);
+  for (const note of ['', ' \n\t ']) assert.deepEqual(bring([], [{ ...item, note }]), [item]);
 });
 
 test('an item that is in the list already is skipped, and so is a whole file the second time', () => {
@@ -444,6 +513,9 @@ test('with one wrong item nothing of the file is added, and the message says whi
     [{ title: 'x'.repeat(LONGEST + 1) }, 'Keep it to 200 characters.'],
     [{ title, due: '2026-02-30' }, 'Pick a real date.'],
     [{ title, due: '' }, 'Pick a real date.'],
+    [{ title, note: 'x'.repeat(LONGEST_NOTE + 1) }, 'Keep the note to 5000 characters.'],
+    [{ title, note: 7 }, 'Write the note as text.'],
+    [{ title, note: null }, 'Write the note as text.'],
     [{ title, repeat: 'daily' }, 'Set a due date first.'],
     [{ title, due, repeat: 'yearly' }, 'Repeat it daily, weekly or monthly.'],
     [{ title, due, repeat: 'monthly', repeatDay: 0 }, repeatDay],
