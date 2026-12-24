@@ -558,6 +558,33 @@ test('two items restored right after each other are both in the list, also when 
   assert.equal(byId.none.hidden, false);
 });
 
+test('an item restored while the list is narrowed to a tag is shown with its tags when it has that tag, and only then', async (t) => {
+  const milk = { ...MILK, tags: ['work'] };
+  const tea = { id: 'c', title: 'Tea', done: false, tags: ['Home', 'Work'] };
+  const { byId, press, toggle, listed, trashed } = await withTrash(t, 'tagged', milk, BREAD);
+  const buttons = () => byId.tags.children.map((b) => [b.textContent, b.attributes['aria-pressed']]);
+  byId.tags.children[0].on.click();
+  assert.deepEqual(listed(), ['Milk']);
+
+  const eggs = { id: 'd', title: 'Eggs', done: false, tags: ['Home'] };
+  await toggle(json(200, [inTrash(tea), inTrash(eggs)]));
+  // The trash has the title, the day and the button, and its tags are not among those to pick
+  assert.deepEqual(byId.deleted.children.map((li) => li.children.length), [3, 3]);
+  assert.deepEqual(buttons(), [['work', 'true']]);
+
+  const restore = () => byId.deleted.children[0].children[2];
+  assert.deepEqual(await press(restore(), json(200, [milk, BREAD, tea]), json(200, [inTrash(eggs)])), ['POST /api/trash/c/restore', 'GET /api/trash']);
+  assert.deepEqual(listed(), ['Milk', 'Tea']);
+  const tags = byId.items.children[1].children[3].children.slice(0, -1);
+  assert.deepEqual(tags.map((one) => one.children[0].textContent), ['Home', 'Work']);
+  assert.deepEqual(buttons(), [['work', 'true'], ['Home', 'false']]);
+
+  await press(restore(), json(200, [milk, BREAD, tea, eggs]), json(200, []));
+  assert.deepEqual(listed(), ['Milk', 'Tea']);
+  assert.equal(byId.left.textContent, '3 items left');
+  assert.deepEqual(trashed(), []);
+});
+
 // What the server answers to a request that is overtaken by a later one
 const overtaken = { list: json(200, []), error: json(500, { error: 'Something went wrong.' }), password: refused };
 

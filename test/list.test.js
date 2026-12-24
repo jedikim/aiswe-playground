@@ -145,6 +145,16 @@ test('a whole list of tags is not taken', () => {
   assert.deepEqual(change(items, 'a', { tags: ['home'] }), items);
 });
 
+test('a deleted item keeps its tags, out of reach for a change until it is restored', () => {
+  const items = tag(two, 'a', 'work', 'Home');
+  const left = remove(items, 'a', { now: DELETED });
+  assert.deepEqual(trash(left).map((i) => i.tags), [['work', 'Home']]);
+  for (const input of [{ tag: 'shop' }, { untag: 'work' }]) assert.throws(() => change(left, 'a', input), { constructor: ListError, status: 404, message: 'That item is gone.' });
+  const back = restore(left, 'a');
+  assert.deepEqual(back, [two[1], items[0]]);
+  assert.deepEqual(change(tag(back, 'a', 'shop'), 'a', { untag: 'work' })[1].tags, ['Home', 'shop']);
+});
+
 test('the items that have all of the tags are kept, in their order', () => {
   const items = tag(tag(tag(add(two, { title: 'Eggs' }, made('c')), 'c', 'Work', 'home'), 'a', 'work'), 'b', 'workshop');
   const found = (...tags) => tagged(items, tags).map((i) => i.id);

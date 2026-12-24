@@ -333,6 +333,33 @@ test('the trash is the same after a restart, and an item can be restored from it
   assert.deepEqual(await good('POST', `/api/trash/${eggs.id}/restore`), [bread, eggs]);
 });
 
+test('a deleted item keeps its tags in the trash, after a restart and when it is restored, and can be tagged again', async (t) => {
+  const { good, restart, items: [milk, bread] } = await dated(t, 'Milk', 'Bread');
+  const path = `/api/items/${milk.id}`;
+  await good('PATCH', path, { tag: 'work' });
+  await good('PATCH', path, { tag: 'Home' });
+  const tagged = (...tags) => ({ ...milk, tags });
+  await good('DELETE', path);
+  assert.deepEqual((await good('GET', '/api/trash')).map((i) => i.tags), [['work', 'Home']]);
+  await restart();
+  assert.deepEqual(await good('POST', `/api/trash/${milk.id}/restore`), [bread, tagged('work', 'Home')]);
+  assert.deepEqual(await good('GET', '/api/items'), [bread, tagged('work', 'Home')]);
+  assert.deepEqual(await good('PATCH', path, { tag: 'shop' }), [bread, tagged('work', 'Home', 'shop')]);
+  assert.deepEqual(await good('PATCH', path, { untag: 'WORK' }), [bread, tagged('Home', 'shop')]);
+});
+
+test('an item in the trash is not found by its tag, and no tag is put on or taken off it', async (t) => {
+  const { ask, good, items: [milk, oat] } = await dated(t, 'Milk', 'Oat milk');
+  for (const { id } of [milk, oat]) await good('PATCH', `/api/items/${id}`, { tag: 'work' });
+  await good('PATCH', `/api/items/${milk.id}`, { tag: 'home' });
+  await good('DELETE', `/api/items/${milk.id}`);
+  for (const query of ['?tag=work', '?tag=work&q=milk']) assert.deepEqual(await good('GET', `/api/items${query}`), [{ ...oat, tags: ['work'] }]);
+  for (const query of ['?tag=home', '?tag=home&q=milk']) assert.deepEqual(await good('GET', `/api/items${query}`), []);
+
+  for (const body of [{ tag: 'shop' }, { untag: 'work' }]) assert.deepEqual(await ask('PATCH', `/api/items/${milk.id}`, body), GONE);
+  assert.deepEqual((await good('GET', '/api/trash')).map((i) => i.tags), [['work', 'home']]);
+});
+
 /** The list with only these titles in it, and what takes them out again */
 async function listed(t, ...titles) {
   for (const { id } of (await call('GET', '/api/items')).body) await call('DELETE', `/api/items/${id}`);

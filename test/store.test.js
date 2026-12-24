@@ -184,6 +184,21 @@ test('an old items.json is also taken over into a database from before there wer
   for (const time of ['first', 'second']) assert.deepEqual(await open(file).read(), [milk, bread, eggs], time);
 });
 
+test('a database that has tags but is from before there was a trash keeps both, and can keep the time of deletion next to the tags', async () => {
+  const file = join(folder, 'tagged-undeleted.db');
+  const items = [{ ...milk, tags: ['shop', 'Home'] }, bread, { ...eggs, tags: ['장보기'] }];
+  const db = new DatabaseSync(file);
+  db.exec('CREATE TABLE items (position INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, title TEXT NOT NULL, done INTEGER NOT NULL, created TEXT NOT NULL, due TEXT, tags TEXT)');
+  const insert = db.prepare('INSERT INTO items (position, id, title, done, created, due, tags) VALUES (?, ?, ?, ?, ?, ?, ?)');
+  items.forEach((i, n) => insert.run(n, i.id, i.title, i.done ? 1 : 0, i.created, i.due ?? null, i.tags ? JSON.stringify(i.tags) : null));
+  db.close();
+  for (const time of ['first', 'second']) assert.deepEqual(await open(file).read(), items, time);
+
+  const changed = [{ ...items[0], deleted: '2026-12-24T01:02:03.000Z' }, { ...bread, deleted: '2026-12-23T01:02:03.000Z' }, items[2]];
+  await open(file).update(() => changed);
+  for (const time of ['first', 'second']) assert.deepEqual(await open(file).read(), changed, time);
+});
+
 /** A folder of its own with the JSON file used before SQLite, written the way it was then */
 async function used(items) {
   const own = await mkdtemp(join(folder, 'used-'));
