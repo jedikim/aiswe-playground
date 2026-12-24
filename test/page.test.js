@@ -41,11 +41,21 @@ const elements = () => ({
   sorted: Object.assign(element(), { checked: false }),
   items: element(),
   empty: element(),
+  share: Object.assign(element(), { hidden: true }),
+  make: element(),
+  made: Object.assign(element(), { hidden: true }),
+  link: Object.assign(element(), { value: '' }),
   theme: element(),
   text: element(),
 });
 
-// page.js is loaded once, so the tests share one page. Only the search, password, theme and text size tests load their own
+const json = (status, body) => () => ({ ok: status < 400, status, json: async () => body });
+/** What /api/share answers when the app has no password. Only the share link tests answer something else */
+const unshared = json(404, { error: 'Nothing here.' });
+const HOME = { origin: 'http://localhost:3000', pathname: '/', search: '' };
+globalThis.location = HOME;
+
+// page.js is loaded once, so the tests share one page. Only the search, password, share link, theme and text size tests load their own
 const byId = elements();
 const form = byId.add;
 globalThis.document = { documentElement: { style: {}, dataset: {} }, getElementById: (id) => byId[id], createElement: element };
@@ -62,6 +72,7 @@ let ok = true;
 let answer = [];
 let asked = [];
 mock.method(globalThis, 'fetch', async (path, { method, body }) => {
+  if (path === '/api/share') return unshared();
   asked.push({ method, path, body: body && JSON.parse(body) });
   return { ok, json: async () => answer };
 });
@@ -215,6 +226,7 @@ test('typing in the search field filters the list without asking the server', as
   let answer = [milk, bread];
   const asked = [];
   t.mock.method(globalThis, 'fetch', async (url, { method }) => {
+    if (url === '/api/share') return unshared();
     asked.push(`${method} ${url}`);
     return { ok: true, json: async () => answer };
   });
@@ -265,7 +277,6 @@ test('typing in the search field filters the list without asking the server', as
 
 const TYPED = 'made-up horse';
 const MILK = { id: 'a', title: 'Milk', done: false };
-const json = (status, body) => () => ({ ok: status < 400, status, json: async () => body });
 const refused = json(401, { error: 'Enter the password first.' });
 
 /** A page of its own, whose server gives these answers one after the other */
@@ -273,6 +284,7 @@ async function answered(t,name, ...answers) {
   const byId = elements();
   const asked = [];
   t.mock.method(globalThis, 'fetch', async (path, { method, body }) => {
+    if (path === '/api/share') return unshared();
     asked.push({ method, path, body: body && JSON.parse(body) });
     return answers.shift()();
   });
@@ -356,6 +368,122 @@ test('the password is not repeated on the page or in the console when the login 
   assert.deepEqual(logs.flatMap((l) => l.mock.calls), []);
 });
 
+/** A page of its own at this address, whose server gives the answer that `server` has for the path. The answers can be changed later */
+async function visited(t, name, { search = '', items = json(200, [MILK]), share = json(200, { share: null }) } = {}) {
+  const byId = elements();
+  const asked = [];
+  const server = { '/api/items': items, '/api/share': share, '/api/login': json(200, {}) };
+  t.mock.method(globalThis, 'fetch', async (url, { method }) => {
+    asked.push(`${method} ${url}`);
+    return server[url.split('?')[0]]();
+  });
+  browser();
+  globalThis.document = { documentElement: { style: {}, dataset: {} }, getElementById: (id) => byId[id], createElement: element };
+  globalThis.location = { ...HOME, pathname: '/list', search };
+  t.after(() => {
+    delete globalThis.document;
+    globalThis.location = HOME;
+  });
+  await import(`../public/page.js?${name}`);
+  await settled();
+  /** Whether the button is seen, and the link if that is seen */
+  const sees = () => [!byId.share.hidden, !byId.share.hidden && !byId.made.hidden ? byId.link.value : null];
+  return { byId, asked, server, sees };
+}
+
+test('the button makes a share link of the address of the page, and a new one takes its place', async (t) => {
+  const { byId, asked, server, sees } = await visited(t, 'share-make');
+  assert.deepEqual(sees(), [true, null]);
+  assert.deepEqual(asked, ['GET /api/items', 'GET /api/share']);
+
+  for (const [token, link] of [['one', 'http://localhost:3000/list?share=one'], ['t&w o', 'http://localhost:3000/list?share=t%26w%20o']]) {
+    server['/api/share'] = json(200, { share: token });
+    byId.make.on.click();
+    await settled();
+    assert.deepEqual(sees(), [true, link]);
+  }
+  assert.deepEqual(asked.slice(2), ['POST /api/share', 'POST /api/share']);
+});
+
+test('a share link that was made before is shown', async (t) => {
+  const { sees } = await visited(t, 'share-made', { share: json(200, { share: 'one' }) });
+  assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=one']);
+});
+
+test('without a password on the server there is no share link and nothing is wrong', async (t) => {
+  const { byId, asked, sees } = await visited(t, 'share-none', { share: unshared });
+  assert.deepEqual(asked, ['GET /api/items', 'GET /api/share']);
+  assert.deepEqual(sees(), [false, null]);
+  assert.equal(byId.problem.textContent, '');
+  assert.equal(byId.add.hidden, false);
+  assert.equal(byId.items.children.length, 1);
+});
+
+test('the share link is hidden while the password is asked for, and shown after it', async (t) => {
+  const { byId, asked, server, sees } = await visited(t, 'share-lock', { items: refused, share: json(200, { share: 'one' }) });
+  const enter = async () => {
+    byId.login.on.submit({ preventDefault() {} });
+    await settled();
+  };
+  assert.deepEqual(asked, ['GET /api/items']);
+  assert.deepEqual(sees(), [false, null]);
+
+  server['/api/items'] = json(200, [MILK]);
+  await enter();
+  assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=one']);
+
+  // The server was started again, so it knows neither the browser nor the link
+  server['/api/share'] = refused;
+  byId.make.on.click();
+  await settled();
+  assert.deepEqual(sees(), [false, null]);
+  assert.deepEqual([byId.login.hidden, byId.list.hidden, byId.problem.textContent], [false, true, 'Enter the password first.']);
+
+  server['/api/share'] = json(200, { share: null });
+  await enter();
+  assert.deepEqual(sees(), [true, null]);
+  assert.equal(byId.link.value, '');
+});
+
+test('a page opened with a share link shows the list and changes nothing', async (t) => {
+  const items = [
+    { id: 'a', title: '<b>Milk</b>', done: false },
+    { id: 'b', title: 'Bread', done: false, due: '2000-01-01' },
+    { id: 'c', title: 'Tea', done: true, due: '1999-01-01' },
+  ];
+  const { byId, asked, sees } = await visited(t, 'share-open', { search: '?share=t%26w%20o', items: json(200, items) });
+  const titles = () => byId.items.children.map((li) => li.children[0].children[1].textContent);
+  assert.deepEqual(titles(), ['<b>Milk</b>', 'Bread', 'Tea']);
+  assert.equal(byId.left.textContent, '2 items left');
+  assert.deepEqual([byId.login.hidden, byId.add.hidden, !!byId.list.hidden], [true, true, false]);
+  assert.deepEqual(sees(), [false, null]);
+  for (const li of byId.items.children) {
+    // The label and the due date, and no button
+    assert.equal(li.children.length, 2);
+    for (const input of [li.children[0].children[0], li.children[1]]) assert.deepEqual([input.disabled, input.on], [true, {}]);
+  }
+  assert.deepEqual(byId.items.children.map((li) => li.classList.names), [[], ['late'], ['done']]);
+  assert.equal(byId.items.children[1].children[0].children[2].textContent, 'Overdue');
+
+  byId.sorted.checked = true;
+  byId.sorted.on.change();
+  assert.deepEqual(titles(), ['Tea', 'Bread', '<b>Milk</b>']);
+  byId.search.value = 'milk';
+  byId.search.on.input();
+  assert.deepEqual(titles(), ['<b>Milk</b>']);
+  assert.deepEqual(asked, ['GET /api/items?share=t%26w%20o']);
+});
+
+test('a share link that no longer works says so, and shows neither the list nor the password field', async (t) => {
+  for (const [name, search] of [['share-old', '?share=old'], ['share-empty', '?share=']]) {
+    const { byId, asked, sees } = await visited(t, name, { search, items: json(401, { error: 'This link no longer works.' }) });
+    assert.deepEqual(asked, [`GET /api/items${search}`]);
+    assert.equal(byId.problem.textContent, 'This link no longer works.');
+    assert.deepEqual([byId.login.hidden, byId.add.hidden, byId.list.hidden], [true, true, true]);
+    assert.deepEqual(sees(), [false, null]);
+  }
+});
+
 let opened = 0;
 /** Opens the page as a fresh copy of the module */
 async function open(t, stored, dark) {
@@ -363,6 +491,7 @@ async function open(t, stored, dark) {
   const root = { style: {}, dataset: {} };
   const asked = [];
   t.mock.method(globalThis, 'fetch', async (url, { method }) => {
+    if (url === '/api/share') return unshared();
     asked.push(`${method} ${url}`);
     return { ok: true, json: async () => [] };
   });

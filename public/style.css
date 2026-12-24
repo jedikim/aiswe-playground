@@ -123,6 +123,10 @@ li button {
 .late label {
   color: var(--wrong);
 }
+#share,
+#made {
+  margin-top: 1rem;
+}
 #left,
 #sort,
 #empty {

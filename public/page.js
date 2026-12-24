@@ -7,6 +7,8 @@ const at = (id) => document.getElementById(id);
 const form = at('add');
 /** The whole list, as the server last answered */
 let items = [];
+/** The token of the share link this page was opened with, or null. With one the list can only be looked at */
+const shared = new URLSearchParams(location.search).get('share');
 const device = matchMedia('(prefers-color-scheme: dark)');
 /** 'light' or 'dark', or null as long as the person has not chosen */
 let chosen = null;
@@ -35,6 +37,8 @@ function lock(on) {
   at('login').hidden = !on;
   form.hidden = on;
   at('list').hidden = on;
+  // Only offer brings it back, when the server has said what the link is now
+  at('share').hidden = true;
 }
 
 function row(item) {
@@ -43,21 +47,27 @@ function row(item) {
   const box = document.createElement('input');
   const title = document.createElement('span');
   const due = document.createElement('input');
-  const remove = document.createElement('button');
   box.type = 'checkbox';
   box.checked = item.done;
-  box.addEventListener('change', () => run('PATCH', `/${item.id}`, { done: box.checked }));
   title.textContent = item.title;
   due.type = 'date';
   due.value = item.due ?? '';
   due.setAttribute('aria-label', `Due date for ${item.title}`);
-  due.addEventListener('change', () => run('PATCH', `/${item.id}`, { due: due.value || null }));
-  remove.type = 'button';
-  remove.textContent = 'Delete';
-  remove.setAttribute('aria-label', `Delete ${item.title}`);
-  remove.addEventListener('click', () => run('DELETE', `/${item.id}`));
   label.append(box, title);
-  li.append(label, due, remove);
+  li.append(label, due);
+  if (shared === null) {
+    const remove = document.createElement('button');
+    box.addEventListener('change', () => run('PATCH', `/${item.id}`, { done: box.checked }));
+    due.addEventListener('change', () => run('PATCH', `/${item.id}`, { due: due.value || null }));
+    remove.type = 'button';
+    remove.textContent = 'Delete';
+    remove.setAttribute('aria-label', `Delete ${item.title}`);
+    remove.addEventListener('click', () => run('DELETE', `/${item.id}`));
+    li.append(remove);
+  } else {
+    box.disabled = true;
+    due.disabled = true;
+  }
   li.classList.toggle('done', item.done);
   const overdue = late(item, today(new Date()));
   li.classList.toggle('late', overdue);
@@ -75,10 +85,22 @@ function show() {
   at('items').replaceChildren(...(at('sorted').checked ? byDue(found) : found).map(row));
 }
 
-/** Shows the list the server answered with, or what went wrong. Asks for the password when the server wants it */
+/** Shows what went wrong. Asks for the password when the server wants it, or hides the list when it is the share link that no longer works */
+function failed(e) {
+  at('problem').textContent = e.message;
+  if (e.status !== 401) return;
+  if (shared !== null) {
+    at('list').hidden = true;
+    return;
+  }
+  lock(true);
+  at('password').focus();
+}
+
+/** Shows the list the server answered with, or what went wrong */
 async function run(method, path = '', body) {
   try {
-    items = await call(method, `/api/items${path}`, body);
+    items = await call(method, `/api/items${path}${shared === null ? '' : `?share=${encodeURIComponent(shared)}`}`, body);
     show();
     at('left').textContent = left(items);
     at('left').hidden = items.length === 0;
@@ -86,12 +108,22 @@ async function run(method, path = '', body) {
     at('problem').textContent = '';
     return true;
   } catch (e) {
-    at('problem').textContent = e.message;
-    if (e.status === 401) {
-      lock(true);
-      at('password').focus();
-    }
+    failed(e);
     return false;
+  }
+}
+
+/** Shows the button that makes a share link, and the link if there is one. GET asks for the link of now, POST for a new one */
+async function offer(method) {
+  try {
+    const { share } = await call(method, '/api/share');
+    at('link').value = share === null ? '' : `${location.origin}${location.pathname}?share=${encodeURIComponent(share)}`;
+    at('made').hidden = share === null;
+    at('share').hidden = false;
+    at('problem').textContent = '';
+  } catch (e) {
+    // Without a password on the server there is nothing to share, and nothing wrong
+    if (e.status !== 404) failed(e);
   }
 }
 
@@ -107,8 +139,11 @@ at('login').addEventListener('submit', async (e) => {
   }
   at('password').value = '';
   lock(false);
-  if (await run('GET')) form.title.focus();
+  if (!(await run('GET'))) return;
+  form.title.focus();
+  offer('GET');
 });
+at('make').addEventListener('click', () => offer('POST'));
 
 /** Puts the chosen theme on the page, or leaves it to the device, and the text size. Each button says what a press switches to */
 function paint() {
@@ -145,4 +180,7 @@ at('text').addEventListener('click', () => {
 });
 device.addEventListener('change', paint);
 paint();
-run('GET');
+form.hidden = shared !== null;
+run('GET').then((shown) => {
+  if (shown && shared === null) offer('GET');
+});
