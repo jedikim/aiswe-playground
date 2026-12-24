@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { mock, test } from 'node:test';
-import { setImmediate as settled } from 'node:timers/promises';
+import { setTimeout as later, setImmediate as settled } from 'node:timers/promises';
 import { add, change, remove } from '../src/list.js';
 
 // Just enough of a browser to run public/page.js
@@ -20,6 +20,11 @@ const element = () => ({
     this.attributes[name] = value;
   },
   focus() {
+    const before = document.activeElement;
+    if (before === this) return;
+    // While the focus moves, nothing has it
+    document.activeElement = null;
+    before?.on.blur?.();
     document.activeElement = this;
   },
   append(...children) {
@@ -29,7 +34,8 @@ const element = () => ({
     this.children = children;
   },
   addEventListener(name, f) {
-    this.on[name] = f;
+    const first = this.on[name];
+    this.on[name] = first ? (e) => [first(e), f(e)] : f;
   },
 });
 
@@ -927,6 +933,133 @@ test('the focus stays on the due date when that moves the item to another place'
   assert.deepEqual(page.titles(), ['Milk', 'Report']);
   assert.deepEqual(page.byId.items.children.map(isOpen), [false, true]);
   focused(due(page.li('Report')));
+});
+
+/** What a browser does for a key in a date field: it reports a change as soon as the key makes another date, or none */
+const typeDate = async (field, key, value) => {
+  field.on.keydown({ key, altKey: false });
+  field.value = value;
+  field.on.change();
+  field.on.keyup({ key });
+  await settled();
+};
+const DATED = { ...item('Report', null, '2026-12-01'), repeat: 'monthly' };
+
+test('a date that is typed is sent once, on Enter, and until then the field is left alone', async (t) => {
+  const page = await withTags(t, item('Milk'), DATED);
+  for (const [keys, date] of [
+    [[['0', ''], ['3', '2026-03-01'], ['1', '2026-03-01'], ['5', '2026-03-15']], '2026-03-15'],
+    [[['2', '0002-03-15'], ['0', '0020-03-15'], ['2', '0202-03-15'], ['8', '2028-03-15']], '2028-03-15'],
+    [[['ArrowUp', '2028-03-16'], ['ArrowUp', '2028-03-17']], '2028-03-17'],
+  ]) {
+    const field = due(page.open('Report'));
+    field.focus();
+    page.asked.length = 0;
+    for (const [key, value] of keys) await typeDate(field, key, value);
+    assert.deepEqual(page.asked, []);
+    // Only the same element still knows whether the month, the day or the year is next
+    assert.equal(due(page.li('Report')) === field, true, date);
+    focused(field, date);
+
+    field.on.keydown({ key: 'Enter', altKey: false });
+    await settled();
+    assert.deepEqual(page.asked.map(({ body }) => body), [{ due: date }]);
+    assert.equal(due(page.li('Report')).value, date);
+    assert.equal(repeat(page.li('Report')).value, 'monthly');
+    focused(due(page.li('Report')), date);
+  }
+});
+
+test('a date that is typed is sent when the focus leaves the field, and stays where the person went', async (t) => {
+  const page = await withTags(t, item('Milk'), DATED);
+  const field = due(page.open('Report'));
+  field.focus();
+  await typeDate(field, '5', '2026-12-05');
+  repeat(page.li('Report')).focus();
+  await settled();
+  assert.deepEqual(page.asked.map(({ body }) => body), [{ due: '2026-12-05' }]);
+  focused(repeat(page.li('Report')));
+
+  // Nothing was typed this time
+  due(page.li('Report')).focus();
+  page.byId.search.focus();
+  await settled();
+  assert.equal(page.asked.length, 1);
+  focused(page.byId.search);
+});
+
+test('a typed date is not sent when the person goes to another window, or closes the item with Esc', async (t) => {
+  const page = await withTags(t, item('Milk'), DATED);
+  const field = due(page.open('Report'));
+  field.focus();
+  await typeDate(field, '5', '2026-12-05');
+  // The window loses the focus, and the field is still the active element
+  field.on.blur();
+  await settled();
+  assert.equal(due(page.li('Report')) === field, true);
+
+  assert.equal(press('Escape'), 1);
+  await settled();
+  focused(title(page.li('Report')));
+  assert.deepEqual(page.asked, []);
+  assert.equal(due(page.open('Report')).value, '2026-12-01');
+});
+
+test('a date that is picked in the calendar is sent at once, also after typing and when a key opened the calendar', async (t) => {
+  const page = await withTags(t, item('Milk'), DATED);
+  for (const [day, key, altKey] of [['11'], ['12', ' ', false], ['13', 'F4', false], ['14', 'ArrowDown', true]]) {
+    page.asked.length = 0;
+    const field = due(page.open('Report'));
+    field.focus();
+    await typeDate(field, '5', '2026-12-05');
+    if (key) field.on.keydown({ key, altKey });
+    await pick(field, `2026-12-${day}`);
+    focused(due(page.li('Report')), day);
+    page.byId.search.focus();
+    await settled();
+    assert.deepEqual(page.asked.map(({ body }) => body), [{ due: `2026-12-${day}` }]);
+  }
+});
+
+test('a click that takes the focus from a typed date still reaches its button, and a select keeps its options open', async (t) => {
+  const page = await withTags(t, item('Milk'), DATED);
+  const down = async (target) => {
+    document.on.pointerdown({ target });
+    target.focus();
+    await settled();
+  };
+  const up = async (target) => {
+    document.on.pointerup({ target });
+    target.on.click?.();
+    await later(5);
+  };
+  const typed = async (value) => {
+    const field = due(page.open('Report'));
+    field.focus();
+    await typeDate(field, '5', value);
+    page.asked.length = 0;
+  };
+
+  await typed('2026-12-05');
+  const select = repeat(page.li('Report'));
+  await down(select);
+  assert.deepEqual(page.asked.map(({ body }) => body), [{ due: '2026-12-05' }]);
+  assert.equal(repeat(page.li('Report')) === select, true);
+  // The options are open, and the page does not hear of the end of the press
+  await pick(select, 'weekly');
+  assert.deepEqual([due(page.li('Report')).value, repeat(page.li('Report')).value], ['2026-12-05', 'weekly']);
+  focused(repeat(page.li('Report')));
+
+  // From the date to the select, and without picking on to the button
+  await typed('2026-12-06');
+  await down(repeat(page.li('Report')));
+  const button = removal(page.li('Report'));
+  await down(button);
+  assert.equal(removal(page.li('Report')) === button, true);
+  await up(button);
+  assert.deepEqual(page.asked.map(({ method }) => method), ['PATCH', 'DELETE']);
+  assert.deepEqual(page.titles(), ['Milk']);
+  focused(title(page.li('Milk')));
 });
 
 test('after putting on a tag the focus is on the field for a new one, whether Enter or the button did it', async (t) => {

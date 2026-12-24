@@ -130,14 +130,64 @@ function repeatOf(item) {
   return field;
 }
 
+/** What the mouse or a finger is pressing, or null */
+let pressing = null;
+document.addEventListener('pointerdown', (e) => (pressing = e.target));
+for (const name of ['pointerup', 'pointercancel']) document.addEventListener(name, () => (pressing = null));
+
+/** Settles when the press that took the focus from a field is over. New rows before that would take away the button before its click, or the select with its options open */
+function pressed() {
+  const on = pressing;
+  if (!on) return null;
+  return new Promise((done) => {
+    if (on.tagName === 'SELECT') {
+      // The end of this press can go to the options instead of the page
+      pressing = null;
+      on.addEventListener('change', done, { once: true });
+      on.addEventListener('blur', () => done(pressed()), { once: true });
+    } else {
+      // The click comes right after these
+      for (const name of ['pointerup', 'pointercancel']) document.addEventListener(name, () => setTimeout(done), { once: true });
+    }
+  });
+}
+
+/** The field for the due date. A date that is picked in the calendar is sent at once, one that is typed on Enter or when the focus leaves */
+function dueOf(item) {
+  const field = document.createElement('input');
+  // The browser reports a change for every key, and new rows would put the person back at the first part of the date
+  let typing = false;
+  let unsaved = false;
+  const save = (until) => {
+    unsaved = false;
+    run('PATCH', `/${item.id}`, { due: field.value || null }, until);
+  };
+  field.type = 'date';
+  field.value = item.due ?? '';
+  field.setAttribute('aria-label', `Due date for ${item.title}`);
+  field.addEventListener('keydown', ({ key, altKey }) => {
+    if (key === 'Enter' && unsaved) save();
+    // Space, F4 and Alt with an arrow open the calendar, which can keep the keyup for itself
+    typing = !(altKey || key === ' ' || key === 'F4');
+  });
+  field.addEventListener('keyup', () => (typing = false));
+  field.addEventListener('change', () => {
+    if (typing) unsaved = true;
+    else save();
+  });
+  field.addEventListener('blur', () => {
+    typing = false;
+    // In another window the person can still come back to finish the date: then the field is still the active one
+    if (unsaved && item.id === opened && document.activeElement !== field) save(pressed());
+  });
+  part(item, 'due', field);
+  return field;
+}
+
 /** The fields and the button that change an item, which only the open one has */
 function fieldsOf(item) {
-  const due = document.createElement('input');
+  const due = dueOf(item);
   const remove = document.createElement('button');
-  due.type = 'date';
-  due.value = item.due ?? '';
-  due.setAttribute('aria-label', `Due date for ${item.title}`);
-  due.addEventListener('change', () => run('PATCH', `/${item.id}`, { due: due.value || null }));
   remove.type = 'button';
   remove.textContent = 'Delete';
   remove.setAttribute('aria-label', `Delete ${item.title}`);
@@ -145,7 +195,6 @@ function fieldsOf(item) {
     remove.focus();
     run('DELETE', `/${item.id}`);
   });
-  part(item, 'due', due);
   part(item, 'remove', remove);
   return [due, repeatOf(item), remove, tagsOf(item)];
 }
@@ -230,10 +279,11 @@ function show() {
   if (from) refocus(from, old);
 }
 
-/** Shows the list the server answered with, or what went wrong. Asks for the password when the server wants it */
-async function run(method, path = '', body) {
+/** Shows the list the server answered with, after `until` when that is given, or what went wrong. Asks for the password when the server wants it */
+async function run(method, path = '', body, until) {
   try {
     items = await call(method, `/api/items${path}`, body);
+    if (until) await until;
     show();
     at('left').textContent = left(items);
     at('left').hidden = items.length === 0;
@@ -317,9 +367,11 @@ document.addEventListener('keydown', (e) => {
   }
   if (does === 'close') at('help').close();
   if (does === 'fold') {
-    // From the checkbox too, which a closed item also has
-    parts.find((p) => p.id === opened && p.name === 'title').element.focus();
+    const title = parts.find((p) => p.id === opened && p.name === 'title').element;
+    // Before the focus leaves the due date, so that a date that is only half typed is not sent
     opened = null;
+    // From the checkbox too, which a closed item also has
+    title.focus();
     show();
   }
 });
