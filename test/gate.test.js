@@ -59,6 +59,16 @@ test('each address is counted by itself', () => {
   assert.equal(gate.knows(gate.enter(RIGHT, at(0, 'b'))), true);
 });
 
+test('asking whether an address has to wait does not count as a try', () => {
+  const gate = createGate(RIGHT);
+  wrong(gate, 4, at(0));
+  for (let n = 0; n < 5; n++) gate.check(at(0));
+  wrong(gate, 1, at(0));
+  assert.throws(() => gate.check(at(59_999)), { status: 429 });
+  gate.check(at(59_999, 'b'));
+  gate.check(at(60_000));
+});
+
 test('who is in stays in while the address has to wait', () => {
   const gate = createGate(RIGHT);
   const token = gate.enter(RIGHT, at(0));

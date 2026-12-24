@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -100,9 +101,9 @@ test('items added at the same moment are all kept, also after a restart', async 
 const RIGHT = 'made-up horse';
 
 /** An app of its own that asks for a password */
-async function locked(t) {
+async function locked(t, password = RIGHT) {
   const file = join(await mkdtemp(join(folder, 'locked-')), 'items.json');
-  const server = createApp({ file, password: RIGHT }).listen(0);
+  const server = createApp({ file, password }).listen(0);
   t.after(() => server.close());
   await once(server, 'listening');
   const ask = async (method, path, { body, ...headers } = {}) => {
@@ -116,7 +117,7 @@ async function locked(t) {
   const login = (password, headers) => ask('POST', '/api/login', { body: { password }, ...headers });
   /** The part of the cookie that a browser sends back */
   const enter = async () => (await login(RIGHT)).cookie.split(';')[0];
-  return { file, ask, login, enter };
+  return { file, server, ask, login, enter };
 }
 
 test('with a password the list is neither shown nor changed without the cookie', async (t) => {
@@ -180,6 +181,33 @@ test('five wrong passwords in a row close the login for a minute, not the list f
   assert.equal((await login(RIGHT)).status, 429);
   t.mock.timers.tick(1);
   assert.equal((await login(RIGHT)).status, 200);
+});
+
+test('who has to wait is told so whatever is sent', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { ask, login } = await locked(t);
+  const send = async (body) => (await ask('POST', '/api/login', { body })).status;
+  assert.equal(await send('not json'), 400);
+  for (let n = 0; n < 5; n++) assert.equal((await login('nope')).status, 401);
+  assert.equal(await send('not json'), 429);
+  assert.equal(await send('x'.repeat(20_000)), 429);
+  t.mock.timers.tick(60_000);
+  assert.equal(await send('not json'), 400);
+});
+
+test('the right password opens the list also when one of its letters arrives in two parts', async (t) => {
+  const { server } = await locked(t, '가');
+  const body = Buffer.from(JSON.stringify({ password: '가' }));
+  const middle = body.indexOf('가') + 1;
+  const req = http.request({ host: '127.0.0.1', port: server.address().port, method: 'POST', path: '/api/login' });
+  req.write(body.subarray(0, middle));
+  // The rest only after the server has the first part, or both would be read as one
+  await once(server, 'request');
+  req.end(body.subarray(middle));
+  const [res] = await once(req, 'response');
+  res.resume();
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.headers['set-cookie'].length, 1);
 });
 
 test('no password is repeated in an answer or in the log', async (t) => {

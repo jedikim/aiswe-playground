@@ -14,11 +14,16 @@ export function createGate(password) {
   const tokens = new Set();
   /** For each address: how many wrong passwords in a row, and until when it has to wait */
   const wrong = new Map();
+  /** Refuses an address that has to wait. now is in milliseconds */
+  const check = ({ address, now }) => {
+    if (now < wrong.get(address)?.until) throw new ListError(429, 'Too many tries. Wait a minute.');
+  };
   return {
-    /** Answers the right password with a new token. now is in milliseconds */
+    check,
+    /** Answers the right password with a new token */
     enter(tried, { address, now }) {
-      const { count, until } = wrong.get(address) ?? { count: 0, until: 0 };
-      if (now < until) throw new ListError(429, 'Too many tries. Wait a minute.');
+      check({ address, now });
+      const count = wrong.get(address)?.count ?? 0;
       // What is not text must not reach hash: its error repeats the value, and that would end up in the log
       if (typeof tried !== 'string' || !timingSafeEqual(hash(tried), right)) {
         wrong.set(address, count + 1 < TRIES ? { count: count + 1, until: 0 } : { count: 0, until: now + WAIT });

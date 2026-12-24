@@ -17,6 +17,8 @@ const COOKIE = 'playground';
 
 async function sent(req) {
   let text = '';
+  // A letter can arrive in two parts. This keeps it whole
+  req.setEncoding('utf8');
   for await (const part of req) {
     text += part;
     if (text.length > LARGEST) throw new ListError(413, 'That is too much.');
@@ -65,6 +67,8 @@ export function createApp({ file, password }) {
       if (gate && path === '/api/login' && req.method === 'POST') {
         // Not X-Forwarded-For: anybody can write that, and get around the wait
         const address = req.socket.remoteAddress;
+        // Before reading, so who has to wait is told so whatever was sent. enter looks again: others may have tried in the meantime
+        gate.check({ address, now: Date.now() });
         const made = gate.enter((await sent(req)).password, { address, now: Date.now() });
         return reply(200, 'application/json', '{}', { 'set-cookie': `${COOKIE}=${made}; HttpOnly; SameSite=Strict; Path=/` });
       }
