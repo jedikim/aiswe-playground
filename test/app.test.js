@@ -646,6 +646,12 @@ test('a title with half of a surrogate pair, or that looks like the way a file h
   }
 });
 
+test('a title in a CSV file of another app is kept letter by letter, also when it looks like the way an exported file has one', async (t) => {
+  const { good, list } = await fresh(t);
+  await good('POST', '/api/import', 'title\n"""우유 \\ud83d"""\n', CSV);
+  assert.deepEqual((await list()).map((i) => i.title), ['"우유 \\ud83d"']);
+});
+
 test('a CSV file is known by its content-type, however that is written', async (t) => {
   for (const type of ['text/csv', 'Text/CSV', 'text/csv;charset=utf-8', 'text/csv ; charset=utf-8', 'text/csv\t; charset=utf-8', 'text/csv \t ;charset=utf-8']) {
     const { good } = await fresh(t);

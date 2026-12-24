@@ -14,7 +14,7 @@ const line = (cells) => `${cells.map(quoted).join(',')}\r\n`;
  */
 const titleCell = (title) => (title.isWellFormed() && titleIn(title) === title ? title : JSON.stringify(title));
 
-/** The title in a cell. Only what titleCell would write in just this way is taken for a JSON string, any other cell is the title itself */
+/** The title in a cell that titleCell wrote. Only what it would write in just this way is taken for a JSON string, any other cell is the title itself */
 function titleIn(cell) {
   if (!cell.startsWith('"') || !cell.includes('\\ud')) return cell;
   try {
@@ -89,22 +89,25 @@ function list(cell) {
 // Not Number alone, which also reads spaces and 0x1F
 const number = (cell) => (/^-?\d+(\.\d+)?(e[+-]?\d+)?$/i.test(cell) ? Number(cell) : cell);
 
-const READ = { title: titleIn, done: flag, repeated: flag, tags: list, repeatDay: number };
+const READ = { done: flag, repeated: flag, tags: list, repeatDay: number };
 
 /**
  * The items in CSV, as plain values like those of a JSON file. They are not checked here: a cell that cannot be read stays text,
- * so that the rules of the list refuse it and say which item it is
+ * so that the rules of the list refuse it and say which item it is.
+ * A title is what its cell says, letter by letter. Only when the first line is just the one that toCsv writes, titleIn reads it
  */
 export function fromCsv(text) {
   const [header = [], ...rows] = parse(text.startsWith(BOM) ? text.slice(1) : text);
   const names = header.map((name) => name.trim().toLowerCase());
   const places = COLUMNS.map((name) => [name, names.indexOf(name.toLowerCase())]).filter(([, place]) => place !== -1);
   if (!names.includes('title')) throw new ListError(400, 'The first line of the CSV needs a title column.');
+  const ours = header.length === COLUMNS.length && COLUMNS.every((name, n) => name === header[n]);
+  const read = ours ? { ...READ, title: titleIn } : READ;
   return rows.map((row) => {
     const item = {};
     for (const [name, place] of places) {
       const cell = row[place] ?? '';
-      if (cell || name === 'title') item[name] = READ[name]?.(cell) ?? cell;
+      if (cell || name === 'title') item[name] = read[name]?.(cell) ?? cell;
     }
     return item;
   });

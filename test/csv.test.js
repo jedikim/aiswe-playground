@@ -52,8 +52,19 @@ test('a title with half of a surrogate pair is written so that UTF-8 keeps it, a
 test('a title is written and read as it is when no half of a surrogate pair is in it', () => {
   for (const title of ['"quoted"', '"a\\nb"', '"\\ud83e\\udd5b"', '"\\ud83d" twice', '\\ud83d', '"\\uD83D"', '[1]', '7', 'null', '🥛']) {
     const cell = `"${title.replaceAll('"', '""')}"`;
-    assert.deepEqual(fromCsv(`title\n${cell}\n`), [{ title }]);
+    assert.deepEqual(fromCsv(`${HEADER}\n,${cell}\n`), [{ title }]);
     assert.ok([title, cell].includes(toCsv([{ ...PLAIN, title }]).slice(HEADER.length + 5).split(',false,')[0]), title);
+  }
+});
+
+test('only in a file with just the columns that are written here a title stands for another one', () => {
+  const title = '"우유 \\ud83d"';
+  const cell = '"""우유 \\ud83d"""';
+  assert.deepEqual(fromCsv(`${HEADER}\n,${cell}\n`), [{ title: '우유 \ud83d' }]);
+  const names = HEADER.split(',');
+  for (const header of [['title'], ['id', 'title'], names.slice(0, -1), [...names, 'notes'], [...names].reverse(), names.map((name) => name.toUpperCase())]) {
+    const row = header.map((name) => (name.toLowerCase() === 'title' ? cell : ''));
+    assert.deepEqual(fromCsv(`${header}\n${row}\n`), [{ title }], String(header));
   }
 });
 
