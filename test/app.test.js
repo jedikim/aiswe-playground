@@ -19,7 +19,7 @@ const call = async (method, path, body) => {
 
 before(async () => {
   folder = await mkdtemp(join(tmpdir(), 'playground-'));
-  file = join(folder, 'items.json');
+  file = join(folder, 'items.db');
   await start();
 });
 after(async () => {

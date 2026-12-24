@@ -5,7 +5,7 @@
   "description": "A small to-do app that AI teams practise on",
   "license": "Apache-2.0",
   "type": "module",
-  "engines": { "node": ">=22" },
+  "engines": { "node": ">=22.13" },
   "scripts": {
     "start": "node src/main.js",
     "test": "node --test"
