@@ -48,6 +48,11 @@ test('the module that tells what is late is served', async () => {
   assert.match(await res.text(), /export function late/);
 });
 
+test('what is late has the color for what is wrong', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  assert.match(css, /\.late\b[^{}]*\{[^}]*(?<![\w-])color: var\(--wrong\)/);
+});
+
 test('an item is added, ticked and deleted', async () => {
   assert.deepEqual(await call('GET', '/api/items'), { status: 200, body: [] });
   const [item] = (await call('POST', '/api/items', { title: 'Milk' })).body;
