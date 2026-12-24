@@ -10,6 +10,10 @@ const at = (id) => document.getElementById(id);
 const form = at('add');
 /** The whole list, as the server last answered */
 let items = [];
+/** Whether there is such a list, from the server or from the device */
+let seen = false;
+/** Whether the server could not be reached the last time it was asked */
+let offline = false;
 /** The tags that the person picked to filter by, in lower case */
 let picked = [];
 /** The id of the item that shows its fields, or null */
@@ -34,18 +38,48 @@ try {
 
 /** The largest file that the server takes: 5 MB, in bytes */
 const LARGEST_FILE = 5 * 1024 * 1024;
+/** How long the server has for its answer, and how long the page waits before it asks again while offline, in milliseconds. Together they stay under the 10 seconds in which the page notices that the server is back */
+const LIMIT = 5000;
+const AGAIN = 3000;
 
-/** What the server answers. A file is sent as it is, anything else as JSON. When the server refuses, the error has its reason and its status */
+/** What the server answers. A file is sent as it is, anything else as JSON. When the server refuses, the error has its reason and its status. When it cannot be reached, the error is marked as `unreached`, and has a message only for a change: that the page is offline is said elsewhere */
 async function call(method, path, body) {
   const file = body instanceof File;
   const type = file && /\.csv$/i.test(body.name) ? 'text/csv' : 'application/json';
   const res = await fetch(path, {
     method,
+    // A large file can take longer
+    ...(file ? {} : { signal: AbortSignal.timeout(LIMIT) }),
     ...(body ? { headers: { 'content-type': type }, body: file ? body : JSON.stringify(body) } : {}),
-  });
-  const got = await res.json();
+  }).catch(() => null);
+  const got = await res?.json().catch(() => null);
+  // The app gives a reason with every refusal, and no status over 500. Anything else comes from something in between, such as a proxy
+  if (!got || (!res.ok && (!got.error || res.status > 500))) {
+    throw Object.assign(new Error(method === 'GET' ? '' : 'The server cannot be reached, so the change was not made.'), { unreached: true });
+  }
   if (!res.ok) throw Object.assign(new Error(got.error), { status: res.status });
   return got;
+}
+
+/** Takes over the list that the server answered with, and keeps it on the device for when the server cannot be reached */
+function keep(got) {
+  items = got;
+  seen = true;
+  const text = JSON.stringify(got);
+  try {
+    // An empty list is not written where there is none
+    if (text !== (localStorage.getItem('list') ?? '[]')) localStorage.setItem('list', text);
+  } catch {
+    // Then the page has no list, or an older one, when it is opened without the server
+  }
+}
+
+/** Switches these off while offline. They point to the sentence that says why, which is empty otherwise */
+function needing(...controls) {
+  for (const control of controls) {
+    control.disabled = offline;
+    control.setAttribute('aria-describedby', 'needs');
+  }
 }
 
 /** Shows the password field instead of everything else, or the other way round */
@@ -76,7 +110,8 @@ function refocus(from, old) {
   // The item itself when it is closed now, or else the next one, or else the one before
   const near = [...ids.slice(place), ...ids.slice(0, place).reverse()];
   const title = near.map((id) => partOf(id, 'title')).find(Boolean);
-  ((there ?? title)?.element ?? form.title).focus();
+  // What is switched off cannot have the focus
+  ((there?.element.disabled ? title : there ?? title)?.element ?? form.title).focus();
 }
 
 /** The tags of an item, each with a button that takes it off, and the field that puts on one more */
@@ -100,6 +135,7 @@ function tagsOf(item) {
       off.focus();
       run('PATCH', `/api/items/${item.id}`, { untag: tag });
     });
+    needing(off);
     part(item, `tag ${tag}`, off);
     one.append(text, off);
     all.append(one);
@@ -123,6 +159,7 @@ function tagsOf(item) {
     // After a press on the button the next tag can be typed, unless the person has gone somewhere else
     if (partOf(item.id, 'add tag')?.element === document.activeElement) next.focus();
   });
+  needing(field, button);
   part(item, 'new tag', field);
   part(item, 'add tag', button);
   add.append(field, button);
@@ -145,6 +182,7 @@ function repeatOf(item) {
     // A refusal leaves the row as it is, so the field has to go back to what is set
     if (!(await run('PATCH', `/api/items/${item.id}`, { repeat: field.value || null }))) field.value = item.repeat ?? '';
   });
+  needing(field);
   part(item, 'repeat', field);
   return field;
 }
@@ -204,6 +242,7 @@ function dueOf(item) {
     // In another window the person can still come back to finish the date: then the field is still the active one
     if (unsaved && item.id === opened && document.activeElement !== field) save(pressed());
   });
+  needing(field);
   part(item, 'due', field);
   return field;
 }
@@ -234,7 +273,10 @@ function row(item) {
   box.type = 'checkbox';
   box.checked = item.done;
   box.setAttribute('aria-label', `Done ${item.title}`);
-  box.addEventListener('change', () => run('PATCH', `/api/items/${item.id}`, { done: box.checked, today: today(new Date()) }));
+  box.addEventListener('change', async () => {
+    // As with the repeat: what was not made is not shown
+    if (!(await run('PATCH', `/api/items/${item.id}`, { done: box.checked, today: today(new Date()) }))) box.checked = item.done;
+  });
   title.type = 'button';
   title.className = 'title';
   title.textContent = item.title;
@@ -373,17 +415,56 @@ function tell(mine, problem) {
   at('problem').textContent = problem;
 }
 
+/** What asks for the list again while offline */
+let timer;
+
+/** Takes note of whether the server was reached, and answers whether that is new. While it is not, the page says so, has the list as last seen, switches off what needs the server, and asks for the list again and again */
+function reached(on) {
+  clearTimeout(timer);
+  if (!on) timer = setTimeout(() => run('GET'), AGAIN);
+  if (offline !== on) return false;
+  offline = !on;
+  if (offline) {
+    unfold(false);
+    try {
+      const kept = seen ? null : localStorage.getItem('list');
+      if (kept) {
+        items = JSON.parse(kept);
+        seen = true;
+      }
+    } catch {
+      // Then there is no list to show
+    }
+  }
+  at('offline').textContent = offline ? `You are offline: the server cannot be reached. ${seen ? 'This is the list as last seen.' : 'No items are stored on this device.'}` : '';
+  at('needs').textContent = offline ? 'Due dates, repeats, tags, the trash, downloads and adding from a file need the server.' : '';
+  needing(at('trash'), at('file'));
+  for (const link of at('export').children) {
+    // A link has no disabled
+    link.setAttribute('aria-disabled', String(offline));
+    link.setAttribute('aria-describedby', 'needs');
+  }
+  return true;
+}
+
 /** Shows what went wrong with a request, and asks for the password when the server wants it */
 function failed(mine, e) {
-  tell(mine, e.message);
+  if (e.message) tell(mine, e.message);
+  const news = reached(!e.unreached);
+  if (news) showAll();
   if (e.status === 401) {
     lock(true);
     at('password').focus();
+  } else if (news && !offline) {
+    // The server is back, but this answer did not bring the list
+    run('GET');
   }
 }
 
 /** How many changes the server has accepted */
 let changes = 0;
+/** The last request for the list that was answered with it */
+let read = 0;
 /** The last change, done when the server has answered it */
 let last = Promise.resolve();
 
@@ -394,30 +475,40 @@ function change(...request) {
   return answer;
 }
 
-/** Shows the list after a request that went well, and how much is left in it */
-function accepted(mine) {
+/** Shows the list, and how much is left in it */
+function showAll() {
   show();
   at('left').textContent = left(items);
   at('left').hidden = items.length === 0;
-  at('empty').hidden = items.length > 0;
-  tell(mine, '');
+  at('empty').hidden = !seen || items.length > 0;
 }
 
-/** Shows the list the server answered with, after `until` when that is given, or what went wrong. A list asked for before an accepted change is out of date, so nothing is done with it */
+/** Shows the list after a request that went well */
+function accepted() {
+  reached(true);
+  showAll();
+}
+
+/** Shows the list the server answered with, after `until` when that is given, or what went wrong. A list asked for before an accepted change, or before a list that is here already, is out of date, so nothing is done with it */
 async function run(method, path = '/api/items', body, until) {
   const mine = ++sent;
   const known = changes;
-  const outdated = () => method === 'GET' && changes !== known;
+  const outdated = () => method === 'GET' && (changes !== known || mine < read);
   try {
     const got = await (method === 'GET' ? call : change)(method, path, body);
     if (outdated()) return true;
-    if (method !== 'GET') changes++;
-    items = got;
+    if (method === 'GET') read = mine;
+    else changes++;
+    keep(got);
     if (until) await until;
-    accepted(mine);
+    accepted();
+    // The page also asks for the list by itself, and nobody may have read yet why a change was not made
+    if (method !== 'GET') tell(mine, '');
     return true;
   } catch (e) {
     if (outdated()) return true;
+    // Going offline makes new rows too
+    if (e.unreached) await until;
     failed(mine, e);
     return false;
   }
@@ -432,12 +523,14 @@ async function bring(file) {
     if (file.size > LARGEST_FILE) {
       // In its turn, or the counts of an import before it would come next to the reason
       await last;
-      throw new Error('Keep the file to 5 MB.');
+      // Nobody asked the server, so the page stays offline when it is
+      throw Object.assign(new Error('Keep the file to 5 MB.'), { unreached: offline });
     }
     const got = await change('POST', '/api/import', file);
     changes++;
-    items = got.items;
-    accepted(mine);
+    keep(got.items);
+    accepted();
+    tell(mine, '');
     at('imported').textContent = `Added ${got.added}, skipped ${got.skipped}.`;
   } catch (e) {
     // An import before this one can have been answered in the meantime
@@ -497,6 +590,7 @@ at('login').addEventListener('submit', async (e) => {
     return;
   }
   at('password').value = '';
+  tell(sent, '');
   lock(false);
   if (await run('GET')) form.title.focus();
 });
@@ -525,6 +619,9 @@ at('file').addEventListener('change', () => {
   const [file] = at('file').files;
   // Without one the person took the choice back
   if (file) bring(file);
+});
+at('export').addEventListener('click', (e) => {
+  if (offline) e.preventDefault();
 });
 at('theme').addEventListener('click', () => {
   chosen = other(current(chosen, device.matches));
@@ -574,6 +671,9 @@ document.addEventListener('keydown', (e) => {
 at('help').addEventListener('close', () => before?.focus());
 device.addEventListener('change', paint);
 window.addEventListener('resize', fit);
+// What the browser thinks of the network is only a reason to ask the server
+window.addEventListener('online', () => offline && run('GET'));
+window.addEventListener('offline', () => run('GET'));
 paint();
 run('GET');
 // Keeps the files of the page on the device. Browsers have this only on https:// and localhost

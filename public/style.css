@@ -77,6 +77,26 @@ button {
   margin: 0.5rem 0;
   color: var(--wrong);
 }
+/* In the flow of the page, and as wide as it. With a network both are empty and take no room */
+#offline:not(:empty) {
+  margin: 0;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--quiet);
+  border-radius: 6px;
+}
+#needs:not(:empty) {
+  margin: 0.5rem 0 1rem;
+  color: var(--quiet);
+}
+#offline:empty,
+#needs:empty {
+  margin: 0;
+}
+:disabled,
+[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
 ul {
   margin: 0;
   padding: 0;

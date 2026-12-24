@@ -138,6 +138,18 @@ test('the links that download the list and the field for a file, with its label,
   assert.match(after, /<label for="file">[^<]+<\/label>\s*<div class="row">\s*<input id="file" type="file" accept="\.json,\.csv" \/>\s*<\/div>\s*<p id="imported" role="status"><\/p>\s*$/);
 });
 
+test('the offline notice is a status next to what went wrong, wraps in the page and covers nothing, and what is switched off looks so', async () => {
+  assert.match(await (await fetch(home)).text(), /<p id="problem" role="alert"><\/p>\s*<div id="list">\s*<p id="offline" role="status"><\/p>\s*<p id="needs"><\/p>/);
+  const css = await (await fetch(`${home}/style.css`)).text();
+  for (const name of ['offline', 'needs']) {
+    const rules = [...css.matchAll(new RegExp(`#${name}\\b[^{}]*\\{([^}]*)\\}`, 'g'))].map(([, rule]) => rule).join('');
+    assert.notEqual(rules, '', name);
+    // As wide as the page, as high as its text, and in its own place
+    assert.doesNotMatch(rules, /(?<![\w-])(position|inset|top|left|right|bottom|float|transform|(min-|max-)?(width|height)|white-space|overflow|display|flex)\s*:|[: ]-[\d.]/, name);
+  }
+  assert.match(css, /\n:disabled,\n\[aria-disabled='true'\] \{/);
+});
+
 test('the buttons that switch the text size and the theme are next to the heading, and the module of the theme is served', async () => {
   assert.match(await (await fetch(home)).text(), /<header>\s*<h1>To-do<\/h1>\s*<div class="switches">\s*<button id="text" type="button"><\/button>\s*<button id="theme" type="button"><\/button>\s*<\/div>\s*<\/header>/);
   const css = await (await fetch(`${home}/style.css`)).text();

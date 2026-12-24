@@ -65,7 +65,9 @@ const elements = () => ({
   login: Object.assign(element(), { hidden: true }),
   password: Object.assign(element(), { tagName: 'INPUT', type: 'password', value: '' }),
   add: Object.assign(element(), { title: Object.assign(element(), { tagName: 'INPUT', type: 'text', value: '' }) }),
-  problem: element(),
+  problem: Object.assign(element(), { textContent: '' }),
+  offline: Object.assign(element(), { textContent: '' }),
+  needs: Object.assign(element(), { textContent: '' }),
   list: element(),
   search: Object.assign(element(), { tagName: 'INPUT', type: 'search', value: '' }),
   tags: element(),
@@ -77,7 +79,8 @@ const elements = () => ({
   bin: Object.assign(element(), { hidden: true }),
   deleted: element(),
   none: Object.assign(element(), { hidden: true }),
-  file: Object.assign(element(), { tagName: 'INPUT', type: 'file', value: '', files: [] }),
+  export: Object.assign(element(), { children: [element(), element()] }),
+  file:Object.assign(element(), { tagName: 'INPUT', type: 'file', value: '', files: [] }),
   imported: Object.assign(element(), { textContent: '' }),
   theme: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
   text: element(),
@@ -2109,4 +2112,386 @@ test('the help panel is a dialog with a name that says what the four keys do', a
   const keys = [...panel.matchAll(/<dt><kbd>([^<]+)<\/kbd><\/dt>\s*<dd>[^<]+<\/dd>/g)].map(([, key]) => key);
   assert.deepEqual(keys, ['/', 'n', '?', 'Esc']);
   assert.match(panel, /<form method="dialog">\s*<button type="submit">Close<\/button>/);
+});
+
+/** What comes instead of an answer of the server when it cannot be reached */
+const gone = async () => {
+  throw new TypeError('Failed to fetch');
+};
+/** Without an answer only the time limit ends the request */
+const silent = (path, { signal }) => new Promise((done, fail) => signal?.addEventListener('abort', () => fail(signal.reason)));
+const UNREACHED = {
+  gone,
+  silent,
+  'a page of a proxy': async () => ({ ok: true, status: 200, json: async () => JSON.parse('<p>Log in</p>') }),
+  'an error of a proxy': json(502, { error: 'Bad gateway' }),
+  'an error without a reason': json(404, { message: 'no route' }),
+};
+const NOTICE = 'You are offline: the server cannot be reached. This is the list as last seen.';
+const NOT_MADE = 'The server cannot be reached, so the change was not made.';
+
+/** Stops the clock, also for the time limits of requests, and gives what lets time go by */
+function stopped(t) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(AbortSignal, 'timeout', (ms) => {
+    const limit = new AbortController();
+    setTimeout(() => limit.abort(new Error('signal timed out')), ms);
+    return limit.signal;
+  });
+  return async (ms) => {
+    for (let passed = 0; passed < ms; passed += 100) {
+      t.mock.timers.tick(100);
+      await settled();
+    }
+  };
+}
+
+/** Lets something else answer the page than its server, until it is given nothing */
+function network(t) {
+  const server = globalThis.fetch;
+  const asked = [];
+  let other;
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    asked.push(`${options.method} ${path}`);
+    return (other ?? server)(path, options);
+  });
+  return { asked, is: (answer) => (other = answer) };
+}
+
+let starts = 0;
+/** Opens the page on a device that has this stored, with this answer to every request */
+async function startWith(t, stored, answer) {
+  const byId = elements();
+  t.mock.method(globalThis, 'fetch', answer);
+  browser(stored);
+  globalThis.document = page(byId);
+  t.after(() => delete globalThis.document);
+  await import(`../public/page.js?start${++starts}`);
+  await settled();
+  return byId;
+}
+const kept = () => JSON.parse(localStorage.getItem('list'));
+const names = (byId) => byId.items.children.map((li) => title(li).textContent);
+
+test('after every answer with the list the whole list is on the device, whatever is searched for', async (t) => {
+  const page = await withTags(t, item('Milk'), item('Report', ['work']));
+  const holds = (...titles) => assert.deepEqual(kept().map((i) => i.title), titles);
+  holds('Milk', 'Report');
+  page.type('milk');
+  page.byId.add.title.value = 'Bread';
+  page.byId.add.on.submit({ preventDefault() {} });
+  await settled();
+  holds('Milk', 'Report', 'Bread');
+  await pick(due(page.open('Milk')), '9999-01-01');
+  assert.equal(kept()[0].due, '9999-01-01');
+  await click(removal(page.open('Milk')));
+  holds('Report', 'Bread');
+
+  const net = network(t);
+  net.is(json(200, { items: [MILK, TEA], added: 1, skipped: 0 }));
+  page.byId.file.files = [new File(['[]'], 'todo.json')];
+  page.byId.file.on.change();
+  await settled();
+  assert.deepEqual(kept(), [MILK, TEA]);
+
+  net.is(json(200, []));
+  page.type('');
+  await click(removal(page.open('Milk')));
+  assert.deepEqual(kept(), []);
+});
+
+test('when the server cannot be reached the page starts with the list as last seen, and search, tags and sorting work on it', async (t) => {
+  stopped(t);
+  const list = [item('Milk'), item('Report', ['work'], '9999-02-01'), { ...item('Tea', ['work'], '9999-01-01'), done: true }];
+  const byId = await startWith(t, { list: JSON.stringify(list) }, gone);
+  assert.deepEqual(names(byId), ['Milk', 'Report', 'Tea']);
+  assert.deepEqual([byId.left.textContent, byId.left.hidden, byId.empty.hidden], ['2 items left', false, true]);
+  assert.deepEqual([byId.offline.textContent, byId.problem.textContent], [NOTICE, '']);
+
+  byId.tags.children[0].on.click();
+  assert.deepEqual(names(byId), ['Report', 'Tea']);
+  byId.sorted.checked = true;
+  byId.sorted.on.change();
+  assert.deepEqual(names(byId), ['Tea', 'Report']);
+  byId.search.value = 'rep';
+  byId.search.on.input();
+  assert.deepEqual(names(byId), ['Report']);
+});
+
+test('without a stored list the page starts offline without claiming that there is nothing to do', async (t) => {
+  stopped(t);
+  const blocked = new Proxy({}, { get: () => { throw new Error('blocked'); }, set: () => { throw new Error('blocked'); } });
+  for (const stored of [{}, { list: '[{' }, blocked]) {
+    const byId = await startWith(t, stored, gone);
+    assert.deepEqual(names(byId), []);
+    assert.deepEqual([byId.left.hidden, byId.empty.hidden, byId.problem.textContent], [true, true, '']);
+    assert.equal(byId.offline.textContent, 'You are offline: the server cannot be reached. No items are stored on this device.');
+  }
+});
+
+test('a browser that blocks storage shows the list and its changes without an error', async (t) => {
+  const blocked = new Proxy({}, { get: () => { throw new Error('blocked'); }, set: () => { throw new Error('blocked'); } });
+  let list = [MILK];
+  const byId = await startWith(t, blocked, async () => json(200, list)());
+  assert.deepEqual([names(byId), byId.problem.textContent, byId.offline.textContent], [['Milk'], '', '']);
+  list = [MILK, TEA];
+  byId.add.on.submit({ preventDefault() {} });
+  await settled();
+  assert.deepEqual([names(byId), byId.problem.textContent, byId.offline.textContent], [['Milk', 'Tea'], '', '']);
+});
+
+for (const [kind, answer] of Object.entries(UNREACHED)) {
+  test(`the page goes offline when it is not the app that answers, and is back within 10 seconds after the server is: ${kind}`, async (t) => {
+    const pass = stopped(t);
+    const page = await withTags(t, item('Milk'));
+    const net = network(t);
+    net.is(answer);
+    page.byId.add.title.value = 'Bread';
+    page.byId.add.on.submit({ preventDefault() {} });
+    await settled();
+    await pass(5000);
+    assert.equal(page.byId.offline.textContent, NOTICE);
+    assert.equal(page.byId.problem.textContent, NOT_MADE);
+    assert.equal(page.byId.add.title.value, 'Bread');
+    assert.deepEqual(page.titles(), ['Milk']);
+
+    // It stays offline, and asks again and again
+    net.asked.length = 0;
+    await pass(30_000);
+    assert.equal(page.byId.offline.textContent, NOTICE);
+    assert.ok(net.asked.length >= 3 && net.asked.every((one) => one === 'GET /api/items'), net.asked.join());
+
+    // The longest wait: the server is back right after the page has asked
+    const before = net.asked.length;
+    while (net.asked.length === before) await pass(100);
+    net.is(json(200, [MILK, TEA]));
+    await pass(9900);
+    assert.equal(page.byId.offline.textContent, '');
+    assert.deepEqual(page.titles(), ['Milk', 'Tea']);
+    assert.deepEqual(kept(), [MILK, TEA]);
+    // Nobody has to have read it in this short time
+    assert.equal(page.byId.problem.textContent, NOT_MADE);
+
+    net.asked.length = 0;
+    await pass(30_000);
+    assert.deepEqual(net.asked, []);
+  });
+}
+
+test('an error of the app is a refusal, and the page does not go offline', async (t) => {
+  const page = await withTags(t, item('Milk'));
+  const net = network(t);
+  for (const status of [400, 404, 413, 500]) {
+    net.is(json(status, { error: `Reason ${status}.` }));
+    page.byId.add.on.submit({ preventDefault() {} });
+    await settled();
+    assert.deepEqual([page.byId.problem.textContent, page.byId.offline.textContent], [`Reason ${status}.`, ''], String(status));
+    assert.equal(due(page.open('Milk')).disabled, false);
+  }
+});
+
+test('what the browser says about the network only makes the page ask the server', async (t) => {
+  stopped(t);
+  const page = await withTags(t, item('Milk'));
+  const net = network(t);
+  window.on.offline();
+  await settled();
+  assert.deepEqual([net.asked, page.byId.offline.textContent], [['GET /api/items'], '']);
+
+  net.is(gone);
+  window.on.offline();
+  await settled();
+  assert.equal(page.byId.offline.textContent, NOTICE);
+  window.on.online();
+  await settled();
+  assert.equal(page.byId.offline.textContent, NOTICE);
+  // At once, without the clock
+  net.is();
+  window.on.online();
+  await settled();
+  assert.equal(page.byId.offline.textContent, '');
+});
+
+test('a request for the list that ends after a later one was answered does not put the page offline again', async (t) => {
+  const pass = stopped(t);
+  const page = await withTags(t, item('Milk'));
+  const net = network(t);
+  net.is(gone);
+  window.on.offline();
+  await settled();
+  net.is(silent);
+  await pass(3000);
+  net.is();
+  window.on.online();
+  await settled();
+  assert.equal(page.byId.offline.textContent, '');
+  for (let n = 0; n < 60; n++) {
+    await pass(100);
+    assert.equal(page.byId.offline.textContent, '');
+  }
+});
+
+test('offline, what needs the server is switched off and points to the text that says why, until the server is back', async (t) => {
+  const pass = stopped(t);
+  const page = await withTags(t, item('Milk'), item('Report', ['work', 'home'], '9999-01-01'));
+  const { byId } = page;
+  const net = network(t);
+  net.is(json(200, [inTrash(BREAD)]));
+  await click(byId.trash);
+  assert.equal(byId.bin.hidden, false);
+  page.open('Report');
+  const off = () => {
+    const li = page.li('Report');
+    return [due(li), repeat(li), page.off('Report', 'work'), page.off('Report', 'home'), ...page.form('Report').children, byId.trash, byId.file];
+  };
+  /** Whether a click on a link is stopped */
+  const stops = () => {
+    let count = 0;
+    byId.export.on.click({ preventDefault: () => count++ });
+    return count === 1;
+  };
+  assert.deepEqual([off().some((e) => e.disabled), stops(), byId.needs.textContent], [false, false, '']);
+
+  net.is(gone);
+  window.on.offline();
+  await settled();
+  assert.equal(byId.needs.textContent, 'Due dates, repeats, tags, the trash, downloads and adding from a file need the server.');
+  for (const e of off()) assert.deepEqual([e.disabled, e.attributes['aria-describedby']], [true, 'needs']);
+  assert.equal(byId.export.children.length, 2);
+  for (const { attributes } of byId.export.children) assert.deepEqual([attributes['aria-disabled'], attributes['aria-describedby']], ['true', 'needs']);
+  assert.equal(stops(), true);
+  assert.deepEqual([byId.bin.hidden, byId.trash.attributes['aria-expanded'], byId.deleted.children.length], [true, 'false', 0]);
+  // The next one that is opened too
+  assert.equal(due(page.open('Milk')).disabled, true);
+  for (const e of [box(page.li('Milk')), title(page.li('Milk')), removal(page.li('Milk')), byId.search, byId.sorted]) assert.ok(!e.disabled);
+
+  net.is();
+  await pass(10_000);
+  page.open('Report');
+  assert.deepEqual([off().some((e) => e.disabled), stops(), byId.needs.textContent], [false, false, '']);
+  for (const { attributes } of byId.export.children) assert.equal(attributes['aria-disabled'], 'false');
+  await pick(due(page.li('Report')), '9999-01-02');
+  assert.equal(due(page.li('Report')).value, '9999-01-02');
+});
+
+for (const [name, act] of Object.entries({
+  'due date': (page) => pick(due(page.li('Report')), '9999-12-31'),
+  repeat: (page) => pick(repeat(page.li('Report')), 'daily'),
+  'new tag': (page) => page.put('Report', 'home'),
+  'tag taken off': (page) => click(page.off('Report', 'work')),
+  tick(page) {
+    box(page.li('Report')).checked = true;
+    return box(page.li('Report')).on.change();
+  },
+  delete: (page) => click(removal(page.li('Report'))),
+})) {
+  test(`a change that does not reach the server is not shown as made: ${name}`, async (t) => {
+    stopped(t);
+    const page = await withTags(t, { ...item('Report', ['work'], '9999-01-01'), repeat: 'weekly' });
+    page.open('Report');
+    const net = network(t);
+    net.is(gone);
+    // The second time the page is offline already
+    for (const time of name === 'tick' || name === 'delete' ? [1, 2] : [1]) {
+      page.byId.problem.textContent = '';
+      await act(page);
+      await settled();
+      const li = page.li('Report');
+      assert.deepEqual([page.byId.offline.textContent, page.byId.problem.textContent], [NOTICE, NOT_MADE], String(time));
+      assert.deepEqual([box(li).checked, due(li).value, repeat(li).value, page.tags('Report')], [false, '9999-01-01', 'weekly', ['work']], String(time));
+    }
+  });
+}
+
+test('the focus goes to the title when the field that has it is switched off', async (t) => {
+  stopped(t);
+  const page = await withTags(t, item('Milk'), item('Report', ['work']));
+  const net = network(t);
+  net.is(gone);
+  due(page.open('Report')).focus();
+  await pick(due(page.li('Report')), '9999-01-01');
+  focused(title(page.li('Report')));
+});
+
+test('going offline does not take away the button that is being pressed', async (t) => {
+  const pass = stopped(t);
+  const page = await withTags(t, item('Milk'), DATED);
+  const net = network(t);
+  net.is(gone);
+  const button = removal(page.open('Report'));
+  await typeAndPress(page, 'Report', '2026-12-05', () => button);
+  assert.equal(removal(page.li('Report')) === button, true);
+  document.on.pointerup({ target: button });
+  button.on.click();
+  await pass(100);
+  assert.deepEqual(net.asked, ['PATCH /api/items/Report', 'DELETE /api/items/Report']);
+  assert.equal(due(page.li('Report')).value, '2026-12-01');
+  assert.equal(page.byId.offline.textContent, NOTICE);
+});
+
+test('a refusal while offline shows that the server is back, keeps its reason and brings the list', async (t) => {
+  stopped(t);
+  const { byId, titles } = await withTags(t, item('Milk'));
+  const net = network(t);
+  net.is(gone);
+  window.on.offline();
+  await settled();
+  net.is(async (path, { method }) => (method === 'GET' ? json(200, [MILK, TEA]) : json(400, { error: 'Write something first.' }))());
+  byId.add.on.submit({ preventDefault() {} });
+  await settled();
+  assert.deepEqual([byId.offline.textContent, byId.problem.textContent], ['', 'Write something first.']);
+  assert.deepEqual(titles(), ['Milk', 'Tea']);
+});
+
+test('when the server is back and wants the password the list is hidden, and stays on the device', async (t) => {
+  const pass = stopped(t);
+  const stored = { list: JSON.stringify([MILK]) };
+  let answer = gone;
+  const byId = await startWith(t, stored, async (...request) => answer(...request));
+  assert.deepEqual(names(byId), ['Milk']);
+  answer = refused;
+  await pass(10_000);
+  assert.deepEqual([byId.login.hidden, byId.add.hidden, byId.list.hidden], [false, true, true]);
+  assert.equal(byId.problem.textContent, 'Enter the password first.');
+  assert.deepEqual(kept(), [MILK]);
+
+  // The password is taken, but then the list does not come
+  answer = async (path) => (path === '/api/login' ? json(200, {}) : gone)();
+  byId.login.on.submit({ preventDefault() {} });
+  await settled();
+  assert.equal(byId.list.hidden, false);
+  assert.deepEqual([names(byId), byId.offline.textContent, byId.problem.textContent], [['Milk'], NOTICE, '']);
+});
+
+test('the trash that cannot be reached closes, and the page is offline without a second message', async (t) => {
+  const pass = stopped(t);
+  const { byId } = await withTags(t, item('Milk'));
+  network(t).is(silent);
+  await click(byId.trash);
+  assert.equal(byId.bin.hidden, false);
+  await pass(5000);
+  assert.deepEqual([byId.bin.hidden, byId.trash.disabled, byId.offline.textContent, byId.problem.textContent], [true, true, NOTICE, '']);
+});
+
+test('a file has no time limit, and one that is too large does not say anything about the server', async (t) => {
+  const pass = stopped(t);
+  const { byId } = await withTags(t, item('Milk'));
+  const net = network(t);
+  const bring = async (file) => {
+    byId.file.files = [file];
+    byId.file.on.change();
+    await settled();
+  };
+  const slow = Promise.withResolvers();
+  net.is((path, { signal }) => (signal ? silent(path, { signal }) : slow.promise));
+  await bring(new File(['[]'], 'todo.json'));
+  await pass(60_000);
+  assert.equal(byId.offline.textContent, '');
+
+  await bring(new File([new Uint8Array(5 * 1024 * 1024 + 1)], 'more.csv'));
+  net.is(gone);
+  slow.reject(new TypeError('Failed to fetch'));
+  await settled();
+  assert.deepEqual([byId.offline.textContent, byId.problem.textContent, byId.imported.textContent], [NOTICE, 'Keep the file to 5 MB.', '']);
+  assert.deepEqual(net.asked, ['POST /api/import']);
 });
