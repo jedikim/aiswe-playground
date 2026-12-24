@@ -66,13 +66,14 @@ ul {
 }
 li {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.75rem;
   border-top: 1px solid var(--line);
 }
 li label {
   display: flex;
-  flex: 1;
+  flex: 1 1 10rem;
   gap: 0.75rem;
   min-width: 0;
   padding: 0.75rem 0;
@@ -81,11 +82,16 @@ li label {
 li span {
   overflow-wrap: anywhere;
 }
-li input {
+li [type='checkbox'] {
   flex: none;
   width: 1.15rem;
   margin: 0.2rem 0 0;
   accent-color: var(--leaf);
+}
+li [type='date'] {
+  flex: none;
+  padding: 0.35rem 0.6rem;
+  border-color: var(--line);
 }
 li button {
   padding: 0.35rem 0.6rem;
@@ -96,7 +102,11 @@ li button {
   color: var(--quiet);
   text-decoration: line-through;
 }
+.late label {
+  color: var(--wrong);
+}
 #left,
+#sort,
 #empty {
   color: var(--quiet);
 }
