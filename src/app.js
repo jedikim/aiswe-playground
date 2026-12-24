@@ -103,6 +103,13 @@ export function createApp({ file, password }) {
   const gate = password ? createGate(password) : null;
   /** In memory only, the oldest first: for each token of POST /api/bulk the record that undoes it */
   const undos = new Map();
+  let last = Promise.resolve();
+  /** Does this work after all that was given before it, also when that failed. Else a request could find a record in `undos` that the one before it has used, but not taken out yet */
+  const inTurn = (work) => {
+    const result = last.then(work);
+    last = result.catch(() => {});
+    return result;
+  };
   /** Applies a rule after dropping what was in the trash too long. Resolves to everything that is kept, with the trash */
   const update = (rule) =>
     store.update((items) => {
@@ -141,32 +148,36 @@ export function createApp({ file, password }) {
       if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) throw new ListError(400, 'Send a list of ids.');
       // The rule only knows what to do with text: ['trash'] would pass for 'trash' there
       if (typeof input.action !== 'string') throw new ListError(400, 'Pick done, due, tag or trash.');
-      let skipped, record;
-      const all = await update((items, now) => {
-        const after = changeAll(items, ids, input, { newId: randomUUID, now });
-        ({ skipped, record } = after);
-        return after.items;
+      return inTurn(async () => {
+        let skipped, record;
+        const all = await update((items, now) => {
+          const after = changeAll(items, ids, input, { newId: randomUUID, now });
+          ({ skipped, record } = after);
+          return after.items;
+        });
+        let undo;
+        if (record.changed.length) {
+          undo = randomBytes(32).toString('base64url');
+          undos.set(undo, record);
+          if (undos.size > MOST_UNDOS) undos.delete(undos.keys().next().value);
+        }
+        return { items: listed(all), changed: new Set(ids).size - skipped, skipped, undo };
       });
-      let undo;
-      if (record.changed.length) {
-        undo = randomBytes(32).toString('base64url');
-        undos.set(undo, record);
-        if (undos.size > MOST_UNDOS) undos.delete(undos.keys().next().value);
-      }
-      return { items: listed(all), changed: new Set(ids).size - skipped, skipped, undo };
     }
     if (path === '/api/bulk/undo' && req.method === 'POST') {
       const { undo } = await sent(req);
-      const record = undos.get(undo);
-      if (!record) throw new ListError(404, 'That can no longer be undone.');
-      let undone, kept;
-      const all = await update((items) => {
-        const after = undoAll(items, record);
-        ({ undone, kept } = after);
-        return after.items;
+      return inTurn(async () => {
+        const record = undos.get(undo);
+        if (!record) throw new ListError(404, 'That can no longer be undone.');
+        let undone, kept;
+        const all = await update((items) => {
+          const after = undoAll(items, record);
+          ({ undone, kept } = after);
+          return after.items;
+        });
+        undos.delete(undo);
+        return { items: listed(all), undone, kept };
       });
-      undos.delete(undo);
-      return { items: listed(all), undone, kept };
     }
     throw new ListError(404, 'Nothing here.');
   };

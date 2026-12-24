@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import http from 'node:http';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -991,6 +992,45 @@ test('the last 20 changes of many items can be undone and none before them', asy
   // Still there, but the date was changed since
   assert.deepEqual(await app.good('POST', '/api/bulk/undo', { undo: undos[1] }), { items, undone: 0, kept: 1 });
   assert.deepEqual(await app.good('POST', '/api/bulk/undo', { undo: undos[20] }), { items: [{ ...items[0], due: '2026-01-20' }], undone: 1, kept: 0 });
+});
+
+/** Sends these POST requests over one connection, all of them before the first answer. fetch does not do that */
+async function atOnce({ server }, ...requests) {
+  // Node.js mostly works on one request until it is done before it reads the next one from the same connection. When somebody listens to the data it reads all of them first
+  server.once('connection', (socket) => socket.on('data', () => {}));
+  const socket = net.connect(server.address().port, '127.0.0.1');
+  const texts = requests.map(([path, body], n) => {
+    const text = JSON.stringify(body);
+    const last = n === requests.length - 1;
+    return `POST ${path} HTTP/1.1\r\nhost: 127.0.0.1\r\n${last ? 'connection: close\r\n' : ''}content-length: ${Buffer.byteLength(text)}\r\n\r\n${text}`;
+  });
+  socket.write(texts.join(''));
+  const parts = [];
+  for await (const part of socket) parts.push(part);
+  const answers = Buffer.concat(parts).toString().split(/^(?=HTTP\/1\.1 )/m);
+  return answers.map((text) => ({ status: Number(text.split(' ')[1]), error: /"error":"([^"]*)"/.exec(text)?.[1] }));
+}
+
+const GOOD = { status: 200, error: undefined };
+const REFUSED = { status: 404, error: UNDOABLE.body.error };
+
+test('a change is undone only once also when the next requests are there before the answer', async (t) => {
+  const app = await fresh(t);
+  const [milk] = await app.good('POST', '/api/items', { title: 'Milk' });
+  const done = { ids: [milk.id], action: 'done' };
+  const { undo } = await bulk(app, done);
+  assert.deepEqual(await atOnce(app, ['/api/bulk/undo', { undo }], ['/api/bulk', done], ['/api/bulk/undo', { undo }]), [GOOD, GOOD, REFUSED]);
+  assert.deepEqual(await app.list(), [{ ...milk, done: true }]);
+});
+
+test('the change before the last 20 cannot be undone also when that is sent before the answer to the last one', async (t) => {
+  const app = await fresh(t);
+  const { items: [milk, bread] } = await app.good('POST', '/api/import', [{ title: 'Milk' }, { title: 'Bread' }]);
+  const { undo } = await bulk(app, { ids: [milk.id], action: 'done' });
+  const due = (n) => ({ ids: [bread.id], action: 'due', due: `2026-01-${n}` });
+  for (let n = 11; n < 30; n++) await bulk(app, due(n));
+  assert.deepEqual(await atOnce(app, ['/api/bulk', due(30)], ['/api/bulk/undo', { undo }]), [GOOD, REFUSED]);
+  assert.deepEqual(await app.list(), [{ ...milk, done: true }, { ...bread, due: '2026-01-30' }]);
 });
 
 const RIGHT = 'made-up horse';
