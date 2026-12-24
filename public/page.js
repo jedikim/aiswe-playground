@@ -10,8 +10,11 @@ let items = [];
 const device = matchMedia('(prefers-color-scheme: dark)');
 /** 'light' or 'dark', or null as long as the person has not chosen */
 let chosen = null;
+/** Whether the person switched large text on */
+let large = false;
 try {
   chosen = localStorage.getItem('theme');
+  large = localStorage.getItem('text') === 'large';
 } catch {
   // A browser that blocks storage still shows the list
 }
@@ -80,10 +83,12 @@ async function run(...request) {
   }
 }
 
-/** Puts the chosen theme on the page, or leaves it to the device. The button says what a press switches to */
+/** Puts the chosen theme on the page, or leaves it to the device, and the text size. Each button says what a press switches to */
 function paint() {
   document.documentElement.style.colorScheme = chosen ?? '';
   at('theme').textContent = other(current(chosen, device.matches)) === 'dark' ? 'Dark mode' : 'Light mode';
+  document.documentElement.dataset.text = large ? 'large' : 'normal';
+  at('text').textContent = large ? 'Normal text' : 'Large text';
 }
 
 form.addEventListener('submit', async (e) => {
@@ -98,6 +103,15 @@ at('theme').addEventListener('click', () => {
   paint();
   try {
     localStorage.setItem('theme', chosen);
+  } catch {
+    // Then the choice lasts until the page is closed
+  }
+});
+at('text').addEventListener('click', () => {
+  large = !large;
+  paint();
+  try {
+    localStorage.setItem('text', large ? 'large' : 'normal');
   } catch {
     // Then the choice lasts until the page is closed
   }

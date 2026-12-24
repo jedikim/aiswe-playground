@@ -67,12 +67,19 @@ test('the search field has a label and comes after the form and before the list,
   assert.match(await res.text(), /export function search/);
 });
 
-test('the button that switches the theme is next to the heading, and its module is served', async () => {
-  assert.match(await (await fetch(home)).text(), /<header>\s*<h1>To-do<\/h1>\s*<button id="theme" type="button"><\/button>\s*<\/header>/);
+test('the buttons that switch the text size and the theme are next to the heading, and the module of the theme is served', async () => {
+  assert.match(await (await fetch(home)).text(), /<header>\s*<h1>To-do<\/h1>\s*<button id="text" type="button"><\/button>\s*<button id="theme" type="button"><\/button>\s*<\/header>/);
   const res = await fetch(`${home}/theme.js`);
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /text\/javascript/);
   assert.match(await res.text(), /export function current/);
+});
+
+test('large text makes the root larger, and the text of the page follows the root', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  assert.match(css, /:root\[data-text='large'\] \{\s*font-size: 125%;/);
+  assert.match(css, /\nbody \{[^}]*(?<![\w-])font: 1\.0625rem\/1\.5 /);
+  assert.doesNotMatch(css, /(?<![\w-])font(-size)?:[^;]*\dpx/);
 });
 
 test('an item is added, ticked and deleted', async () => {
