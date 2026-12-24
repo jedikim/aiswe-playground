@@ -243,6 +243,82 @@ test('?tag= finds items that have all of the tags, also with ?q=, and only when 
   assert.deepEqual(titles(await call('DELETE', path)), all);
 });
 
+test('an item is made to repeat and no longer, and that is kept after a restart', async (t) => {
+  const [milk, bread] = await listed(t, 'Milk', 'Bread');
+  const path = `/api/items/${milk.id}`;
+  const list = (more) => ({ status: 200, body: [{ ...milk, ...more }, bread] });
+  assert.deepEqual(await call('PATCH', path, { repeat: 'daily' }), { status: 400, body: { error: 'Set a due date first.' } });
+  assert.deepEqual(await call('GET', '/api/items'), list({}));
+  const due = '2026-01-31';
+  await call('PATCH', path, { due });
+  for (const repeat of ['daily', 'weekly']) assert.deepEqual(await call('PATCH', path, { repeat }), list({ due, repeat }));
+  const monthly = list({ due, repeat: 'monthly', repeatDay: 31 });
+  assert.deepEqual(await call('PATCH', path, { repeat: 'monthly' }), monthly);
+  for (const body of [{ repeat: 'yearly' }, { repeat: 7 }, { repeat: 'daily', due: null }]) assert.equal((await call('PATCH', path, { title: 'Eggs', ...body })).status, 400);
+  server.close();
+  await start();
+  assert.deepEqual(await call('GET', '/api/items'), monthly);
+  assert.deepEqual(await call('PATCH', path, { repeat: null }), list({ due }));
+  await call('PATCH', path, { repeat: 'monthly' });
+  assert.deepEqual(await call('PATCH', path, { due: null }), list({}));
+  assert.deepEqual(await call('GET', '/api/items'), list({}));
+});
+
+/** The list with one item in it that repeats, and what takes everything out again */
+async function repeats(t, due, repeat) {
+  const [{ id }] = await listed(t, 'Rent');
+  t.after(async () => {
+    for (const i of (await call('GET', '/api/items')).body) await call('DELETE', `/api/items/${i.id}`);
+  });
+  await call('PATCH', `/api/items/${id}`, { tag: 'home' });
+  const [item] = (await call('PATCH', `/api/items/${id}`, { due, repeat })).body;
+  return { item, path: `/api/items/${id}` };
+}
+
+test('finishing an item that repeats adds one next one, also when it is finished again after a restart', async (t) => {
+  const { item, path } = await repeats(t, '2026-01-31', 'monthly');
+  const from = new Date().toISOString();
+  const { status, body } = await call('PATCH', path, { done: true, today: '2026-01-31' });
+  assert.equal(status, 200);
+  const { id, created } = body[1];
+  assert.deepEqual(body, [
+    { ...item, done: true, repeated: true },
+    { ...item, id, created, due: '2026-02-28' },
+  ]);
+  assert.match(id, /^[\w-]{36}$/);
+  assert.notEqual(id, item.id);
+  assert.ok(created >= from && created <= new Date().toISOString());
+
+  assert.equal((await call('PATCH', path, { done: false })).body.length, 2);
+  assert.deepEqual((await call('PATCH', path, { done: true, today: '2026-01-31' })).body, body);
+  await call('PATCH', path, { done: false });
+  server.close();
+  await start();
+  assert.deepEqual((await call('PATCH', path, { done: true, today: '2026-01-31' })).body, body);
+  assert.deepEqual((await call('GET', '/api/items')).body, body);
+});
+
+test('an item finished many times at the same moment has one next one', async (t) => {
+  const { path } = await repeats(t, '2026-01-31', 'daily');
+  const answers = await Promise.all(Array.from({ length: 10 }, () => call('PATCH', path, { done: true, today: '2026-02-03' })));
+  for (const { status, body } of answers) assert.deepEqual([status, body.map((i) => i.due)], [200, ['2026-01-31', '2026-02-04']]);
+  assert.equal((await call('GET', '/api/items')).body.length, 2);
+});
+
+test('an item that repeats is not finished without today, and nothing changes', async (t) => {
+  const { item, path } = await repeats(t, '2026-01-31', 'daily');
+  for (const today of [undefined, null, '2026-02-30', 'today']) {
+    assert.deepEqual(await call('PATCH', path, { title: 'Gas', done: true, today }), { status: 400, body: { error: 'Pick a real date.' } });
+    assert.deepEqual((await call('GET', '/api/items')).body, [item]);
+  }
+});
+
+test('deleting an item that repeats adds nothing', async (t) => {
+  const { path } = await repeats(t, '2026-01-31', 'daily');
+  assert.deepEqual(await call('DELETE', path), { status: 200, body: [] });
+  assert.deepEqual(await call('GET', '/api/items'), { status: 200, body: [] });
+});
+
 const RIGHT = 'made-up horse';
 
 /** An app of its own that asks for a password */
@@ -390,4 +466,15 @@ test('with a password no tag is put on or taken off without the cookie', async (
   assert.equal((await ask('PATCH', path, { cookie, body: { tag: 'work' } })).status, 200);
   for (const body of [{ tag: 'home' }, { untag: 'work' }]) assert.equal((await ask('PATCH', path, { body })).status, 401);
   assert.deepEqual(JSON.parse((await ask('GET', '/api/items', { cookie })).text), [{ ...item, tags: ['work'] }]);
+});
+
+test('with a password no item is made to repeat, or finished when it does, without the cookie', async (t) => {
+  const { ask, enter } = await locked(t);
+  const cookie = await enter();
+  const [{ id }] = JSON.parse((await ask('POST', '/api/items', { cookie, body: { title: 'Milk' } })).text);
+  const path = `/api/items/${id}`;
+  const kept = await ask('PATCH', path, { cookie, body: { due: '2026-01-31', repeat: 'daily' } });
+  assert.equal(kept.status, 200);
+  for (const body of [{ repeat: 'weekly' }, { repeat: null }, { done: true, today: '2026-01-31' }]) assert.equal((await ask('PATCH', path, { body })).status, 401);
+  assert.equal((await ask('GET', '/api/items', { cookie })).text, kept.text);
 });
