@@ -2682,6 +2682,55 @@ test('an item that the search or a tag finds no longer after the refusal stays i
   }
 });
 
+test('once the person has chosen, the search and the tags hide the item as before, also while its note is being written again', async (t) => {
+  const ends = {
+    'Save mine': (page) => click(noteEnds(page.li('Report'))[0]),
+    'Use saved': (page) => click(noteEnds(page.li('Report'))[1]),
+    Cancel: (page) => click(noteEnds(page.li('Report'))[2]),
+    // The field stays open then
+    async 'Save mine, and more'(page) {
+      const answer = hold(t, 'note');
+      await click(noteEnds(page.li('Report'))[0]);
+      noteField(page.li('Report')).value += 'more';
+      await answer();
+    },
+  };
+  const looks = { search: [(page) => page.type('milk'), (page) => page.type('')], tag: [(page) => page.press('home'), (page) => page.press('home')] };
+  for (const [end, choose] of Object.entries(ends)) {
+    for (const [look, [narrow, widen]] of Object.entries(looks)) {
+      const message = `${end}, ${look}`;
+      const { page, person } = await clashing(t);
+      person.yes = true;
+      await choose(page);
+      if (!noteField(page.li('Report'))) await writeNote(page, 'Report');
+      assert.equal(savedIn(page.li('Report')), undefined, message);
+      noteField(page.li('Report')).value = 'Tea';
+      narrow(page);
+      assert.deepEqual(page.titles(), ['Milk'], message);
+      widen(page);
+      assert.equal(noteField(page.li('Report')).value, 'Tea', message);
+      await click(noteEnds(page.li('Report'))[0]);
+      assert.equal(await stored('Report'), 'Tea', message);
+      narrow(page);
+      assert.deepEqual(page.titles(), ['Milk'], message);
+    }
+  }
+});
+
+test('both notes are shown also when the person looks for something else before the page has the saved one', async (t) => {
+  const page = await withTags(t, item('Milk'), withNote('Report', 'Oat'));
+  await writeNote(page, 'Report', MINE);
+  await elsewhere('Report', { note: 'Rye' });
+  const answer = hold(t);
+  await click(noteEnds(page.li('Report'))[0]);
+  page.byId.search.focus();
+  page.type('milk');
+  await answer();
+  assert.deepEqual(page.titles(), ['Milk', 'Report']);
+  assert.deepEqual([noteField(page.li('Report')).value, savedText(page.li('Report'))], [MINE, ['Saved note', 'Rye']]);
+  focused(page.byId.search);
+});
+
 test('an item that the search no longer finds goes from the list when it is closed after the choice', async (t) => {
   const page = await withTags(t, item('Milk'), withNote('Report', 'Oat'), withNote('Bread', 'Oat'));
   page.type('oat');

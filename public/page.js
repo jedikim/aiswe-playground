@@ -17,7 +17,7 @@ let picked = [];
 let opened = null;
 /** The note that is being written, or null: the id of its item, which is the open one, the saved note as the person last saw it, the text and the cursor as they were when the rows were last made, and whether it is being saved. `clash` is the number of the save that was refused because somebody else had changed the note, as long as the person has not chosen one of the two, or else 0 */
 let editing = null;
-/** The id of the open item when somebody else changed the note that is being written, or null. It stays in the list also when the search and the picked tags no longer find it, until it is closed, or its note is done and the person looks for something else */
+/** The id of the open item when somebody else changed the note that is being written, or null. It stays in the list also when the search and the picked tags no longer find it, until it is closed, or the person looks for something else while there are no two notes to choose between */
 let kept = null;
 /** What can have the focus in the list, in its order: the element, the id of its item and the name of the part of the item it is */
 let parts = [];
@@ -323,6 +323,8 @@ function writingOf(item) {
       leaveNote(item.id);
       return;
     }
+    // The person can have looked for something else before the list came
+    if (clash) kept = item.id;
     const here = clash && ['save note', 'use saved'].some((name) => partOf(item.id, name)?.element === document.activeElement);
     show();
     // Pressing Enter once more would choose before the person has read the saved note
@@ -509,7 +511,8 @@ function filter(tag) {
 
 /** Shows the list after the person has changed what to look for */
 function look() {
-  if (!editing) kept = null;
+  // The note can be written again after the choice, and then it is an ordinary one
+  if (!editing?.clash) kept = null;
   show();
 }
 
