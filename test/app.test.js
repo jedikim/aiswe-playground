@@ -62,6 +62,38 @@ test('what is late has the color for what is wrong', async () => {
   assert.match(css, /\.late\b[^{}]*\{[^}]*(?<![\w-])color: var\(--wrong\)/);
 });
 
+test('a title looks like text, goes on to the next line instead of being cut, and is struck through when done', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  const [, title] = css.match(/\n\.title \{([^}]*)\}/);
+  for (const rule of ['background: transparent', 'text-align: left', 'overflow-wrap: anywhere']) assert.ok(title.includes(`${rule};`), rule);
+  // Only the line under the title may be cut
+  assert.doesNotMatch(css.replace(/\n\.summary \{[^}]*\}/, ''), /text-overflow|line-clamp|white-space|overflow(-[xy])?: *(hidden|clip)/);
+  assert.match(css, /\n\.done \.title \{[^}]*text-decoration: line-through;/);
+  assert.match(css, /\n\.late \.title,/);
+});
+
+test('the line under the title is one line that hides what does not fit, unless the page lets it wrap, and nothing in it gets narrower', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  const [, line] = css.match(/\n\.summary \{([^}]*)\}/);
+  for (const rule of ['flex-wrap: nowrap', 'white-space: nowrap', 'overflow: hidden', 'min-width: 0', 'font-size: 0.875rem']) assert.ok(line.includes(` ${rule};`), rule);
+  assert.match(css, /\n\.summary\.wraps \{\s*flex-wrap: wrap;\s*\}/);
+  assert.match(css, /\n\.summary > \* \{\s*flex: none;\s*\}/);
+});
+
+test('the tags of an open item and the form for a new one get as narrow as the page, and the form goes below the tags before it gets narrower', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  // Both: without it on the outer one, that stays as wide as the form would like to be
+  for (const name of ['\\.tags', '\\.tags \\.row']) assert.match(css, new RegExp(`\\n${name} \\{[^}]*(?<![\\w-])min-width: 0;`), name);
+  assert.match(css, /\n\.tags \.row \{[^}]*(?<![\w-])flex: 1 1 min-content;/);
+});
+
+test('the module that tells how many tags fit is served', async () => {
+  const res = await fetch(`${home}/fit.js`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/javascript/);
+  assert.match(await res.text(), /export function fits/);
+});
+
 test('the search field has a label and comes after the form and before the list, and its module is served', async () => {
   assert.match(await (await fetch(home)).text(), /<\/form>[^]*<label for="search">Search<\/label>[^]*<input id="search" type="search"[^]*<ul id="items">/);
   const res = await fetch(`${home}/search.js`);
@@ -996,7 +1028,7 @@ test('no password is repeated in an answer or in the log', async (t) => {
 
 test('the page itself opens without the cookie', async (t) => {
   const { ask } = await locked(t);
-  for (const path of ['/', '/page.js', '/left.js', '/search.js', '/keys.js', '/style.css']) assert.equal((await ask('GET', path)).status, 200, path);
+  for (const path of ['/', '/page.js', '/left.js', '/search.js', '/keys.js', '/fit.js', '/style.css']) assert.equal((await ask('GET', path)).status, 200, path);
 });
 
 test('with a password no tag is put on or taken off without the cookie', async (t) => {

@@ -15,6 +15,7 @@ const PAGES = {
   '/tags.js': ['tags.js', 'text/javascript; charset=utf-8'],
   '/theme.js': ['theme.js', 'text/javascript; charset=utf-8'],
   '/keys.js': ['keys.js', 'text/javascript; charset=utf-8'],
+  '/fit.js': ['fit.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
 };
 /** The files that GET /api/export makes of the list */
