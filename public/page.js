@@ -607,6 +607,8 @@ async function takeBack() {
   } catch (e) {
     failed(mine, e);
     if (e.status === 404) offer(null);
+    // After the focus has moved, which scrolls too. The reason is above the button, and on a phone out of the window
+    at('problem').scrollIntoView({ block: 'nearest' });
   }
   waiting = false;
 }

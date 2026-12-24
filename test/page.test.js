@@ -2644,6 +2644,9 @@ test('what can no longer be undone says so and takes the button away, and after 
   const offline = () => {
     throw new TypeError('Failed to fetch');
   };
+  // Each time the page brings the reason into the window: what it says then, and whether the button to select has the focus already
+  const seen = [];
+  byId.problem.scrollIntoView = () => seen.push([byId.problem.textContent, document.activeElement === byId.select]);
   await page.select('Milk');
   await click(byId.finish);
   for (const [answer, reason] of [[offline, 'Failed to fetch'], [json(500, { error: 'Something went wrong.' }), 'Something went wrong.']]) {
@@ -2652,15 +2655,19 @@ test('what can no longer be undone says so and takes the button away, and after 
     assert.deepEqual([byId.problem.textContent, byId.undo.hidden], [reason, false]);
     assert.deepEqual(page.li('Milk').classList.names, ['done']);
     focused(byId.undo);
+    assert.deepEqual(seen.splice(0), [[reason, false]]);
   }
   await click(byId.undo);
   assert.deepEqual(page.says(), ['Undone 1.', '']);
 
   await page.select('Milk');
   await click(byId.finish);
+  assert.deepEqual(seen, []);
   instead.push(json(404, { error: 'That can no longer be undone.' }));
   await click(byId.undo);
   assert.deepEqual([byId.problem.textContent, byId.undo.hidden], ['That can no longer be undone.', true]);
+  // Before the focus moved, that could scroll the reason out of the window again
+  assert.deepEqual(seen, [['That can no longer be undone.', true]]);
   assert.deepEqual(page.li('Milk').classList.names, ['done']);
   focused(byId.select);
 });
