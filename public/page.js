@@ -17,6 +17,8 @@ let picked = [];
 let opened = null;
 /** The note that is being written, or null: the id of its item, which is the open one, the saved note as the person last saw it, the text and the cursor as they were when the rows were last made, and whether it is being saved. `clash` is the number of the save that was refused because somebody else had changed the note, as long as the person has not chosen one of the two, or else 0 */
 let editing = null;
+/** The id of the open item when somebody else changed the note that is being written, or null. It stays in the list also when the search and the picked tags no longer find it, until it is closed, or its note is done and the person looks for something else */
+let kept = null;
 /** What can have the focus in the list, in its order: the element, the id of its item and the name of the part of the item it is */
 let parts = [];
 /** The lines under the titles of closed items: the line, what always stays in it, all the tags, and the mark that counts the ones that do not fit */
@@ -187,7 +189,7 @@ function dueOf(item) {
   let unsaved = false;
   const save = (until) => {
     unsaved = false;
-    run('PATCH', `/api/items/${item.id}`, { due: field.value || null }, until);
+    run('PATCH', `/api/items/${item.id}`, { due: field.value || null }, { until });
   };
   field.type = 'date';
   field.value = item.due ?? '';
@@ -299,16 +301,23 @@ function writingOf(item) {
     const asked = ++sent;
     const refusal = await attempt(asked, 'PATCH', `/api/items/${item.id}`, { note, noteWas: mine.note });
     const clash = refusal?.status === 409;
-    // Only the list has the note of somebody else. Asking for it belongs to the save, and is not newer than what the person did since
-    const failure = clash ? await attempt(asked, 'GET') : refusal;
+    // The person can leave the note before an answer comes
+    const wanted = () => editing === mine;
+    let failure = refusal;
+    if (clash && wanted()) {
+      // Before any list with the other note comes, because the search can look for what is no longer in it
+      kept = item.id;
+      // Only the list has the note of somebody else. Asking for it belongs to the save, and is not newer than what the person did since
+      failure = await attempt(asked, 'GET', '/api/items', undefined, { wanted });
+    }
     mine.saving = false;
-    if (failure) return;
+    if (failure !== null) return;
     // Not what was sent: the server takes nothing but spaces for no note
     mine.note = items.find((i) => i.id === item.id)?.note ?? '';
     mine.clash = clash ? asked : 0;
     // The list that came after it has taken the reason away
     if (clash) tell(asked, refusal.message);
-    if (editing !== mine) return;
+    if (!wanted()) return;
     // What the person wrote after it was sent is not saved yet
     if (!clash && mine.text === note) {
       leaveNote(item.id);
@@ -493,12 +502,18 @@ function filter(tag) {
   button.addEventListener('click', () => {
     button.focus();
     picked = on ? picked.filter((p) => p !== key) : [...picked, key];
-    show();
+    look();
   });
   return button;
 }
 
-/** Shows the items that have the picked tags and match what is in the search field, in the order that the checkbox asks for. The focus stays where it is in the list and on the tags above it */
+/** Shows the list after the person has changed what to look for */
+function look() {
+  if (!editing) kept = null;
+  show();
+}
+
+/** Shows the items that have the picked tags and match what is in the search field, and the one that is kept, in the order that the checkbox asks for. The focus stays where it is in the list and on the tags above it */
 function show() {
   const tags = used(items);
   // A tag that no item has any more has no button to let go of it
@@ -506,6 +521,7 @@ function show() {
   // A deleted item can come back from the trash, and is closed then
   if (!items.some((i) => i.id === opened)) opened = null;
   if (editing?.id !== opened) editing = null;
+  if (kept !== opened) kept = null;
   // Not on the page when the button was only just pressed, or while the search or a tag hides the item
   const writing = editing && partOf(editing.id, 'note')?.element;
   if (writing) Object.assign(editing, { text: writing.value, start: writing.selectionStart, end: writing.selectionEnd });
@@ -513,7 +529,8 @@ function show() {
   at('tags').replaceChildren(...tags.map(filter));
   at('tags').children[tags.findIndex((t) => t.toLowerCase() === tag)]?.focus();
   at('tags').hidden = tags.length === 0;
-  const found = tagged(search(items, at('search').value), picked);
+  const matching = tagged(search(items, at('search').value), picked);
+  const found = kept === null ? matching : items.filter((i) => i.id === kept || matching.includes(i));
   const old = parts;
   const from = old.find((p) => p.element === document.activeElement);
   // Somebody can be typing a tag when the answer to something else comes
@@ -570,19 +587,27 @@ function accepted(mine) {
   tell(mine, '');
 }
 
-/** Shows the list the server answered with, after `until` when that is given, or what went wrong. A list asked for before an accepted change is out of date, so nothing is done with it. `mine` is the number of the request, or of the one that it belongs to. Answers with the error when it went wrong, or null */
-async function attempt(mine, method, path = '/api/items', body, until) {
+/** How many times the list was asked for by itself, and which of these is the newest that was shown */
+let reads = 0;
+let newest = 0;
+
+/** Shows the list the server answered with, after `until` when that is given, or what went wrong. A list asked for before an accepted change, or before another list that was shown, is out of date, so nothing is done with it. Nothing is done with the answer either when `wanted` says that nobody waits for it any more. `mine` is the number of the request, or of the one that it belongs to. Answers with null when the list on the page is up to date, with the error when it went wrong, or with undefined when it was not wanted */
+async function attempt(mine, method, path = '/api/items', body, { until, wanted = () => true } = {}) {
   const known = changes;
-  const outdated = () => method === 'GET' && changes !== known;
+  const read = method === 'GET' ? ++reads : null;
+  const outdated = () => read !== null && (changes !== known || read < newest);
   try {
-    const got = await (method === 'GET' ? call : change)(method, path, body);
+    const got = await (read === null ? change : call)(method, path, body);
+    if (!wanted()) return undefined;
     if (outdated()) return null;
-    if (method !== 'GET') changes++;
+    if (read === null) changes++;
+    else newest = read;
     items = got;
     if (until) await until;
     accepted(mine);
     return null;
   } catch (e) {
+    if (!wanted()) return undefined;
     if (outdated()) return null;
     failed(mine, e);
     return e;
@@ -591,7 +616,7 @@ async function attempt(mine, method, path = '/api/items', body, until) {
 
 /** Makes a request with a number of its own, and answers whether it went well */
 async function run(...request) {
-  return !(await attempt(++sent, ...request));
+  return (await attempt(++sent, ...request)) === null;
 }
 
 /** Adds the items in a file to the list, and shows how many were new, or what went wrong */
@@ -689,7 +714,7 @@ form.addEventListener('submit', async (e) => {
   form.title.focus();
   if (await run('POST', '/api/items', { title: form.title.value })) form.title.value = '';
 });
-at('search').addEventListener('input', show);
+at('search').addEventListener('input', look);
 at('sorted').addEventListener('change', show);
 at('trash').addEventListener('click', () => {
   unfold(at('bin').hidden);

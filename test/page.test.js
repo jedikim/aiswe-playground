@@ -2576,17 +2576,123 @@ test('when the list cannot be asked for after the refusal, the text stays in its
   assert.deepEqual(savedText(page.li('Report')), ['Saved note', 'Rye']);
 });
 
-test('both notes are there when an item comes back that the search no longer found with its new note', async (t) => {
+test('the list that was asked for after a refusal does nothing once the person has left the note, however it is answered', async (t) => {
+  for (const [name, late] of [['list'], ['error', json(500, { error: 'Something went wrong.' })], ['password', refused]]) {
+    for (const chosen of [true, false]) {
+      const message = `${name}, chosen: ${chosen}`;
+      const page = await withTags(t, item('Milk'), withNote('Report', 'Oat'));
+      const person = answering(t);
+      person.yes = true;
+      const server = globalThis.fetch;
+      await writeNote(page, 'Report', 'Mine');
+      await elsewhere('Report', { note: 'Rye' });
+      if (late) t.mock.method(globalThis, 'fetch', (path, options) => (options.method === 'GET' ? late() : server(path, options)));
+      const answer = hold(t);
+      await click(noteEnds(page.li('Report'))[0]);
+      await waysOut(page).Cancel();
+
+      // From here on every answer comes at once, before the one that is still awaited
+      t.mock.method(globalThis, 'fetch', server);
+      await writeNote(page, 'Report', MINE);
+      await elsewhere('Report', { note: 'Tea' });
+      await click(noteEnds(page.li('Report'))[0]);
+      assert.deepEqual(savedText(page.li('Report')), ['Saved note', 'Tea'], message);
+      if (chosen) await click(noteEnds(page.li('Report'))[1]);
+      await answer();
+      const li = page.li('Report');
+      assert.equal(page.byId.problem.textContent, chosen ? '' : CHANGED, message);
+      assert.notEqual(page.byId.list.hidden, true, message);
+      if (chosen) {
+        assert.equal(noteIn(li).children[0].textContent, 'Tea', message);
+        focused(noteButton(li), message);
+      } else {
+        assert.deepEqual([noteField(li).value, savedText(li)], [MINE, ['Saved note', 'Tea']], message);
+        focused(savedIn(li), message);
+      }
+    }
+  }
+});
+
+test('a list that was asked for before the one on the page does not take its place', async (t) => {
   const page = await withTags(t, item('Milk'), withNote('Report', 'Oat'));
+  const server = globalThis.fetch;
   await writeNote(page, 'Report', MINE);
-  page.type('oat');
   await elsewhere('Report', { note: 'Rye' });
+  const answer = hold(t);
   await click(noteEnds(page.li('Report'))[0]);
-  assert.deepEqual(page.titles(), []);
+  // The password is asked for and entered in the meantime, and that brings a newer list
+  t.mock.method(globalThis, 'fetch', (path, options) => (path === '/api/login' ? json(200, {})() : server(path, options)));
+  await elsewhere('Report', { note: 'Tea' });
+  page.byId.login.on.submit({ preventDefault() {} });
+  await settled();
+  await answer();
+  assert.deepEqual(savedText(page.li('Report')), ['Saved note', 'Tea']);
   assert.equal(page.byId.problem.textContent, CHANGED);
-  page.type('');
-  assert.equal(noteField(page.li('Report')).value, MINE);
-  assert.deepEqual(savedText(page.li('Report')), ['Saved note', 'Rye']);
+  page.asked.length = 0;
+  await click(noteEnds(page.li('Report'))[1]);
+  assert.equal(noteIn(page.li('Report')).children[0].textContent, 'Tea');
+  assert.deepEqual(page.asked, []);
+});
+
+test('an item that the search or a tag finds no longer after the refusal stays in the list with both notes and the focus, until the person has chosen and looks for something else', async (t) => {
+  const looks = {
+    search: [(page) => page.type('oat'), { note: 'Rye' }],
+    tag: [(page) => page.press('work'), { note: 'Rye', untag: 'work' }],
+  };
+  // The answer to something else can bring the new note before the list does
+  const between = { nothing() {}, 'another answer': (page) => page.put('Report', 'home') };
+  const ends = { 'Save mine': [0, MINE], 'Use saved': [1, 'Rye'], Cancel: [2, 'Rye'] };
+  for (const [look, [narrow, theirs]] of Object.entries(looks)) {
+    for (const [first, go] of Object.entries(between)) {
+      for (const [end, [at, note]] of Object.entries(ends)) {
+        const message = [look, first, end].join();
+        const page = await withTags(t, item('Milk', ['home', 'work']), withNote('Report', 'Oat', ['work']));
+        answering(t).yes = true;
+        narrow(page);
+        const before = page.titles();
+        assert.ok(before.includes('Report'), message);
+        const field = await writeNote(page, 'Report', MINE);
+        field.setSelectionRange(2, 5);
+        await elsewhere('Report', theirs);
+        const answer = hold(t);
+        await enter(field, { ctrlKey: true });
+        await go(page);
+        noteField(page.li('Report')).focus();
+        await answer();
+
+        const li = page.li('Report');
+        assert.deepEqual(page.titles(), before, message);
+        assert.equal(page.byId.problem.textContent, CHANGED, message);
+        assert.deepEqual([textIn(noteField(li)), savedText(li)], [[MINE, 2, 5], ['Saved note', 'Rye']], message);
+        focused(noteField(li), message);
+
+        // The person has not chosen yet
+        page.type('rice');
+        assert.deepEqual(page.titles(), ['Report'], message);
+        assert.deepEqual(savedText(page.li('Report')), ['Saved note', 'Rye'], message);
+
+        await click(noteEnds(page.li('Report'))[at]);
+        assert.equal(noteIn(page.li('Report')).children[0].textContent, note, message);
+        focused(noteButton(page.li('Report')), message);
+
+        page.type(look === 'search' ? 'oat' : '');
+        assert.equal(page.titles().includes('Report'), false, message);
+      }
+    }
+  }
+});
+
+test('an item that the search no longer finds goes from the list when it is closed after the choice', async (t) => {
+  const page = await withTags(t, item('Milk'), withNote('Report', 'Oat'), withNote('Bread', 'Oat'));
+  page.type('oat');
+  const field = await writeNote(page, 'Report', MINE);
+  await elsewhere('Report', { note: 'Rye' });
+  await enter(field, { ctrlKey: true });
+  await click(noteEnds(page.li('Report'))[1]);
+  assert.deepEqual(page.titles(), ['Report', 'Bread']);
+  assert.equal(press('Escape'), 1);
+  assert.deepEqual(page.titles(), ['Bread']);
+  focused(title(page.li('Bread')));
 });
 
 test('the focus stays on the due date when that moves the item to another place',async (t) => {
