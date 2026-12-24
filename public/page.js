@@ -15,7 +15,7 @@ let items = [];
 let picked = [];
 /** The id of the item that shows its fields, or null */
 let opened = null;
-/** The note that is being written, or null: the id of its item, which is the open one, the text and the cursor as they were when the rows were last made, and whether it is being saved */
+/** The note that is being written, or null: the id of its item, which is the open one, the note that the person began with or last saved, the text and the cursor as they were when the rows were last made, and whether it is being saved */
 let editing = null;
 /** What can have the focus in the list, in its order: the element, the id of its item and the name of the part of the item it is */
 let parts = [];
@@ -240,14 +240,25 @@ function editOf(item) {
   button.setAttribute('aria-label', item.note ? `Edit note for ${item.title}` : `Add note to ${item.title}`);
   button.addEventListener('click', () => {
     button.focus();
-    const text = item.note ?? '';
-    editing = { id: item.id, text, start: text.length, end: text.length, saving: false };
+    const note = item.note ?? '';
+    editing = { id: item.id, note, text: note, start: note.length, end: note.length, saving: false };
     show();
     partOf(item.id, 'note').element.focus();
   });
   part(item, 'edit note', button);
   return button;
 }
+
+/** Whether the field for a note is open and has another text in it than the note that the person began with or last saved */
+function noteChanged() {
+  if (!editing) return false;
+  const text = partOf(editing.id, 'note')?.element.value ?? editing.text;
+  // The field makes every line break a \n
+  return text !== editing.note.replace(/\r\n?/g, '\n');
+}
+
+/** Whether what is in the field for a note can go. When it would be lost, the person has to say so */
+const discard = () => !noteChanged() || confirm('Discard the changes to this note?');
 
 /** Closes the field for a note. The focus goes to the button that opens it, unless the person has gone somewhere else */
 function leaveNote(id) {
@@ -270,8 +281,10 @@ function writingOf(item) {
     const note = field.value;
     const saved = await run('PATCH', `/api/items/${item.id}`, { note });
     mine.saving = false;
+    if (!saved) return;
+    mine.note = note;
     // What the person wrote after it was sent is not saved yet
-    if (saved && editing === mine && mine.text === note) leaveNote(item.id);
+    if (editing === mine && mine.text === note) leaveNote(item.id);
   };
   // No maxLength: the browser would cut a long text that is pasted without a word, and the server says why it refuses it
   field.value = editing.text;
@@ -295,7 +308,8 @@ function writingOf(item) {
   cancel.setAttribute('aria-label', `Cancel note for ${item.title}`);
   cancel.addEventListener('click', () => {
     cancel.focus();
-    leaveNote(item.id);
+    if (discard()) leaveNote(item.id);
+    else field.focus();
   });
   part(item, 'note', field);
   part(item, 'save note', save);
@@ -339,6 +353,11 @@ function row(item) {
   title.setAttribute('aria-expanded', String(open));
   title.addEventListener('click', () => {
     title.focus();
+    if (!discard()) {
+      // Not on the page while the search or a tag hides the item
+      partOf(editing.id, 'note')?.element.focus();
+      return;
+    }
     opened = open ? null : item.id;
     show();
   });
@@ -667,7 +686,8 @@ document.addEventListener('keydown', (e) => {
     at('help').showModal();
   }
   if (does === 'close') at('help').close();
-  if (does === 'fold') {
+  // The focus has not moved yet, so when the person keeps the note it stays where it is, also in a date that is only half typed
+  if (does === 'fold' && discard()) {
     const title = partOf(opened, 'title').element;
     // Before the focus leaves the due date, so that a date that is only half typed is not sent
     opened = null;
@@ -679,5 +699,9 @@ document.addEventListener('keydown', (e) => {
 at('help').addEventListener('close', () => before?.focus());
 device.addEventListener('change', paint);
 window.addEventListener('resize', fit);
+window.addEventListener('beforeunload', (e) => {
+  // The browser asks, in its own words
+  if (noteChanged()) e.preventDefault();
+});
 paint();
 run('GET');
