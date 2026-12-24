@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import { createGate } from './gate.js';
-import { add, change, ListError, remove, search } from './list.js';
+import { add, change, ListError, remove, search, tagged } from './list.js';
 import { open } from './store.js';
 
 const PAGES = {
@@ -36,7 +36,9 @@ async function sent(req) {
 const token = (req) => new RegExp(`(?:^|; *)${COOKIE}=([^;]*)`).exec(req.headers.cookie ?? '')?.[1];
 
 /**
- * GET /api/items, POST /api/items, PATCH and DELETE /api/items/<id>. Each answers with the whole list, only GET with ?q= leaves out what does not match.
+ * GET /api/items, POST /api/items, PATCH and DELETE /api/items/<id>. Each answers with the whole list, only GET with ?q= or ?tag= leaves out what does not match.
+ * ?q= looks in the titles. ?tag= can be there more than once, and then an item needs all of these tags.
+ * PATCH with { tag } puts one tag on the item, with { untag } takes one off.
  * With a password they need the cookie that POST /api/login gives for { password }
  */
 export function createApp({ file, password }) {
@@ -44,7 +46,7 @@ export function createApp({ file, password }) {
   const gate = password ? createGate(password) : null;
   const answer = async (req, path, query) => {
     if (path === '/api/items') {
-      if (req.method === 'GET') return search(await store.read(), query.get('q'));
+      if (req.method === 'GET') return tagged(search(await store.read(), query.get('q')), query.getAll('tag'));
       if (req.method === 'POST') {
         const input = await sent(req);
         return store.update((items) => add(items, input, { id: randomUUID(), now: new Date().toISOString() }));

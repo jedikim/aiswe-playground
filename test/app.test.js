@@ -152,6 +152,79 @@ test('items added at the same moment are all kept, also after a restart', async 
   assert.equal(new Set(body.map((i) => i.title)).size, 20);
 });
 
+/** The list with only these titles in it, and what takes them out again */
+async function listed(t, ...titles) {
+  for (const { id } of (await call('GET', '/api/items')).body) await call('DELETE', `/api/items/${id}`);
+  let items = [];
+  for (const title of titles) items = (await call('POST', '/api/items', { title })).body;
+  t.after(async () => {
+    for (const { id } of items) await call('DELETE', `/api/items/${id}`);
+  });
+  return items;
+}
+
+test('tags are put on and taken off one at a time, and are kept after a restart', async (t) => {
+  const [milk, bread] = await listed(t, 'Milk', 'Bread');
+  const path = `/api/items/${milk.id}`;
+  const dated = (await call('PATCH', path, { due: '2026-12-31', done: true })).body[0];
+  const list = (...tags) => ({ status: 200, body: [{ ...dated, ...(tags.length ? { tags } : {}) }, bread] });
+  assert.deepEqual(await call('PATCH', path, { tag: ' Work ' }), list('Work'));
+  assert.deepEqual(await call('PATCH', path, { tag: '우리 집' }), list('Work', '우리 집'));
+  assert.deepEqual(await call('PATCH', path, { tag: 'shop' }), list('Work', '우리 집', 'shop'));
+  for (const tag of ['work', 'WORK ']) assert.deepEqual(await call('PATCH', path, { tag }), list('Work', '우리 집', 'shop'));
+  assert.deepEqual(await call('PATCH', path, { untag: 'other' }), list('Work', '우리 집', 'shop'));
+  assert.deepEqual(await call('PATCH', path, { untag: 'SHOP' }), list('Work', '우리 집'));
+  server.close();
+  await start();
+  assert.deepEqual(await call('GET', '/api/items'), list('Work', '우리 집'));
+  assert.deepEqual(await call('PATCH', path, { untag: 'work' }), list('우리 집'));
+  assert.deepEqual(await call('PATCH', path, { untag: '우리 집' }), list());
+  assert.deepEqual(await call('GET', '/api/items'), list());
+});
+
+test('a tag that cannot be put on is refused with a reason, and nothing changes', async (t) => {
+  const [item] = await listed(t, 'Milk');
+  const path = `/api/items/${item.id}`;
+  const refused = async (tag, error) => {
+    const kept = await call('GET', '/api/items');
+    assert.deepEqual(await call('PATCH', path, { title: 'Bread', tag }), { status: 400, body: { error } });
+    assert.deepEqual(await call('GET', '/api/items'), kept);
+  };
+  assert.equal((await call('PATCH', path, { tag: ` ${'x'.repeat(30)} ` })).status, 200);
+  await refused('x'.repeat(31), 'Keep it to 30 characters.');
+  for (const tag of ['', '  ', 7, ['work'], null]) await refused(tag, 'Write something first.');
+  for (let n = 2; n <= 10; n++) assert.equal((await call('PATCH', path, { tag: `Tag ${n}` })).body[0].tags.length, n);
+  await refused('one more', 'Keep it to 10 tags.');
+  const again = await call('PATCH', path, { tag: 'tag 2' });
+  assert.equal(again.status, 200);
+  assert.deepEqual(again.body[0].tags, ['x'.repeat(30), ...Array.from({ length: 9 }, (_, n) => `Tag ${n + 2}`)]);
+});
+
+test('?tag= finds items that have all of the tags, also with ?q=, and only when the list is asked for', async (t) => {
+  const all = ['Oat milk', 'Bread', 'Milk', 'Eggs'];
+  const items = await listed(t, ...all);
+  for (const [n, tag] of [[2, 'home'], [2, 'Work'], [0, 'work'], [1, 'workshop'], [3, 'WORK']]) await call('PATCH', `/api/items/${items[n].id}`, { tag });
+  const titles = ({ status, body }) => {
+    assert.equal(status, 200);
+    return body.map((i) => i.title);
+  };
+  const found = async (query) => titles(await call('GET', `/api/items${query}`));
+  assert.deepEqual(await found('?tag=work'), ['Oat milk', 'Milk', 'Eggs']);
+  assert.deepEqual(await found('?tag=+WORK%20'), ['Oat milk', 'Milk', 'Eggs']);
+  assert.deepEqual(await found('?tag=work&tag=home'), ['Milk']);
+  assert.deepEqual(await found('?tag=home&tag=workshop'), []);
+  assert.deepEqual(await found('?tag=other'), []);
+  assert.deepEqual(await found('?tag=work&q=milk'), ['Oat milk', 'Milk']);
+  assert.deepEqual(await found('?q=bread&tag=work'), []);
+  for (const query of ['', '?tag', '?tag=', '?tag=%20&tag=']) assert.deepEqual(await found(query), all);
+
+  const added = (await call('POST', '/api/items?tag=home', { title: 'Rice' })).body;
+  assert.deepEqual(added.map((i) => i.title), [...all, 'Rice']);
+  const path = `/api/items/${added.at(-1).id}?tag=home`;
+  assert.deepEqual(titles(await call('PATCH', path, { done: true })), [...all, 'Rice']);
+  assert.deepEqual(titles(await call('DELETE', path)), all);
+});
+
 const RIGHT = 'made-up horse';
 
 /** An app of its own that asks for a password */
@@ -289,4 +362,14 @@ test('no password is repeated in an answer or in the log', async (t) => {
 test('the page itself opens without the cookie', async (t) => {
   const { ask } = await locked(t);
   for (const path of ['/', '/page.js', '/left.js', '/search.js', '/style.css']) assert.equal((await ask('GET', path)).status, 200, path);
+});
+
+test('with a password no tag is put on or taken off without the cookie', async (t) => {
+  const { ask, enter } = await locked(t);
+  const cookie = await enter();
+  const [item] = JSON.parse((await ask('POST', '/api/items', { cookie, body: { title: 'Milk' } })).text);
+  const path = `/api/items/${item.id}`;
+  assert.equal((await ask('PATCH', path, { cookie, body: { tag: 'work' } })).status, 200);
+  for (const body of [{ tag: 'home' }, { untag: 'work' }]) assert.equal((await ask('PATCH', path, { body })).status, 401);
+  assert.deepEqual(JSON.parse((await ask('GET', '/api/items', { cookie })).text), [{ ...item, tags: ['work'] }]);
 });

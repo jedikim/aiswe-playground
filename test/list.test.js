@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { add, change, ListError, LONGEST, remove, search } from '../src/list.js';
+import { add, change, ListError, LONGEST, LONGEST_TAG, MOST_TAGS, remove, search, tagged } from '../src/list.js';
 
 const made = (id) => ({ id, now: '2026-01-02T03:04:05.000Z' });
 const two = add(add([], { title: 'Milk' }, made('a')), { title: 'Bread' }, made('b'));
@@ -62,4 +62,52 @@ test('a search keeps the items with these letters in the title, in their order',
 
 test('a search for nothing gives the whole list', () => {
   for (const q of ['', '   ', undefined, null, 7]) assert.deepEqual(search(two, q), two);
+});
+
+const tag = (items, id, ...tags) => tags.reduce((all, t) => change(all, id, { tag: t }), items);
+
+test('tags are put on one at a time, in their order, and the rest stays as it is', () => {
+  const dated = change(two, 'b', { due: '2026-12-31', done: true });
+  assert.deepEqual(tag(dated, 'b', '  Work ', '우리 집'), [dated[0], { ...dated[1], tags: ['Work', '우리 집'] }]);
+  assert.equal('tags' in dated[1], false);
+  assert.deepEqual(change(tag(two, 'a', 'work'), 'a', { title: 'Oat milk' })[0], { ...two[0], title: 'Oat milk', tags: ['work'] });
+});
+
+test('one tag is taken off, whatever its case, and with the last one the key goes', () => {
+  const items = tag(two, 'a', 'Work', 'home', 'shop');
+  assert.deepEqual(change(items, 'a', { untag: ' HOME ' })[0].tags, ['Work', 'shop']);
+  assert.deepEqual(change(tag(two, 'a', 'Work'), 'a', { untag: 'work' }), two);
+  for (const untag of ['wor', 'other', '', 'x'.repeat(LONGEST_TAG + 1), null, 7]) {
+    assert.deepEqual(change(items, 'a', { untag }), items);
+    assert.deepEqual(change(two, 'a', { untag }), two);
+  }
+});
+
+test('an empty or too long tag, or one that is not text, is refused', () => {
+  for (const wrong of ['', '   ', null, 7, false, ['work'], {}]) assert.throws(() => tag(two, 'a', wrong), { constructor: ListError, status: 400, message: 'Write something first.' }, String(wrong));
+  assert.throws(() => tag(two, 'a', 'x'.repeat(LONGEST_TAG + 1)), { constructor: ListError, status: 400, message: 'Keep it to 30 characters.' });
+  assert.deepEqual(tag(two, 'a', ` ${'x'.repeat(LONGEST_TAG)} `)[0].tags, ['x'.repeat(LONGEST_TAG)]);
+});
+
+test('a tag that differs only in case is the same one, also when there is no room for another', () => {
+  assert.deepEqual(tag(two, 'a', 'Work', 'work', 'WORK ')[0].tags, ['Work']);
+  const full = tag(two, 'a', ...Array.from({ length: MOST_TAGS }, (_, n) => `Tag ${n}`));
+  assert.equal(full[0].tags.length, 10);
+  assert.deepEqual(tag(full, 'a', 'tag 3'), full);
+  assert.throws(() => tag(full, 'a', 'one more'), { constructor: ListError, status: 400, message: 'Keep it to 10 tags.' });
+});
+
+test('a whole list of tags is not taken', () => {
+  const items = tag(two, 'a', 'work');
+  assert.deepEqual(change(items, 'a', { tags: ['home'] }), items);
+});
+
+test('the items that have all of the tags are kept, in their order', () => {
+  const items = tag(tag(tag(add(two, { title: 'Eggs' }, made('c')), 'c', 'Work', 'home'), 'a', 'work'), 'b', 'workshop');
+  const found = (...tags) => tagged(items, tags).map((i) => i.id);
+  assert.deepEqual(found(' WORK '), ['a', 'c']);
+  assert.deepEqual(found('work', 'Home'), ['c']);
+  assert.deepEqual(found('work', ''), ['a', 'c']);
+  assert.deepEqual(found('work', 'workshop'), []);
+  for (const none of [[], [''], ['  ', '']]) assert.deepEqual(tagged(items, none), items);
 });
