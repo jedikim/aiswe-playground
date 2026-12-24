@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import { inspect } from 'node:util';
 import { createApp } from '../src/app.js';
 
 let folder, file, server, home;
@@ -65,6 +67,12 @@ test('the search field has a label and comes after the form and before the list,
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /text\/javascript/);
   assert.match(await res.text(), /export function search/);
+});
+
+test('the password form has a label and is hidden at first, and what it takes the place of is together', async () => {
+  const html = await (await fetch(home)).text();
+  assert.match(html, /<\/header>\s*<form id="login" hidden>\s*<label for="password">Password<\/label>\s*<div class="row">\s*<input id="password" type="password" autocomplete="current-password" \/>\s*<button type="submit">Enter<\/button>\s*<\/div>\s*<\/form>/);
+  assert.match(html, /<form id="add">[^]*<\/form>\s*<p id="problem" role="alert"><\/p>\s*<div id="list">[^]*id="search"[^]*id="left"[^]*id="items"[^]*id="empty"[^]*<\/div>\s*<\/main>/);
 });
 
 test('the buttons that switch the text size and the theme are next to the heading, and the module of the theme is served', async () => {
@@ -142,4 +150,143 @@ test('items added at the same moment are all kept, also after a restart', async 
   await start();
   const { body } = await call('GET', '/api/items');
   assert.equal(new Set(body.map((i) => i.title)).size, 20);
+});
+
+const RIGHT = 'made-up horse';
+
+/** An app of its own that asks for a password */
+async function locked(t, password = RIGHT) {
+  const file = join(await mkdtemp(join(folder, 'locked-')), 'items.db');
+  const server = createApp({ file, password }).listen(0);
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const ask = async (method, path, { body, ...headers } = {}) => {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}${path}`, {
+      method,
+      headers,
+      ...(body === undefined ? {} : { body: typeof body === 'string' ? body : JSON.stringify(body) }),
+    });
+    return { status: res.status, text: await res.text(), cookie: res.headers.get('set-cookie') };
+  };
+  const login = (password, headers) => ask('POST', '/api/login', { body: { password }, ...headers });
+  /** The part of the cookie that a browser sends back */
+  const enter = async () => (await login(RIGHT)).cookie.split(';')[0];
+  return { file, server, ask, login, enter };
+}
+
+test('with a password the list is neither shown nor changed without the cookie', async (t) => {
+  const { file, ask, login, enter } = await locked(t);
+  const [item] = JSON.parse((await ask('POST', '/api/items', { cookie: await enter(), body: { title: 'Milk' } })).text);
+  const kept = await readFile(file);
+  const name = (await enter()).split('=')[0];
+  for (const cookie of [undefined, `${name}=`, `${name}=made-up`, `${name}=${encodeURIComponent(RIGHT)}`, 'other=1']) {
+    const headers = cookie === undefined ? {} : { cookie };
+    for (const [method, path, body] of [
+      ['GET', '/api/items'],
+      ['GET', '/api/items?q=milk'],
+      ['POST', '/api/items', { title: 'Bread' }],
+      ['PATCH', `/api/items/${item.id}`, { done: true }],
+      ['DELETE', `/api/items/${item.id}`],
+      ['GET', '/api/login'],
+    ]) {
+      const { status, text } = await ask(method, path, { ...headers, body });
+      assert.deepEqual({ status, body: JSON.parse(text) }, { status: 401, body: { error: 'Enter the password first.' } }, `${method} ${path} with ${cookie}`);
+    }
+  }
+  assert.deepEqual(await readFile(file), kept);
+  assert.equal((await login('nope')).cookie, null);
+});
+
+test('the cookie from the right password opens the list, also next to other cookies', async (t) => {
+  const { ask, enter } = await locked(t);
+  const cookie = `other=1; ${await enter()}; another=2`;
+  const items = async (...request) => {
+    const { status, text } = await ask(...request);
+    assert.equal(status, 200);
+    return JSON.parse(text);
+  };
+  const [item] = await items('POST', '/api/items', { cookie, body: { title: 'Milk' } });
+  assert.deepEqual(await items('GET', '/api/items', { cookie }), [item]);
+  assert.equal((await items('PATCH', `/api/items/${item.id}`, { cookie, body: { done: true } }))[0].done, true);
+  assert.deepEqual(await items('DELETE', `/api/items/${item.id}`, { cookie }), []);
+});
+
+test('the cookie goes when the browser closes, is out of reach for scripts, and is new each time', async (t) => {
+  const { login } = await locked(t);
+  const [one, two] = [await login(RIGHT), await login(RIGHT)];
+  assert.equal(one.status, 200);
+  const [value, ...rest] = one.cookie.split('; ');
+  assert.deepEqual(rest.sort(), ['HttpOnly', 'Path=/', 'SameSite=Strict']);
+  assert.equal(decodeURIComponent(value).includes(RIGHT), false);
+  assert.notEqual(value, two.cookie.split('; ')[0]);
+});
+
+test('five wrong passwords in a row close the login for a minute, not the list for who is in', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { ask, login, enter } = await locked(t);
+  const cookie = await enter();
+  for (let n = 0; n < 4; n++) assert.equal((await login('nope')).status, 401);
+  assert.equal((await login(RIGHT)).status, 200);
+  // Another X-Forwarded-For each time is still the same address
+  for (let n = 0; n < 5; n++) assert.equal((await login('nope', { 'x-forwarded-for': `10.0.0.${n}` })).status, 401);
+  assert.equal((await login(RIGHT, { 'x-forwarded-for': '10.0.0.9' })).status, 429);
+  assert.equal((await ask('GET', '/api/items', { cookie })).status, 200);
+  t.mock.timers.tick(59_999);
+  assert.equal((await login(RIGHT)).status, 429);
+  t.mock.timers.tick(1);
+  assert.equal((await login(RIGHT)).status, 200);
+});
+
+test('who has to wait is told so whatever is sent', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { ask, login } = await locked(t);
+  const send = async (body) => (await ask('POST', '/api/login', { body })).status;
+  assert.equal(await send('not json'), 400);
+  for (let n = 0; n < 5; n++) assert.equal((await login('nope')).status, 401);
+  assert.equal(await send('not json'), 429);
+  assert.equal(await send('x'.repeat(20_000)), 429);
+  t.mock.timers.tick(60_000);
+  assert.equal(await send('not json'), 400);
+});
+
+test('the right password opens the list also when one of its letters arrives in two parts', async (t) => {
+  const { server } = await locked(t, '가');
+  const body = Buffer.from(JSON.stringify({ password: '가' }));
+  const middle = body.indexOf('가') + 1;
+  const req = http.request({ host: '127.0.0.1', port: server.address().port, method: 'POST', path: '/api/login' });
+  req.write(body.subarray(0, middle));
+  // The rest only after the server has the first part, or both would be read as one
+  await once(server, 'request');
+  req.end(body.subarray(middle));
+  const [res] = await once(req, 'response');
+  res.resume();
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.headers['set-cookie'].length, 1);
+});
+
+test('no password is repeated in an answer or in the log', async (t) => {
+  const logs = ['log', 'error'].map((name) => t.mock.method(console, name, () => {}));
+  const { ask, login } = await locked(t);
+  const SENT = 'sent-by-hand';
+  const send = (body) => ask('POST', '/api/login', { body });
+  const answers = [
+    await send(`password=${SENT}&other=${RIGHT}`),
+    await send(`{"password":"${SENT}"`),
+    await send(JSON.stringify(SENT)),
+    await login(SENT),
+    await send({ other: SENT }),
+    await login(48151623),
+    await login([SENT]),
+    await login({ [SENT]: RIGHT }),
+    await login(SENT),
+    await login(RIGHT),
+  ];
+  assert.deepEqual(answers.map((a) => a.status), [400, 400, 400, 401, 401, 401, 401, 401, 429, 429]);
+  const seen = inspect([answers, logs.map((l) => l.mock.calls.map((c) => c.arguments))], { depth: null });
+  for (const text of [SENT, RIGHT, '48151623']) assert.equal(seen.includes(text), false, seen);
+});
+
+test('the page itself opens without the cookie', async (t) => {
+  const { ask } = await locked(t);
+  for (const path of ['/', '/page.js', '/left.js', '/search.js', '/style.css']) assert.equal((await ask('GET', path)).status, 200, path);
 });
