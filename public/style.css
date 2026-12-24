@@ -36,6 +36,14 @@ h1 {
   margin: 0 auto 1.5rem 0;
   font-size: 2rem;
 }
+/* One item of the header, so the buttons go below the heading together when they do not fit next to it. Only then is the margin seen */
+.switches {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+}
 .row {
   display: flex;
   gap: 0.5rem;
@@ -59,10 +67,6 @@ button {
   color: var(--on-leaf);
   font: inherit;
   cursor: pointer;
-}
-/* Seen only when the buttons do not fit next to the heading and go below it */
-header button {
-  margin-bottom: 0.5rem;
 }
 :focus-visible {
   outline: 3px solid var(--leaf);

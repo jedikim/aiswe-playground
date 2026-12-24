@@ -68,7 +68,9 @@ test('the search field has a label and comes after the form and before the list,
 });
 
 test('the buttons that switch the text size and the theme are next to the heading, and the module of the theme is served', async () => {
-  assert.match(await (await fetch(home)).text(), /<header>\s*<h1>To-do<\/h1>\s*<button id="text" type="button"><\/button>\s*<button id="theme" type="button"><\/button>\s*<\/header>/);
+  assert.match(await (await fetch(home)).text(), /<header>\s*<h1>To-do<\/h1>\s*<div class="switches">\s*<button id="text" type="button"><\/button>\s*<button id="theme" type="button"><\/button>\s*<\/div>\s*<\/header>/);
+  const css = await (await fetch(`${home}/style.css`)).text();
+  for (const name of ['header', '\\.switches']) assert.match(css, new RegExp(`\\n${name} \\{\\s*display: flex;\\s*flex-wrap: wrap;`));
   const res = await fetch(`${home}/theme.js`);
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /text\/javascript/);
