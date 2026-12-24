@@ -89,9 +89,10 @@ li {
   gap: 0.75rem;
   border-top: 1px solid var(--line);
 }
+/* The title has a line of its own: next to all the fields a long one would be squeezed */
 li label {
   display: flex;
-  flex: 1 1 10rem;
+  flex: 1 1 100%;
   gap: 0.75rem;
   min-width: 0;
   padding: 0.75rem 0;
@@ -110,6 +111,14 @@ li [type='date'] {
   flex: none;
   padding: 0.35rem 0.6rem;
   border-color: var(--line);
+}
+li select {
+  padding: 0.35rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--paper);
+  color: inherit;
+  font: inherit;
 }
 li button {
   padding: 0.35rem 0.6rem;

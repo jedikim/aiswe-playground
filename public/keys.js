@@ -2,7 +2,8 @@
 export function action({ key, code, ctrlKey, altKey, metaKey, isComposing, tag, type, helpOpen }) {
   if (ctrlKey || altKey || metaKey || isComposing) return null;
   if (helpOpen) return key === 'Escape' ? 'close' : null;
-  if (tag === 'TEXTAREA' || (tag === 'INPUT' && type !== 'checkbox')) return null;
+  // In a select a letter picks the option that starts with it
+  if (tag === 'TEXTAREA' || tag === 'SELECT' || (tag === 'INPUT' && type !== 'checkbox')) return null;
   if (key === '/') return 'search';
   if (key === '?') return 'help';
   // With Korean input the key is 'ㅜ' or 'Process', and only the code tells that it is the N key. A Latin letter is what the person meant, wherever it is on the keyboard
