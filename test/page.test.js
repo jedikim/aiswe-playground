@@ -784,6 +784,30 @@ test('of two files picked right after each other, the counts of the first are go
   assert.deepEqual(listed(), ['Milk', 'Tea']);
 });
 
+test('a file that is too large is refused after the import before it is answered, and changes go on after it', async (t) => {
+  for (const [name, first, titles] of [
+    ['added', json(200, { items: [MILK, TEA], added: 1, skipped: 0 }), ['Milk', 'Tea']],
+    ['refused', wrongItem, ['Milk']],
+  ]) {
+    const { byId, asked, pick, will, listed, says } = await withFiles(t, `import-large-${name}`, MILK);
+    const slow = Promise.withResolvers();
+    will(() => slow.promise, json(200, [MILK, BREAD]));
+    pick(new File(['[]'], 'todo.json'));
+    pick(new File([new Uint8Array(5 * 1024 * 1024 + 1)], 'more.csv'));
+    await settled();
+    slow.resolve(first());
+    await settled();
+    assert.equal(asked.length, 1);
+    assert.deepEqual(listed(), titles);
+    assert.deepEqual(says(), ['', 'Keep the file to 5 MB.']);
+    assert.equal(byId.file.value, '');
+
+    byId.add.on.submit({ preventDefault() {} });
+    await settled();
+    assert.deepEqual(listed(), ['Milk', 'Bread']);
+  }
+});
+
 let opened = 0;
 /** Opens the page as a fresh copy of the module */
 async function open(t, stored, dark) {

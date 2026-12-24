@@ -230,7 +230,11 @@ async function bring(file) {
   at('imported').textContent = '';
   try {
     // The server refuses it too, but only after all of it was sent
-    if (file.size > LARGEST_FILE) throw new Error('Keep the file to 5 MB.');
+    if (file.size > LARGEST_FILE) {
+      // In its turn, or the answer to a change before it would take the reason off the page
+      await last;
+      throw new Error('Keep the file to 5 MB.');
+    }
     const got = await change('POST', '/api/import', file);
     changes++;
     take(got.items);
