@@ -8,7 +8,8 @@ const TABLE = `CREATE TABLE IF NOT EXISTS items (
   title TEXT NOT NULL,
   done INTEGER NOT NULL,
   created TEXT NOT NULL,
-  due TEXT
+  due TEXT,
+  deleted TEXT
 )`;
 
 // SQLite text is UTF-8, which has no place for half of a surrogate pair. A title with one is kept as its UTF-16 bytes
@@ -18,14 +19,21 @@ const text = (type, bytes) => Buffer.from(bytes).toString(type === 'text' ? 'utf
 
 const all = (db) =>
   db
-    .prepare('SELECT id, typeof(title) AS type, CAST(title AS BLOB) AS bytes, done, created, due FROM items ORDER BY position')
+    .prepare('SELECT id, typeof(title) AS type, CAST(title AS BLOB) AS bytes, done, created, due, deleted FROM items ORDER BY position')
     .all()
-    .map(({ id, type, bytes, done, created, due }) => ({ id, title: text(type, bytes), done: done === 1, created, ...(due === null ? {} : { due }) }));
+    .map(({ id, type, bytes, done, created, due, deleted }) => ({
+      id,
+      title: text(type, bytes),
+      done: done === 1,
+      created,
+      ...(due === null ? {} : { due }),
+      ...(deleted === null ? {} : { deleted }),
+    }));
 
 function write(db, items) {
   db.exec('DELETE FROM items');
-  const insert = db.prepare('INSERT INTO items (position, id, title, done, created, due) VALUES (?, ?, ?, ?, ?, ?)');
-  items.forEach((i, n) => insert.run(n, i.id, kept(i.title), i.done ? 1 : 0, i.created, i.due ?? null));
+  const insert = db.prepare('INSERT INTO items (position, id, title, done, created, due, deleted) VALUES (?, ?, ?, ?, ?, ?, ?)');
+  items.forEach((i, n) => insert.run(n, i.id, kept(i.title), i.done ? 1 : 0, i.created, i.due ?? null, i.deleted ?? null));
 }
 
 /** All of the work is kept, or nothing of it */
@@ -40,6 +48,12 @@ function transaction(db, work) {
     db.exec('ROLLBACK');
     throw e;
   }
+}
+
+/** A table made before there was a trash has no column for the time of deletion */
+function addDeleted(db) {
+  if (db.prepare('PRAGMA table_info(items)').all().some(({ name }) => name === 'deleted')) return;
+  db.exec('ALTER TABLE items ADD COLUMN deleted TEXT');
 }
 
 /** The items of the JSON file used before SQLite, or undefined when there is none */
@@ -69,7 +83,10 @@ function connect(file) {
   const db = new DatabaseSync(file);
   try {
     db.exec(TABLE);
-    transaction(db, () => takeOver(db, file));
+    transaction(db, () => {
+      addDeleted(db);
+      takeOver(db, file);
+    });
     return db;
   } catch (e) {
     db.close();
