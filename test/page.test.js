@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFile } from 'node:fs/promises';
 import { mock, test } from 'node:test';
 import { setTimeout as later, setImmediate as settled } from 'node:timers/promises';
@@ -44,6 +45,10 @@ const element = () => ({
     if (this.children.flatMap(inside).includes(document.activeElement)) document.activeElement = document.body;
     this.children = children;
   },
+  removeChild(child) {
+    if (inside(child).includes(document.activeElement)) document.activeElement = document.body;
+    this.children = this.children.filter((one) => one !== child);
+  },
   addEventListener(name, f) {
     const first = this.on[name];
     this.on[name] = first ? (e) => [first(e), f(e)] : f;
@@ -69,6 +74,7 @@ const elements = () => ({
   offline: Object.assign(element(), { textContent: '' }),
   waiting: Object.assign(element(), { textContent: '' }),
   needs: Object.assign(element(), { textContent: '' }),
+  rejected: element(),
   list: element(),
   search: Object.assign(element(), { tagName: 'INPUT', type: 'search', value: '' }),
   tags: element(),
@@ -127,8 +133,21 @@ const openRow = (byId, at = 0) => {
 const byId = elements();
 const form = byId.add;
 globalThis.document = page(byId);
+/** As navigator.locks: of those who ask for the same name, the next one has its turn when the one before it is done */
+function lockManager() {
+  const last = {};
+  return {
+    request(name, job) {
+      const done = Promise.resolve(last[name]).then(() => job({ name }));
+      last[name] = done.catch(() => {});
+      return done;
+    },
+  };
+}
 // What the browser remembers and what the device prefers
 const browser = (stored = {}, dark = false) => {
+  // Newer versions of Node.js have locks of their own
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: lockManager() });
   const device = Object.assign(element(), { matches: dark });
   const localStorage = {
     get length() {
@@ -2785,26 +2804,36 @@ function onTheWay(t, ...items) {
       it.net = net;
       await pass(3000);
     },
-    li: (name) => it.byId.items.children.find((li) => title(li).textContent === name),
-    unfold: (name) => openRow(it.byId, names(it.byId).indexOf(name)),
-    add(name) {
-      it.byId.add.title.value = name;
-      return it.byId.add.on.submit({ preventDefault() {} });
-    },
-    tick(name, done = true) {
-      box(it.li(name)).checked = done;
-      return box(it.li(name)).on.change();
-    },
-    remove: (name) => removal(it.unfold(name)).on.click(),
-    /** The rows, each with whether it is done and what the line under its title says */
-    rows: () => it.byId.items.children.map((li) => [title(li).textContent, box(li).checked, ...(summary(li) ?? [])]),
-    says: () => [it.byId.left.textContent, it.byId.waiting.textContent, it.byId.problem.textContent],
-    /** The changes on the device, in their order */
-    kept: () => Object.keys(it.stored).filter((key) => key.startsWith('waiting')).sort().map((key) => JSON.parse(it.stored[key])),
+    kept: () => keptIn(it.stored),
   };
-  return it;
+  return Object.assign(it, hands(it));
 }
+/** The changes that wait on a device, in their order */
+const keptIn = (stored) => Object.keys(stored).filter((key) => key.startsWith('waiting')).sort().map((key) => JSON.parse(stored[key]));
+
+/** What a person does and sees on a page. `on.byId` has its elements */
+const hands = (on) => ({
+  li: (name) => on.byId.items.children.find((li) => title(li).textContent === name),
+  unfold: (name) => openRow(on.byId, names(on.byId).indexOf(name)),
+  add(name) {
+    on.byId.add.title.value = name;
+    return on.byId.add.on.submit({ preventDefault() {} });
+  },
+  tick(name, done = true) {
+    box(on.li(name)).checked = done;
+    return box(on.li(name)).on.change();
+  },
+  remove: (name) => removal(on.unfold(name)).on.click(),
+  /** The rows, each with whether it is done and what the line under its title says */
+  rows: () => on.byId.items.children.map((li) => [title(li).textContent, box(li).checked, ...(summary(li) ?? [])]),
+  says: () => [on.byId.left.textContent, on.byId.waiting.textContent, on.byId.problem.textContent],
+  /** What the notices of refused changes say */
+  told: () => on.byId.rejected.children.map((li) => li.children[0].textContent),
+  /** The button that dismisses the notice at this place */
+  dismissal: (at) => on.byId.rejected.children[at].children[1],
+});
 const MARK = 'Not sent yet';
+const GONE = 'Complete "Milk" was not made: That item is gone.';
 
 test('offline, adding, ticking, unticking and deleting change the list at once, with what is left, the marks and the count', async (t) => {
   const it = onTheWay(t, item('Milk'), item('Bread', ['home'], '2000-01-01'));
@@ -3069,11 +3098,13 @@ test('a waiting delete of an item that somebody else has deleted counts as made'
     return it.server.answer(path, options);
   });
   assert.deepEqual([it.rows(), it.says(), it.kept(), kept()], [[], ['', '', ''], [], []]);
+  assert.deepEqual(it.told(), []);
 });
 
-test('a waiting change that the server refuses is taken off the device with its reason, and the ones after it are sent', async (t) => {
+test('a waiting change that the server refuses is taken off the device with a notice, and the ones after it are sent', async (t) => {
   const it = onTheWay(t, item('Milk'), item('Bread'), item('Tea'));
   await it.open();
+  const told = [];
   for (const [status, error] of [[404, 'That item is gone.'], [400, 'Pick a real date.'], [500, 'Something went wrong.']]) {
     await it.lose();
     it.sent.length = 0;
@@ -3085,9 +3116,156 @@ test('a waiting change that the server refuses is taken off the device with its 
     assert.deepEqual(it.sent.map((s) => s.path), ['Bread', 'Milk', 'Tea'].map((id) => `/api/items/${id}`), error);
     // What was not made is not shown as made
     assert.deepEqual([it.rows(), it.kept()], [[['Milk', false], ['Bread', done], ['Tea', done]], []], error);
-    assert.deepEqual([it.says().slice(1), it.byId.offline.textContent], [['', error], ''], error);
+    // One notice more, and nothing where the next success would wipe it
+    told.push(`Complete "Milk" was not made: ${error}`);
+    assert.deepEqual([it.told(), it.says().slice(1), it.byId.offline.textContent], [told, ['', ''], ''], error);
   }
 });
+
+for (const [kind, act, name] of [
+  ['add', (it) => it.add('Buy milk'), 'Add "Buy milk" was not made'],
+  ['tick', (it) => it.tick('Milk'), 'Complete "Milk" was not made'],
+  ['untick', (it) => it.tick('Tea', false), 'Reopen "Tea" was not made'],
+  ['delete', (it) => it.remove('Milk'), 'Delete "Milk" was not made'],
+]) {
+  test(`the notice of a refused change names what was not made, the item and the reason, and its button says which one it dismisses: ${kind}`, async (t) => {
+    const it = onTheWay(t, item('Milk'), { ...item('Tea'), done: true });
+    await it.open();
+    await it.lose();
+    const before = it.rows();
+    act(it);
+    await it.back((path, options) => (options.method === 'GET' ? it.server.answer(path, options) : json(500, { error: '<b>No</b>.' })()));
+    assert.deepEqual([it.told(), it.kept(), it.rows()], [[`${name}: <b>No</b>.`], [], before]);
+    const button = it.dismissal(0);
+    assert.deepEqual([button.type, button.textContent, button.attributes['aria-label']], ['button', 'Dismiss', `Dismiss: ${name}`]);
+  });
+}
+
+/** Three ticks were made offline, and the server has refused these, each with this reason */
+async function withRefused(t, refused) {
+  const it = onTheWay(t, item('Milk'), item('Bread'), item('Tea'));
+  await it.open();
+  await it.lose();
+  for (const name of ['Milk', 'Bread', 'Tea']) it.tick(name);
+  await it.back((path, options) => {
+    const error = options.method === 'PATCH' && refused[path.split('/')[3]];
+    return error ? json(500, { error })() : it.server.answer(path, options);
+  });
+  it.net = null;
+  return it;
+}
+
+test('of three waiting changes the second is refused: the others are made on the server, and one notice is shown', async (t) => {
+  const it = await withRefused(t, { Bread: 'No.' });
+  assert.deepEqual(it.sent.map((s) => s.path), ['Milk', 'Bread', 'Tea'].map((id) => `/api/items/${id}`));
+  assert.deepEqual(it.server.items.map((i) => i.done), [true, false, true]);
+  assert.deepEqual([it.told(), it.rows(), it.says()], [['Complete "Bread" was not made: No.'], [['Milk', true], ['Bread', false], ['Tea', true]], ['1 item left', '', '']]);
+});
+
+test('a notice stays through what works, what is refused, a reload and the password, until its own button is pressed', async (t) => {
+  const it = await withRefused(t, { Milk: 'No.', Bread: 'Not this.' });
+  const told = ['Complete "Milk" was not made: No.', 'Complete "Bread" was not made: Not this.'];
+  const lines = [...it.byId.rejected.children];
+  const { append } = it.byId.rejected;
+  const read = [];
+  it.byId.rejected.append = function (...added) {
+    read.push(...added.map((li) => li.children[0].textContent));
+    append.apply(this, added);
+  };
+  const stay = (message) => {
+    assert.deepEqual(it.told(), told, message);
+    // What is put in again would be read again
+    assert.deepEqual([it.byId.rejected.children.slice(0, 2).every((li, n) => li === lines[n]), read], [true, told.slice(2)], message);
+  };
+  stay('at first');
+  await it.add('Eggs');
+  await it.tick('Milk');
+  stay('after changes that work');
+  it.net = json(400, { error: 'Not now.' });
+  await it.tick('Milk', false);
+  assert.equal(it.byId.problem.textContent, 'Not now.');
+  stay('after a refused change');
+  await it.lose();
+  it.tick('Tea', false);
+  await it.back();
+  stay('after a waiting change that works');
+  await it.lose();
+  it.remove('Tea');
+  await it.back((path, options) => (options.method === 'DELETE' ? json(500, { error: 'No.' })() : it.server.answer(path, options)));
+  told.push('Delete "Tea" was not made: No.');
+  stay('after one more that is refused');
+
+  // With the server, without it, and when it refuses the list
+  for (const [name, net] of [['online', null], ['offline', gone], ['refused', json(500, { error: 'Something went wrong.' })]]) {
+    it.net = net;
+    await it.open();
+    assert.deepEqual(it.told(), told, name);
+  }
+
+  it.net = null;
+  await it.open();
+  it.dismissal(1).on.click();
+  told.splice(1, 1);
+  assert.deepEqual(it.told(), told);
+  await it.open();
+  assert.deepEqual(it.told(), told);
+  it.dismissal(0).on.click();
+  it.dismissal(0).on.click();
+  assert.deepEqual([it.told(), Object.keys(it.stored)], [[], ['list']]);
+  await it.open();
+  assert.deepEqual(it.told(), []);
+});
+
+test('the notices name items, so they are not on the page before the server has said that no password is wanted', async (t) => {
+  const it = await withRefused(t, { Milk: 'No.' });
+  const slow = Promise.withResolvers();
+  it.net = () => slow.promise;
+  await it.open();
+  assert.deepEqual(it.told(), []);
+  slow.resolve(refused());
+  await settled();
+  // With the list, which has them in it
+  assert.deepEqual([it.byId.login.hidden, it.byId.list.hidden], [false, true]);
+  it.net = async (path, options) => (path === '/api/login' ? json(200, {})() : it.server.answer(path, options));
+  it.byId.login.on.submit({ preventDefault() {} });
+  await settled();
+  assert.deepEqual([it.byId.list.hidden, it.told()], [false, ['Complete "Milk" was not made: No.']]);
+});
+
+test('the focus goes from a dismissed notice to the next one, else to the one before, else to the box for a new item', async (t) => {
+  const it = await withRefused(t, { Milk: 'No.', Bread: 'No.', Tea: 'No.' });
+  const [milk, bread, tea] = [0, 1, 2].map(it.dismissal);
+  // Safari does not move the focus to a button that is clicked
+  await click(bread, true);
+  focused(tea);
+  await click(tea, true);
+  focused(milk);
+  await click(milk, true);
+  focused(it.byId.add.title);
+});
+
+for (const [kind, room, told, problem] of [
+  ['takes the room of the change', 0, [GONE], ''],
+  ['is said without being kept when there is no room at all', -Infinity, [], GONE],
+]) {
+  test(`on a full device the notice of a refused change ${kind}`, async (t) => {
+    const it = onTheWay(t, item('Milk'), item('Bread'));
+    await it.open();
+    await it.lose();
+    it.tick('Milk');
+    it.tick('Bread');
+    const size = () => Object.entries(it.stored).reduce((sum, [key, value]) => sum + key.length + value.length, 0);
+    const limit = size() + room;
+    const { setItem } = localStorage;
+    localStorage.setItem = (key, value) => {
+      if (size() - (it.stored[key]?.length ?? 0) + key.length + value.length > limit) throw new Error('QuotaExceededError');
+      setItem(key, value);
+    };
+    await it.back((path, options) => (path.endsWith('/Milk') ? json(404, { error: 'That item is gone.' })() : it.server.answer(path, options)));
+    assert.deepEqual([it.told(), it.byId.problem.textContent, it.kept(), it.sent.length], [told, problem, [], 2]);
+    assert.deepEqual(it.rows(), [['Milk', false], ['Bread', true]]);
+  });
+}
 
 test('a title that the server would refuse is refused offline with the same reason, and is not kept', async (t) => {
   const it = onTheWay(t, item('Milk'));
@@ -3157,7 +3335,7 @@ test('nothing in the line is sent after a waiting change that is not answered, a
 });
 
 for (const done of [true, false]) {
-  test(`an item that somebody else has deleted is gone when its waiting ${done ? 'tick' : 'untick'} was the last change, and the reason stays`, async (t) => {
+  test(`an item that somebody else has deleted is gone when its waiting ${done ? 'tick' : 'untick'} was the last change, and a notice says why`, async (t) => {
     const it = onTheWay(t, { ...item('Milk'), done: !done }, item('Bread'));
     await it.open();
     await it.lose();
@@ -3167,7 +3345,8 @@ for (const done of [true, false]) {
       if (options.method === 'PATCH') it.server.items = remove(it.server.items, 'Milk', { now: '' });
       return it.server.answer(path, options);
     });
-    assert.deepEqual([it.rows(), it.says()], [[['Bread', false]], ['1 item left', '', 'That item is gone.']]);
+    assert.deepEqual([it.rows(), it.says()], [[['Bread', false]], ['1 item left', '', '']]);
+    assert.deepEqual(it.told(), [`${done ? 'Complete' : 'Reopen'} "Milk" was not made: That item is gone.`]);
     assert.deepEqual([it.kept(), kept().map((i) => i.title)], [[], ['Bread']]);
   });
 }
@@ -3280,9 +3459,9 @@ function listing(it, ...answers) {
   return net;
 }
 
-for (const [name, act, problem] of [
-  ['delete', (it) => it.remove('Milk'), ''],
-  ['tick', (it) => it.tick('Milk'), 'That item is gone.'],
+for (const [name, act, told] of [
+  ['delete', (it) => it.remove('Milk'), []],
+  ['tick', (it) => it.tick('Milk'), [GONE]],
 ]) {
   test(`an item that a waiting ${name} finds deleted does not come back with a list that was asked for before`, async (t) => {
     const it = onTheWay(t, item('Milk'), item('Bread'));
@@ -3296,7 +3475,7 @@ for (const [name, act, problem] of [
     await settled();
     assert.equal(net.asked, 2);
     it.server.items = remove(it.server.items, 'Milk', { now: '' });
-    const shows = () => assert.deepEqual([it.rows(), it.says(), it.kept(), kept().map((i) => i.title)], [[['Bread', false]], ['1 item left', '', problem], [], ['Bread']]);
+    const shows = () => assert.deepEqual([it.rows(), it.says(), it.told(), it.kept(), kept().map((i) => i.title)], [[['Bread', false]], ['1 item left', '', ''], told, [], ['Bread']]);
     await net.next();
     assert.equal(it.sent.length, 1);
     shows();
@@ -3331,12 +3510,12 @@ for (const [kind, answers, asked] of [
     // The person makes one more, and that is why they are sent
     it.tick('Milk', false);
     await settled();
-    assert.deepEqual([it.sent.length, it.rows(), it.says().slice(1)], [2, [['Bread', false]], ['', 'That item is gone.']]);
+    const told = [GONE, 'Reopen "Milk" was not made: That item is gone.'];
+    assert.deepEqual([it.sent.length, it.rows(), it.says().slice(1), it.told()], [2, [['Bread', false]], ['', ''], told]);
     if (kind.includes('on its way')) await net.next();
     await it.pass(6000);
     assert.deepEqual([it.rows(), it.byId.offline.textContent, kept().map((i) => i.title)], [[['Bread', false], ['Tea', false]], '', ['Bread', 'Tea']]);
-    // Nobody may have read this yet
-    assert.deepEqual(it.says(), ['2 items left', '', 'That item is gone.']);
+    assert.deepEqual([it.says(), it.told()], [['2 items left', '', ''], told]);
     await it.pass(30_000);
     assert.equal(net.asked, asked);
   });
@@ -3500,6 +3679,262 @@ test('a change that is made while others are sent is not sent either when the se
   assert.deepEqual([it.rows(), it.says(), it.kept()], [[['Milk', true], ['Bread', false]], ['1 item left', '', ''], []]);
 });
 
+/** Tabs of one browser: loads of the page that are open at the same time, each with a document and a window of its own, with one storage, one server and the network between them. Whatever a tab does, also after an answer or when it gets a lock, finds its own document. `sent` is every change that left a tab, with the number of the tab */
+async function tabs(t, count, ...items) {
+  const server = serverOf(...items);
+  const running = new AsyncLocalStorage();
+  const it = { server, stored: {}, sent: [], asked: [], net: null, tabs: [], kept: () => keptIn(it.stored) };
+  /** The number of the tab that is doing something */
+  it.who = () => it.tabs.indexOf(running.getStore());
+  browser(it.stored);
+  // What one tab writes, the others hear of a little later
+  const { setItem, removeItem } = localStorage;
+  const tell = (key) => {
+    for (const tab of it.opened()) if (tab !== running.getStore()) setImmediate(tab.hear, key);
+  };
+  localStorage.setItem = (key, value) => {
+    setItem(key, value);
+    tell(key);
+  };
+  localStorage.removeItem = (key) => {
+    removeItem(key);
+    tell(key);
+  };
+  for (const name of ['document', 'window']) {
+    Object.defineProperty(globalThis, name, { configurable: true, get: () => running.getStore()[name] });
+    t.after(() => delete globalThis[name]);
+  }
+  // Time only goes by when the test says so
+  let made = 0;
+  t.mock.method(globalThis, 'setTimeout', (f) => {
+    running.getStore().timers.set(++made, f);
+    return made;
+  });
+  t.mock.method(globalThis, 'clearTimeout', (id) => running.getStore().timers.delete(id));
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    const body = options.body && JSON.parse(options.body);
+    if (options.method === 'GET') it.asked.push(it.who());
+    else if (path !== '/api/login') it.sent.push([it.who(), options.method, path.split('/')[3] ?? body.title, body?.done]);
+    const got = await (it.net ?? server.answer)(path, options);
+    // The answer takes a while too
+    await settled();
+    return got;
+  });
+  it.settle = async () => {
+    for (let n = 0; n < 100; n++) await settled();
+  };
+  /** Lets the time go by after which a page asks again */
+  it.pass = async () => {
+    for (const tab of it.opened()) {
+      const due = [...tab.timers.values()];
+      tab.timers.clear();
+      for (const f of due) running.run(tab, f);
+    }
+    await it.settle();
+  };
+  /** The network is there or gone, and the browser tells every tab */
+  it.network = async (net) => {
+    it.net = net;
+    for (const tab of it.opened()) running.run(tab, () => tab.window.on[net === gone ? 'offline' : 'online']());
+    await it.settle();
+  };
+  it.open = async () => {
+    const byId = elements();
+    const tab = { byId, document: page(byId), window: element(), timers: new Map(), closed: false };
+    for (const [name, f] of Object.entries(hands(tab))) tab[name] = (...given) => running.run(tab, f, ...given);
+    tab.hear = (key) => running.run(tab, () => tab.window.on.storage({ key }));
+    tab.press = (button) => running.run(tab, () => button.on.click());
+    tab.enter = () => running.run(tab, () => byId.login.on.submit({ preventDefault() {} }));
+    it.tabs.push(tab);
+    await running.run(tab, () => import(`../public/page.js?start${++starts}`));
+    await it.settle();
+    return tab;
+  };
+  /** The tabs that nobody has closed. A closed one hears of nothing and does nothing more */
+  it.opened = () => it.tabs.filter((tab) => !tab.closed);
+  /** What every open tab shows: the rows, what it says, its notices and whether it is offline */
+  it.shows = () => it.opened().map((tab) => [tab.rows(), tab.says(), tab.told(), tab.byId.offline.textContent]);
+  for (let n = 0; n < count; n++) await it.open();
+  return it;
+}
+
+/** Offline, one tab ticks Milk, the other adds Tea, the first deletes Bread, and the other reopens Milk */
+async function takingTurns(it) {
+  const [one, two] = it.tabs;
+  await it.network(gone);
+  for (const act of [() => one.tick('Milk'), () => two.add('Tea'), () => one.remove('Bread'), () => two.tick('Milk', false)]) {
+    act();
+    await it.settle();
+  }
+  assert.equal(it.kept().length, 4);
+}
+const IN_TURNS = [
+  ['PATCH', 'Milk', true],
+  ['POST', 'Tea', undefined],
+  ['DELETE', 'Bread', undefined],
+  ['PATCH', 'Milk', false],
+];
+const twice = (one) => [one, one];
+
+test('two tabs send each waiting change once and in order when the server is back, and none is left', async (t) => {
+  const it = await tabs(t, 2, item('Milk'), item('Bread'));
+  await takingTurns(it);
+  await it.network(null);
+  assert.deepEqual(it.sent.map(([, ...what]) => what), IN_TURNS);
+  assert.deepEqual([it.kept(), listed(it.server.items).map((i) => [i.title, i.done])], [[], [['Milk', false], ['Tea', false]]]);
+  assert.deepEqual(it.shows(), twice([[['Milk', false], ['Tea', false]], ['2 items left', '', ''], [], '']));
+});
+
+for (const count of [1, 2]) {
+  test(`where the browser has no locks the waiting changes are still sent and none is lost, with ${count} of the tabs open`, async (t) => {
+    const it = await tabs(t, 2, item('Milk'), item('Bread'));
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: undefined });
+    await takingTurns(it);
+    it.tabs[1].closed = count === 1;
+    await it.network(null);
+    // Each at least once, and the first time in order
+    const sent = [...new Set(it.sent.map(([, ...what]) => JSON.stringify(what)))].map((one) => JSON.parse(one, (key, value) => value ?? undefined));
+    assert.deepEqual(sent.map((what) => what.slice(0, 2)), IN_TURNS.map((what) => what.slice(0, 2)));
+    if (count === 1) assert.equal(it.sent.length, 4);
+    assert.deepEqual([it.kept(), listed(it.server.items).map((i) => [i.title, i.done])], [[], [['Milk', false], ['Tea', false]]]);
+    for (const shown of it.shows()) assert.deepEqual(shown, [[['Milk', false], ['Tea', false]], ['2 items left', '', ''], [], '']);
+  });
+}
+
+test('what one tab changes offline shows in the list, the marks and the count of the other at once, and so does a notice until one of them dismisses it', async (t) => {
+  const it = await tabs(t, 2, item('Milk'), item('Bread'));
+  const [one, two] = it.tabs;
+  await it.network(gone);
+  for (const [act, rows, says] of [
+    [() => one.add('Tea'), [['Milk', false], ['Bread', false], ['Tea', false, MARK]], ['3 items left', '1 change waiting', '']],
+    [() => two.tick('Milk'), [['Milk', true, MARK], ['Bread', false], ['Tea', false, MARK]], ['2 items left', '2 changes waiting', '']],
+    [() => one.tick('Tea'), [['Milk', true, MARK], ['Bread', false], ['Tea', true, MARK]], ['1 item left', '3 changes waiting', '']],
+    [() => one.remove('Bread'), [['Milk', true, MARK], ['Tea', true, MARK]], ['All done', '4 changes waiting', '']],
+  ]) {
+    act();
+    await it.settle();
+    assert.deepEqual(it.shows(), twice([rows, says, [], NOTICE]));
+  }
+
+  await it.network((path, options) => (options.method === 'PATCH' ? json(500, { error: 'No.' })() : it.server.answer(path, options)));
+  const told = ['Complete "Milk" was not made: No.', 'Complete "Tea" was not made: No.'];
+  assert.deepEqual(it.shows(), twice([[['Milk', false], ['Tea', false]], ['2 items left', '', ''], told, '']));
+  one.press(one.dismissal(0));
+  await it.settle();
+  assert.deepEqual(it.tabs.map((tab) => tab.told()), twice([told[1]]));
+  two.press(two.dismissal(0));
+  await it.settle();
+  assert.deepEqual(it.tabs.map((tab) => tab.told()), twice([]));
+});
+
+test('what one tab changes online shows in the other one, which asks the server only once after it', async (t) => {
+  const it = await tabs(t, 2, item('Milk'));
+  const [one, two] = it.tabs;
+  for (const act of [() => one.add('Tea'), () => one.tick('Milk')]) {
+    act();
+    await it.settle();
+    assert.deepEqual(two.rows(), one.rows());
+  }
+  assert.deepEqual(two.rows(), [['Milk', true], ['Tea', false]]);
+  assert.deepEqual(it.asked, [0, 1]);
+  await it.pass();
+  await it.pass();
+  assert.deepEqual(it.asked, [0, 1, 1]);
+  // How one tab looks is not for the other
+  one.press(one.byId.theme);
+  one.press(one.byId.text);
+  await it.settle();
+  await it.pass();
+  assert.deepEqual(it.asked, [0, 1, 1]);
+});
+
+test('a tab that is left alone sends what another one has left when it was closed', async (t) => {
+  const it = await tabs(t, 2, item('Milk'));
+  const [one, two] = it.tabs;
+  // Only the first one notices that the network was gone
+  it.net = gone;
+  one.tick('Milk');
+  await it.settle();
+  assert.deepEqual([one.byId.offline.textContent, two.byId.offline.textContent, two.rows()], [NOTICE, '', [['Milk', true, MARK]]]);
+  it.net = null;
+  one.closed = true;
+  await it.pass();
+  assert.deepEqual([it.sent.map(([tab]) => tab), it.kept(), two.rows(), two.says()], [[0, 1], [], [['Milk', true]], ['All done', '', '']]);
+});
+
+test('a tab that is offline is back as soon as another one has got the list, and a list that was asked for before that is not shown', async (t) => {
+  const it = await tabs(t, 2, item('Milk'));
+  const [one, two] = it.tabs;
+  await it.network(gone);
+  one.tick('Milk');
+  await it.settle();
+  // The other tab gets the list from before the change, and only after it
+  const slow = Promise.withResolvers();
+  let first = true;
+  await it.network(async (path, options) => {
+    const got = await it.server.answer(path, options);
+    if (it.who() === 1 && first) {
+      first = false;
+      await slow.promise;
+    }
+    return got;
+  });
+  const shown = twice([[['Milk', true]], ['All done', '', ''], [], '']);
+  assert.deepEqual([it.shows(), it.sent.length], [shown, 1]);
+  slow.resolve();
+  await it.settle();
+  assert.deepEqual([it.shows(), JSON.parse(it.stored.list)[0].done], [shown, true]);
+});
+
+test('when an older list was the last to be stored, both tabs still end up with the one of the server', async (t) => {
+  const it = await tabs(t, 2, item('Milk'));
+  const old = it.stored.list;
+  const [one, two] = it.tabs;
+  one.tick('Milk');
+  await it.settle();
+  // As when the other tab stores it before it hears of the new one
+  it.stored.list = old;
+  for (const tab of it.tabs) tab.hear('list');
+  assert.deepEqual([one.rows(), two.rows()], twice([['Milk', false]]));
+  await it.pass();
+  assert.deepEqual([one.rows(), two.rows(), JSON.parse(it.stored.list)[0].done], [[['Milk', true]], [['Milk', true]], true]);
+});
+
+test('when the server wants the password while two tabs send, no change is lost, and all are sent once and in order after it is entered in one', async (t) => {
+  const it = await tabs(t, 2, item('Milk'), item('Bread'));
+  await takingTurns(it);
+  let known = false;
+  await it.network((path, options) => {
+    if (path === '/api/login') known = true;
+    if (path === '/api/login') return json(200, {})();
+    return known || options.method === 'GET' ? it.server.answer(path, options) : refused();
+  });
+  const [one, two] = it.tabs;
+  assert.deepEqual([it.kept().length, it.tabs.map((tab) => [tab.byId.login.hidden, tab.byId.list.hidden, tab.byId.waiting.textContent])], [4, twice([false, true, '4 changes waiting'])]);
+  it.asked.length = 0;
+  await it.pass();
+  assert.deepEqual(it.asked, []);
+
+  it.sent.length = 0;
+  one.enter();
+  await it.settle();
+  assert.deepEqual(it.sent, IN_TURNS.map((what) => [0, ...what]));
+  assert.deepEqual([it.kept(), one.rows(), one.says()], [[], [['Milk', false], ['Tea', false]], ['2 items left', '', '']]);
+  // The other one goes on asking for the password, and has nothing to send
+  await it.pass();
+  assert.deepEqual([two.byId.list.hidden, two.byId.waiting.textContent, it.asked.includes(1)], [true, '', false]);
+});
+
+test('a browser that blocks storage and refuses the lock with it still makes a change', async (t) => {
+  const blocked = new Proxy({}, { get: () => { throw new Error('blocked'); }, set: () => { throw new Error('blocked'); } });
+  const server = serverOf(item('Milk'));
+  const byId = await startWith(t, blocked, server.answer);
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: async () => { throw new Error('denied'); } } });
+  hands({ byId }).add('Bread');
+  await settled();
+  assert.deepEqual([names(byId), byId.problem.textContent], [['Milk', 'Bread'], '']);
+});
+
 test('an open trash has what was deleted offline when that is sent, and leaves the reason of a refusal', async (t) => {
   const it = onTheWay(t, item('Milk'), item('Bread'));
   await it.open();
@@ -3513,10 +3948,11 @@ test('an open trash has what was deleted offline when that is sent, and leaves t
   });
   await click(it.byId.trash);
   assert.deepEqual([it.byId.bin.hidden, it.byId.deleted.children.length], [false, 0]);
+  await it.add('');
   slow.resolve();
   await settled();
   assert.deepEqual(it.byId.deleted.children.map((li) => li.children[0].textContent), ['Milk']);
-  assert.equal(it.byId.problem.textContent, 'That item is gone.');
+  assert.deepEqual([it.byId.problem.textContent, it.told()], ['Write something first.', ['Complete "Bread" was not made: That item is gone.']]);
 });
 
 test('without a stored list an item can still be added offline, and the page does not say that nothing is stored', async (t) => {

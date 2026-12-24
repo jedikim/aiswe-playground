@@ -92,6 +92,14 @@ button {
   margin: 0.5rem 0;
   color: var(--quiet);
 }
+/* Each a line of the list below, where the button goes under a text that leaves no room next to it */
+#rejected:not(:empty) {
+  margin: 0.5rem 0 1rem;
+  color: var(--wrong);
+}
+#rejected li {
+  padding: 0.5rem 0;
+}
 /* Empty and not hidden: a screen reader only hears of a change in what was on the page before */
 #offline:empty,
 #needs:empty,

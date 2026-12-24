@@ -1,10 +1,13 @@
 // The changes that wait on the device until the server has answered them. No page and no network here, so everything can be tested with plain values.
-// One is { kind: 'add', id, title }, { kind: 'done', id, title, done, today } or { kind: 'delete', id, title }, with the id and the title of its item
+// One is { kind: 'add', id, title }, { kind: 'done', id, title, done, today } or { kind: 'delete', id, title }, with the id and the title of its item.
+// One that the server has refused is kept as { kind, title, done, error } until the person dismisses it, with the reason of the server
 
 /** The longest title. The same rule as in src/list.js */
 const LONGEST = 200;
 /** What the keys of waiting changes start with. Each change has a key of its own: two tabs that write all of them as one value would overwrite each other */
 const PREFIX = 'waiting ';
+/** What the keys of refused changes start with. The rest is as it was while the change waited, so one that two tabs have sent is still told once */
+const REJECTED = 'rejected ';
 
 /** An id for a new item, with letters that the server takes. Not from crypto.randomUUID(), which browsers have only on https:// and localhost */
 export const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, '0')).join('');
@@ -18,18 +21,45 @@ export function newKey(changes) {
   return `${PREFIX}${String(last).padStart(16, '0')} ${newId()}`;
 }
 
-/** The changes that wait in this storage, each with its key, in the order in which they were made */
-export function waiting(storage) {
+/** The changes in this storage whose keys start like this, each with its key, in the order in which they were made */
+function read(storage, prefix) {
   const keys = Array.from({ length: storage.length }, (_, n) => storage.key(n));
   return keys
-    .filter((key) => key.startsWith(PREFIX))
+    .filter((key) => key.startsWith(prefix))
     .sort()
     .map((key) => ({ ...JSON.parse(storage.getItem(key)), key }));
+}
+
+/** The changes that wait for the server */
+export function waiting(storage) {
+  return read(storage, PREFIX);
+}
+
+/** The changes that the server has refused and nobody has dismissed yet */
+export function rejected(storage) {
+  return read(storage, REJECTED);
 }
 
 /** Throws when the storage is full or blocked */
 export const store = (storage, key, change) => storage.setItem(key, JSON.stringify(change));
 export const drop = (storage, key) => storage.removeItem(key);
+
+/** Keeps for the person that the server has refused this waiting change. That is there before the change is dropped, so that it is not lost when the page is closed in between. Only on a full device the change makes room for it first. Throws when there is still none */
+export function reject(storage, { key, kind, title, done }, error) {
+  const put = () => store(storage, REJECTED + key.slice(PREFIX.length), { kind, title, done, error });
+  try {
+    put();
+  } catch {
+    drop(storage, key);
+    put();
+  }
+}
+
+/** Names a change that was not made */
+export function unmade({ kind, title, done }) {
+  const does = { add: 'Add', done: done ? 'Complete' : 'Reopen', delete: 'Delete' }[kind];
+  return `${does} "${title}" was not made`;
+}
 
 /** Why the server would refuse the title of a new item, or ''. The same rule as in src/list.js */
 export function refusal({ kind, title }) {

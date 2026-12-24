@@ -5,7 +5,7 @@ import { left } from './left.js';
 import { search } from './search.js';
 import { tagged, used } from './tags.js';
 import { current, other } from './theme.js';
-import { applied, counted, drop, marked, newId, newKey, refusal, request, store, waiting } from './waiting.js';
+import { applied, counted, drop, marked, newId, newKey, refusal, reject, rejected, request, store, unmade, waiting } from './waiting.js';
 
 const at = (id) => document.getElementById(id);
 const form = at('add');
@@ -96,14 +96,16 @@ function stored() {
   }
 }
 
-/** The changes that wait on this device for the server, the oldest first. A browser that blocks storage has none */
-function unsent() {
+/** The changes on this device that `read` looks for, the oldest first. A browser that blocks storage has none */
+function onDevice(read) {
   try {
-    return waiting(localStorage);
+    return read(localStorage);
   } catch {
     return [];
   }
 }
+/** The changes that wait on this device for the server */
+const unsent = () => onDevice(waiting);
 
 /** Switches these off while offline. They point to the sentence that says why, which is empty otherwise */
 function needing(...controls) {
@@ -471,7 +473,46 @@ function notice() {
   at('offline').textContent = offline ? `You are offline: the server cannot be reached.${at('list').hidden ? '' : ` ${list}`}` : '';
 }
 
-/** Whether the page asks for the list until it comes. That begins when a request is refused while changes wait: they are sent when the list comes. It goes on when they are over without having brought the list */
+/** The notices on the page about changes that were refused, by the keys of these: the line and its button */
+const notices = new Map();
+
+/** Says which change was not made and why, with a button that dismisses it */
+function noticeOf(one) {
+  const li = document.createElement('li');
+  const text = document.createElement('span');
+  const button = document.createElement('button');
+  text.textContent = `${unmade(one)}: ${one.error}`;
+  button.type = 'button';
+  button.textContent = 'Dismiss';
+  button.setAttribute('aria-label', `Dismiss: ${unmade(one)}`);
+  button.addEventListener('click', () => {
+    button.focus();
+    drop(localStorage, one.key);
+    showRejected();
+  });
+  li.append(text, button);
+  return { li, button };
+}
+
+/** Shows the waiting changes that the server has refused, until they are dismissed. The other notices stay as they are, since a screen reader reads what is put on the page. The focus goes from a dismissed one to the next, else to the one before, else to the box for a new item */
+function showRejected() {
+  const all = onDevice(rejected);
+  for (const one of all) {
+    if (notices.has(one.key)) continue;
+    notices.set(one.key, noticeOf(one));
+    at('rejected').append(notices.get(one.key).li);
+  }
+  for (const [key, { li, button }] of notices) {
+    if (all.some((one) => one.key === key)) continue;
+    const keys = [...notices.keys()];
+    const place = keys.indexOf(key);
+    if (document.activeElement === button) (notices.get(keys[place + 1] ?? keys[place - 1])?.button ?? form.title).focus();
+    notices.delete(key);
+    at('rejected').removeChild(li);
+  }
+}
+
+/** Whether the page asks for the list until it comes. That begins when a request is refused while changes wait: they are sent when the list comes. It goes on when they are over without having brought the list. It also begins when another tab has changed something */
 let wanted = false;
 /** What asks for the list again, while offline or while it is wanted */
 let timer;
@@ -515,6 +556,8 @@ function failed(mine, e, list) {
   wanted ||= unsent().length > 0;
   const news = reached(!e.unreached, mine);
   if (news) showAll();
+  // From before the page was opened, when the first answer is a refusal. Not earlier: they name items, and the password can be wanted
+  else showRejected();
   if (locks) {
     lock(true);
     at('password').focus();
@@ -555,9 +598,10 @@ function change(method, path, body, unanswered) {
   });
 }
 
-/** Shows the list, how much is left in it, and how many changes wait for the server */
+/** Shows the list, how much is left in it, how many changes wait for the server, and which it has refused */
 function showAll() {
   show();
+  showRejected();
   const waits = unsent();
   const all = applied(items, waits);
   at('left').textContent = left(all);
@@ -622,13 +666,21 @@ function send() {
   });
 }
 
-/** Sends the waiting changes up to this key one after another, the oldest first. Each is read from the device when its turn comes. Throws when one is not answered, and sends no more then */
+/** Does this while no other tab of this browser does it. Browsers have these locks only on https:// and localhost. Elsewhere it is sent without one, and two tabs can send the same change: the server takes every change a second time without making it twice */
+const alone = (job) => (navigator.locks ? navigator.locks.request('waiting', job) : job());
+
+/** Sends the waiting changes up to this key one after another, the oldest first. Each is read from the device when its turn comes, and only while this is the one tab that sends: what another tab has sent before is no longer there then. Throws when one is not answered, and sends no more then */
 async function deliverTo(key) {
+  const next = () => unsent().find((one) => one.key <= key);
   try {
-    for (let one = unsent()[0]; one && one.key <= key; one = unsent()[0]) {
-      if (offline) throw unreached('PATCH');
-      await deliver(one);
-    }
+    // With nothing to send there is no reason to wait for another tab. And a browser that blocks storage can refuse the lock too
+    if (!next()) return;
+    await alone(async () => {
+      for (let one = next(); one; one = next()) {
+        if (offline) throw unreached('PATCH');
+        await deliver(one);
+      }
+    });
   } catch (e) {
     placed = '';
     throw e;
@@ -660,7 +712,14 @@ async function deliver(one) {
       if (rest) save(rest);
     }
     // Gone is what the person wanted a deleted one to be
-    if (!gone || one.kind !== 'delete') tell(mine, e.message);
+    if (!gone || one.kind !== 'delete') {
+      try {
+        reject(localStorage, one, e.message);
+      } catch {
+        // Then it is said at least until something else is
+        tell(mine, `${unmade(one)}: ${e.message}`);
+      }
+    }
   }
   drop(localStorage, one.key);
   // On a full device there can be room for the list only now. Where there is room keep() has written it before the drop, so that nothing is lost when the page is closed in between
@@ -759,6 +818,27 @@ async function move(moved) {
   // The number that the change has just taken. Reading the trash belongs to it, and is not newer than what the person did since
   const asked = sent;
   if ((await moved) && !at('bin').hidden) await fill(asked);
+}
+
+/** Shows what another tab of this browser has changed on the device: the list, the changes that wait and the refused ones. `key` is null when everything was taken off */
+function shared({ key }) {
+  if (key === 'theme' || key === 'text') return;
+  const list = key === 'list' && stored();
+  if (list) {
+    items = list;
+    seen = true;
+    // What this page has asked for before can be older
+    changes++;
+    notice();
+  }
+  showAll();
+  // Another tab has got an answer, so the server can be back
+  if (offline && list) run('GET');
+  if (offline || !at('login').hidden) return;
+  // An answer that was on its way to both tabs can have left an older list on the device. So the page asks once more when the other tab is done, and that also sends what it has left
+  wanted = true;
+  clearTimeout(timer);
+  askLater();
 }
 
 at('login').addEventListener('submit', async (e) => {
@@ -864,6 +944,8 @@ window.addEventListener('resize', fit);
 // What the browser thinks of the network is only a reason to ask the server
 window.addEventListener('online', () => offline && run('GET'));
 window.addEventListener('offline', () => run('GET'));
+// Only the other tabs hear of what one of them writes
+window.addEventListener('storage', shared);
 paint();
 // Before the first answer: that can also be a refusal, and then nothing else shows them
 at('waiting').textContent = counted(unsent());

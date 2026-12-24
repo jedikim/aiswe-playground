@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { applied, counted, drop, marked, newId, newKey, refusal, request, store, waiting } from '../public/waiting.js';
+import { applied, counted, drop, marked, newId, newKey, refusal, reject, rejected, request, store, unmade, waiting } from '../public/waiting.js';
 import { add, change, listed, remove } from '../src/list.js';
 
 /** As localStorage, with this in it, and in no order that means anything */
@@ -129,4 +129,53 @@ test('a full storage throws, and has nothing of the change', () => {
   };
   assert.throws(() => store(device, newKey([]), tick('a')));
   assert.deepEqual(waiting(device), []);
+});
+
+test('a refused change is named by what was not made and the title of its item', () => {
+  for (const [change, name] of [
+    [{ kind: 'add', id: 'a', title: 'Buy milk' }, 'Add "Buy milk" was not made'],
+    [{ ...tick('a'), title: 'Buy milk' }, 'Complete "Buy milk" was not made'],
+    [{ ...tick('a', false), title: 'Buy milk' }, 'Reopen "Buy milk" was not made'],
+    [{ kind: 'delete', id: 'a', title: 'Buy milk' }, 'Delete "Buy milk" was not made'],
+  ]) {
+    // Also when it was read from the device again
+    const device = storage();
+    store(device, newKey([]), change);
+    reject(device, waiting(device)[0], 'No.');
+    for (const one of [change, rejected(device)[0]]) assert.equal(unmade(one), name);
+  }
+});
+
+test('refused changes are kept with their reason, apart from those that wait, until each is taken away', () => {
+  const device = storage({ theme: 'dark' });
+  for (const id of ['a', 'b', 'c']) store(device, newKey(waiting(device)), { ...tick(id), title: id });
+  const [a, b] = waiting(device);
+  // The later one first, and one of them by two tabs
+  for (const one of [b, a, a]) reject(device, one, `No ${one.id}.`);
+  assert.equal(waiting(device).length, 3);
+  for (const { key } of [a, b]) drop(device, key);
+  assert.deepEqual(waiting(device).map(({ id }) => id), ['c']);
+  assert.deepEqual(rejected(device).map(({ title, error }) => [title, error]), [['a', 'No a.'], ['b', 'No b.']]);
+  drop(device, rejected(device)[0].key);
+  assert.deepEqual([rejected(device).map(({ title }) => title), waiting(device).length], [['b'], 1]);
+});
+
+test('on a full device a refused change makes room for what is kept of it, and for nothing else', () => {
+  for (const change of [
+    { kind: 'add', id: newId(), title: 'x'.repeat(200) },
+    { ...tick(newId()), title: 'Milk' },
+    { kind: 'delete', id: newId(), title: 'Milk' },
+  ]) {
+    const device = storage({ list: '[]' });
+    for (const one of [change, tick('next')]) store(device, newKey(waiting(device)), one);
+    const size = () => Object.entries(device.stored).reduce((sum, [key, value]) => sum + key.length + value.length, 0);
+    const limit = size();
+    const { setItem } = device;
+    device.setItem = (key, value) => {
+      if (size() + key.length + value.length > limit) throw new Error('QuotaExceededError');
+      setItem(key, value);
+    };
+    reject(device, waiting(device)[0], 'Something went wrong.');
+    assert.deepEqual([rejected(device).map(({ title }) => title), waiting(device).map(({ id }) => id), device.stored.list], [[change.title], ['next'], '[]'], change.kind);
+  }
 });

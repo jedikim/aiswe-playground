@@ -147,7 +147,7 @@ test('the offline notice and the count of the waiting changes are a status next 
   // Not hidden: what is not on the page yet cannot be heard to change
   assert.match(await (await fetch(home)).text(), /<p id="problem" role="alert"><\/p>\s*<p id="offline" role="status"><\/p>\s*<p id="waiting" role="status"><\/p>\s*<div id="list">\s*<p id="needs"><\/p>/);
   const css = await (await fetch(`${home}/style.css`)).text();
-  for (const name of ['#offline', '#waiting', '#needs', '\\.unsent']) {
+  for (const name of ['#offline', '#waiting', '#needs', '\\.unsent', '#rejected']) {
     const rules = [...css.matchAll(new RegExp(`${name}\\b[^{}]*\\{([^}]*)\\}`, 'g'))].map(([, rule]) => rule).join('');
     assert.notEqual(rules, '', name);
     // As wide as the page, as high as its text, and in its own place
@@ -157,6 +157,15 @@ test('the offline notice and the count of the waiting changes are a status next 
   // The mark is in the line under the title. That has a row of its own, in the column of the title, which gets as narrow as the page
   assert.match(css, /\n\.head \{[^}]*grid-template-columns: auto minmax\(0, 1fr\);/);
   assert.match(css, /\n\.summary \{[^}]*grid-column: 2;/);
+});
+
+test('the notices of refused changes are in a status that reads only what is new, in the part that the password form takes the place of, and wrap in the page with their buttons', async () => {
+  // They name items. Empty and not hidden, as the count of the waiting changes
+  assert.match(await (await fetch(home)).text(), /<div id="list">\s*<p id="needs"><\/p>\s*<div role="status" aria-atomic="false">\s*<ul id="rejected"><\/ul>\s*<\/div>\s*<label for="search">/);
+  const css = await (await fetch(`${home}/style.css`)).text();
+  // A button without room next to the text goes below it, and a long word in a title is broken. That is in the rules for all lines, and none for these alone changes it (see the test above)
+  assert.match(css, /\nli \{\s*display: flex;\s*flex-wrap: wrap;/);
+  assert.match(css, /\nli span \{\s*overflow-wrap: anywhere;\s*\}/);
 });
 
 test('the module of the waiting changes is served', async () => {
