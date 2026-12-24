@@ -104,9 +104,13 @@ function tagsOf(item) {
     e.preventDefault();
     // Not on the field: it was the button that was clicked, in Safari
     if (document.activeElement !== field) button.focus();
-    if (!(await run('PATCH', `/${item.id}`, { tag: field.value }))) return;
+    const tag = field.value;
+    if (!(await run('PATCH', `/${item.id}`, { tag }))) return;
+    const next = partOf(item.id, 'new tag')?.element;
+    // The person can already have typed another one
+    if (next?.value === tag) next.value = '';
     // After a press on the button the next tag can be typed, unless the person has gone somewhere else
-    if (partOf(item.id, 'add tag')?.element === document.activeElement) partOf(item.id, 'new tag').element.focus();
+    if (partOf(item.id, 'add tag')?.element === document.activeElement) next.focus();
   });
   part(item, 'new tag', field);
   part(item, 'add tag', button);
@@ -284,33 +288,50 @@ function show() {
   const found = tagged(search(items, at('search').value), picked);
   const old = parts;
   const from = old.find((p) => p.element === document.activeElement);
+  // Somebody can be typing a tag when the answer to something else comes
+  const typed = partOf(opened, 'new tag')?.element.value;
   parts = [];
   at('items').replaceChildren(...(at('sorted').checked ? byDue(found) : found).map(row));
+  const field = partOf(opened, 'new tag')?.element;
+  if (typed && field) field.value = typed;
   if (from) refocus(from, old);
   // What was being pressed is no longer there, so there is nothing to wait for
   release?.();
 }
 
-/** How many requests were sent, and which of them was refused with the reason that is on the page */
+/** How many requests were sent. Their answers can come in another order, so these are the last one that the list is from, and the last one that said what went wrong or that nothing did */
 let sent = 0;
-let refused = 0;
+let listed = 0;
+let told = 0;
+
+/** Says what went wrong with a request, or '' for nothing, unless a later one has already told how it went */
+function tell(mine, problem) {
+  if (mine < told) return;
+  told = mine;
+  at('problem').textContent = problem;
+}
 
 /** Shows the list the server answered with, after `until` when that is given, or what went wrong. Asks for the password when the server wants it */
 async function run(method, path = '', body, until) {
   const mine = ++sent;
   try {
-    items = await call(method, `/api/items${path}`, body);
+    const got = await call(method, `/api/items${path}`, body);
+    if (mine > listed) {
+      listed = mine;
+      items = got;
+    }
     if (until) await until;
-    show();
-    at('left').textContent = left(items);
-    at('left').hidden = items.length === 0;
-    at('empty').hidden = items.length > 0;
-    // An earlier request can end after a later one was refused, and that reason still counts
-    if (mine > refused) at('problem').textContent = '';
+    // The answer to a later request has this change too, and shows itself
+    if (mine === listed) {
+      show();
+      at('left').textContent = left(items);
+      at('left').hidden = items.length === 0;
+      at('empty').hidden = items.length > 0;
+    }
+    tell(mine, '');
     return true;
   } catch (e) {
-    refused = mine;
-    at('problem').textContent = e.message;
+    tell(mine, e.message);
     if (e.status === 401) {
       lock(true);
       at('password').focus();

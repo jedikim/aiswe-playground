@@ -1075,14 +1075,15 @@ async function typeAndPress(page, name, value, target) {
   target().focus();
   await settled();
 }
-/** Holds back the answers to requests whose body has this key, until the function that it gives is called */
-function hold(t, key) {
+/** Holds back the answers to requests whose body has this key, and this value when that is given, until the function that it gives is called */
+function hold(t, key, value) {
   const server = globalThis.fetch;
   let answer;
   const held = new Promise((done) => (answer = done));
   t.mock.method(globalThis, 'fetch', async (path, options) => {
     const got = await server(path, options);
-    if (options.body && key in JSON.parse(options.body)) await held;
+    const body = JSON.parse(options.body ?? '{}');
+    if (key in body && (value === undefined || body[key] === value)) await held;
     return got;
   });
   return async () => {
@@ -1105,6 +1106,7 @@ test('a refused tag right after a typed date keeps its reason and the focus on t
     assert.deepEqual(page.asked.map(({ body }) => body), [{ due: '2026-12-05' }, { tag: ' ' }]);
     assert.equal(due(page.li('Report')).value, '2026-12-05');
     assert.equal(page.byId.problem.textContent, 'Write something first.', `slow: ${slow}`);
+    assert.equal(page.form('Report').children[0].value, ' ', `slow: ${slow}`);
     focused(button(), `slow: ${slow}`);
 
     // The next thing that works takes the reason away
@@ -1112,6 +1114,101 @@ test('a refused tag right after a typed date keeps its reason and the focus on t
     assert.equal(page.byId.problem.textContent, '');
     focused(page.form('Report').children[0]);
   }
+});
+
+test('an answer that comes late does not undo what was done after it', async (t) => {
+  const page = await withTags(t, item('Milk'), DATED);
+  const answer = hold(t, 'due');
+  const button = () => removal(page.li('Report'));
+  await typeAndPress(page, 'Report', '2026-12-05', button);
+  document.on.pointerup({ target: button() });
+  button().on.click();
+  await later(5);
+  assert.deepEqual(page.titles(), ['Milk']);
+  const [milk] = page.byId.items.children;
+  await answer();
+  assert.deepEqual(page.titles(), ['Milk']);
+  assert.equal(page.byId.left.textContent, '1 item left');
+  // There is nothing new to show, so the rows are left alone
+  assert.equal(page.byId.items.children[0] === milk, true);
+  focused(title(milk));
+});
+
+test('a refusal that comes late does not replace what a later request has told', async (t) => {
+  const enter = async (page, value) => {
+    const field = due(page.open('Report'));
+    field.focus();
+    await typeDate(field, '5', value);
+    field.on.keydown({ key: 'Enter', altKey: false });
+    await settled();
+  };
+  let page = await withTags(t, DATED);
+  let answer = hold(t, 'due', '2026-02-30');
+  await enter(page, '2026-02-30');
+  await enter(page, '2026-12-05');
+  await answer();
+  assert.equal(page.byId.problem.textContent, '');
+  assert.equal(due(page.li('Report')).value, '2026-12-05');
+
+  page = await withTags(t, DATED);
+  answer = hold(t, 'due', '2026-02-30');
+  await enter(page, '2026-02-30');
+  await page.put('Report', ' ');
+  await answer();
+  assert.equal(page.byId.problem.textContent, 'Write something first.');
+
+  // In their own order the last one counts as well
+  await enter(page, '2026-02-31');
+  assert.equal(page.byId.problem.textContent, 'Pick a real date.');
+});
+
+test('the password is asked for also when the answer that wants it comes late', async (t) => {
+  const page = await withTags(t, DATED);
+  const server = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (path, options) => (options.body.includes('"due"') ? refused() : server(path, options)));
+  const answer = hold(t, 'due');
+  await pick(due(page.open('Report')), '2026-12-05');
+  await page.put('Report', 'home');
+  assert.equal(page.byId.list.hidden, undefined);
+  await answer();
+  assert.deepEqual([page.byId.login.hidden, page.byId.list.hidden], [false, true]);
+  focused(page.byId.password);
+});
+
+test('a tag that is being typed stays in its field when the answer to something else comes', async (t) => {
+  const page = await withTags(t, item('Milk'), DATED);
+  const field = () => page.form('Report').children[0];
+  const submit = async () => {
+    page.form('Report').on.submit({ preventDefault() {} });
+    await settled();
+  };
+  const answer = hold(t, 'due');
+  await typeAndPress(page, 'Report', '2026-12-05', field);
+  document.on.pointerup({ target: field() });
+  const old = field();
+  old.value = 'wo';
+  await answer();
+  assert.equal(field() === old, false);
+  focused(field());
+  field().value += 'rk';
+  await submit();
+  assert.deepEqual(page.asked.map(({ body }) => body), [{ due: '2026-12-05' }, { tag: 'work' }]);
+  assert.deepEqual(page.tags('Report'), ['work']);
+  assert.equal(field().value, '');
+
+  // What was typed after the tag was sent is not the tag that was put on
+  const answerTag = hold(t, 'tag');
+  field().value = 'home';
+  await submit();
+  field().value = 'desk';
+  await answerTag();
+  assert.deepEqual(page.tags('Report'), ['work', 'home']);
+  assert.equal(field().value, 'desk');
+
+  // It belongs to this item, and is gone once that is closed
+  title(page.li('Milk')).on.click();
+  assert.notEqual(page.form('Milk').children[0].value, 'desk');
+  assert.notEqual(field().value, 'desk');
 });
 
 test('after putting on a tag the focus stays where the person went before the answer', async (t) => {
