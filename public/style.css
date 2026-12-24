@@ -76,6 +76,7 @@ button {
   min-height: 1.5rem;
   margin: 0.5rem 0;
   color: var(--wrong);
+  overflow-wrap: anywhere;
 }
 ul {
   margin: 0;
@@ -259,7 +260,13 @@ li button {
 #actions:disabled > * {
   opacity: 0.5;
 }
-#actions:disabled button {
+/* While a change of many items is not answered yet. Only where the rule above does not make it faint already */
+#actions:enabled [aria-disabled='true'],
+#undo[aria-disabled='true'] {
+  opacity: 0.5;
+}
+#actions:disabled button,
+[aria-disabled='true'] {
   cursor: default;
 }
 .late .title,

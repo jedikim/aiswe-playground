@@ -86,6 +86,13 @@ test('what is in the bar is high enough for a finger, wraps instead of getting w
   const [, row] = css.match(/\n#actions \.row \{([^}]*)\}/);
   for (const rule of ['flex-wrap: wrap', 'min-width: 0']) assert.ok(row.includes(` ${rule};`), rule);
   assert.match(css, /\n#actions:disabled > \* \{\s*opacity: 0\.5;\s*\}/);
+  // While a change is not answered yet
+  assert.match(css, /\n#actions:enabled \[aria-disabled='true'\],\n#undo\[aria-disabled='true'\] \{\s*opacity: 0\.5;\s*\}/);
+});
+
+test('the reason for a refusal, which can have a long title in it, goes on to the next line instead of making the page wider', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  assert.match(css, /\n#problem \{[^}]*(?<![\w-])overflow-wrap: anywhere;/);
 });
 
 test('while selecting the rows are high enough for a finger, and the bar stays at the bottom of the window and wraps', async () => {

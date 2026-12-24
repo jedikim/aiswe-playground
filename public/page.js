@@ -16,6 +16,8 @@ let picked = [];
 let opened = null;
 /** Whether the person is selecting items. All rows are closed then, and `opened` waits for the end */
 let selecting = false;
+/** How many times the selecting began, so that an answer from before the last time can be told apart */
+let round = 0;
 /** The ids of the selected items, which are all on the page */
 const selected = new Set();
 /** The tag that was being typed in the open item when the selecting began */
@@ -381,7 +383,10 @@ function tally() {
 
 /** Starts or ends the selecting, with nothing selected. The rows are made for something else then, so the focus must have left them */
 function choose(on) {
-  if (on) unfinished = partOf(opened, 'new tag')?.element.value ?? '';
+  if (on) {
+    round++;
+    unfinished = partOf(opened, 'new tag')?.element.value ?? '';
+  }
   selecting = on;
   selected.clear();
   at('select').setAttribute('aria-pressed', String(on));
@@ -551,6 +556,16 @@ let undo = null;
 /** Whether a change of many items or its undoing is not answered yet. The same one twice would leave nothing to undo, so until then another press does nothing */
 let waiting = false;
 
+/** Sends a change of many items, or its undoing. Until the answer the buttons for both are off. Not with `disabled`, which would take the focus from the one that was pressed */
+function sendMany(path, body) {
+  const wait = (on) => {
+    waiting = on;
+    for (const id of [...Object.keys(ACTIONS), 'undo']) at(id).setAttribute('aria-disabled', String(on));
+  };
+  wait(true);
+  return change('POST', path, body).finally(() => wait(false));
+}
+
 /** Shows the button that undoes this, or takes it away for null, and then the focus does not go with it */
 function offer(next) {
   const held = document.activeElement === at('undo');
@@ -562,22 +577,25 @@ function offer(next) {
 /** Does one thing to all selected items, which ends the selecting, or shows what went wrong and leaves them selected. `done` tells what was done to that many items */
 async function bulk(input, done) {
   if (waiting) return;
-  waiting = true;
   const mine = ++sent;
+  const began = round;
   const trash = input.action === 'trash';
   try {
-    const got = await change('POST', '/api/bulk', { ids: [...selected], ...input });
+    const got = await sendMany('/api/bulk', { ids: [...selected], ...input });
     changes++;
     items = got.items;
     offer(got.undo ? { token: got.undo, trash } : null);
-    at('due').value = '';
-    at('tag').value = '';
-    if (selecting) {
-      const now = document.activeElement;
-      // The bar and the rows go away. The person can also have gone to what stays, like the search field
-      const goes = now === document.body || at('bar').contains(now) || parts.some((p) => p.element === now);
-      if (goes) at(undo ? 'undo' : 'select').focus();
-      choose(false);
+    // Else the person has begun to select again, and what is selected and typed now is for the next change
+    if (round === began) {
+      at('due').value = '';
+      at('tag').value = '';
+      if (selecting) {
+        const now = document.activeElement;
+        // The bar and the rows go away. The person can also have gone to what stays, like the search field
+        const goes = now === document.body || at('bar').contains(now) || parts.some((p) => p.element === now);
+        if (goes) at(undo ? 'undo' : 'select').focus();
+        choose(false);
+      }
     }
     accepted(mine);
     at('result').textContent = `${done(got.changed)}${got.skipped ? `, skipped ${got.skipped}` : ''}.`;
@@ -587,17 +605,15 @@ async function bulk(input, done) {
     // The bar is there wherever the person is in the list, the reason is above it
     at('problem').scrollIntoView({ block: 'nearest' });
   }
-  waiting = false;
 }
 
 /** Undoes the last change of many items. The button stays when that can still be tried again */
 async function takeBack() {
   if (waiting) return;
-  waiting = true;
   const mine = ++sent;
   const { token, trash } = undo;
   try {
-    const got = await change('POST', '/api/bulk/undo', { undo: token });
+    const got = await sendMany('/api/bulk/undo', { undo: token });
     changes++;
     items = got.items;
     offer(null);
@@ -610,7 +626,6 @@ async function takeBack() {
     // After the focus has moved, which scrolls too. The reason is above the button, and on a phone out of the window
     at('problem').scrollIntoView({ block: 'nearest' });
   }
-  waiting = false;
 }
 
 at('login').addEventListener('submit', async (e) => {

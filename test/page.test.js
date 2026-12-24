@@ -2820,6 +2820,105 @@ test('a second press before the answer sends nothing more, so that what was done
   assert.deepEqual(page.says(), ['Finished 1.', '']);
 });
 
+/** Whether each button that changes many items, and the one that undoes it, is off because the one before is not answered yet */
+const off = ({ byId }) => ['finish', 'set-due', 'clear-due', 'add-tag', 'to-trash', 'undo'].map((id) => byId[id].attributes['aria-disabled'] === 'true');
+const [NONE_OFF, ALL_OFF] = [false, true].map((on) => Array(6).fill(on));
+
+test('an answer that comes after the person began to select again leaves what is selected and typed now, and the focus', async (t) => {
+  for (const again of [() => press('Escape'), (page) => page.byId.select.on.click()]) {
+    const page = await withBulk(t, item('Milk'), item('Tea'));
+    const { byId } = page;
+    await page.select('Milk');
+    const answer = hold(t, 'ids');
+    await click(byId.finish);
+    again(page);
+    await page.select('Tea');
+    byId.tag.value = 'work';
+    byId.due.value = '9999-12-31';
+    byId.tag.focus();
+    await answer();
+    assert.deepEqual([page.selecting(), selection(page), byId.count.textContent], [true, ['Tea'], '1 selected']);
+    assert.deepEqual([byId.tag.value, byId.due.value], ['work', '9999-12-31']);
+    focused(byId.tag);
+    // The rest is as after any other answer
+    assert.deepEqual(page.li('Milk').classList.names, ['done']);
+    assert.deepEqual([page.says(), byId.undo.hidden], [['Finished 1.', ''], false]);
+
+    page.sent();
+    await click(byId['add-tag']);
+    assert.deepEqual(page.sent().map(({ body }) => body), [{ ids: ['Tea'], action: 'tag', tag: 'work' }]);
+    assert.deepEqual([page.selecting(), byId.tag.value, byId.due.value], [false, '', '']);
+    focused(byId.undo);
+    await click(byId.undo);
+    assert.deepEqual(page.sent().map(({ body }) => body), [{ undo: 'token 2' }]);
+  }
+
+  // Without selecting again, what was typed for the change goes with it
+  const page = await withBulk(t, item('Milk'));
+  await page.select('Milk');
+  page.byId.tag.value = 'shop';
+  const answer = hold(t, 'ids');
+  await click(page.byId['add-tag']);
+  press('Escape');
+  await answer();
+  assert.equal(page.byId.tag.value, '');
+});
+
+test('while a change of many items is not answered yet the button to undo the one before is off, and then it undoes the last one', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Tea'));
+  const { byId } = page;
+  await page.select('Milk');
+  await click(byId.finish);
+  assert.deepEqual(off(page), NONE_OFF);
+  await page.select('Tea');
+  page.sent();
+  const answer = hold(t, 'ids');
+  await click(byId.finish);
+  assert.deepEqual(off(page), ALL_OFF);
+  // It is not disabled, or the browser would take the focus from it
+  assert.equal(byId.finish.disabled, undefined);
+  focused(byId.finish);
+  await click(byId.undo);
+  assert.deepEqual(page.sent().map(({ path }) => path), ['/api/bulk']);
+  await answer();
+  assert.deepEqual([off(page), byId.undo.hidden], [NONE_OFF, false]);
+  focused(byId.undo);
+  await click(byId.undo);
+  assert.deepEqual(page.sent().map(({ body }) => body), [{ undo: 'token 2' }]);
+  assert.deepEqual(['Milk', 'Tea'].map((name) => page.li(name).classList.names), [['done'], []]);
+});
+
+test('while an undoing is not answered yet the buttons that change many items are off, whatever is selected, and then they work again, also after a refusal', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Tea'));
+  const { byId, instead } = page;
+  for (const refusal of [json(500, { error: 'Something went wrong.' }), null]) {
+    if (refusal) {
+      await page.select('Milk');
+      await click(byId.finish);
+      instead.push(refusal);
+    }
+    page.sent();
+    const answer = hold(t, 'undo');
+    await click(byId.undo);
+    assert.deepEqual(off(page), ALL_OFF);
+    focused(byId.undo);
+    await page.select('Tea');
+    // Selecting makes them usable, but not now
+    assert.deepEqual([byId.actions.disabled, off(page)], [false, ALL_OFF]);
+    await click(byId.finish);
+    assert.deepEqual(page.sent().map(({ path }) => path), ['/api/bulk/undo']);
+    await answer();
+    assert.deepEqual([off(page), byId.undo.hidden, byId.problem.textContent], [NONE_OFF, !refusal, refusal ? 'Something went wrong.' : '']);
+    assert.deepEqual([page.selecting(), selection(page), byId.actions.disabled], [true, ['Tea'], false]);
+    focused(byId.finish);
+    if (refusal) await click(byId.select);
+  }
+  await click(byId.finish);
+  assert.deepEqual(page.sent().map(({ body }) => body.ids), [['Tea']]);
+  assert.deepEqual(['Milk', 'Tea'].map((name) => page.li(name).classList.names), [[], ['done']]);
+  focused(byId.undo);
+});
+
 test('the answer moves the focus only from what goes away, not from where the person went in the meantime', async (t) => {
   const page = await withBulk(t, item('Milk'), item('Tea'));
   const { byId } = page;
