@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { add, change, expire, listed, ListError, LONGEST, LONGEST_TAG, MOST_TAGS, remove, restore, search, tagged, trash } from '../src/list.js';
+import { add, addAll, change, expire, listed, ListError, LONGEST, LONGEST_TAG, MOST_AT_ONCE, MOST_TAGS, remove, restore, search, tagged, trash } from '../src/list.js';
 
 const made = (id) => ({ id, now: '2026-01-02T03:04:05.000Z' });
 const two = add(add([], { title: 'Milk' }, made('a')), { title: 'Bread' }, made('b'));
@@ -320,4 +320,166 @@ test('nothing is added for an item that does not repeat, that is not finished, o
   const items = repeating('2026-01-31', 'daily');
   assert.deepEqual(change(items, '0', { title: 'Gas', done: false, today: '2026-01-31' }, made('c')), [{ ...items[0], title: 'Gas' }]);
   assert.deepEqual(remove(items, '0', { now: DELETED }), [{ ...items[0], deleted: DELETED }]);
+});
+
+const IMPORTED = '2026-04-01T08:00:00.000Z';
+/** Brings a file into the list. New ids are new-1, new-2 and so on, and the other id for 'a' is 'a-x' */
+const bring = (items, file) => {
+  let count = 0;
+  return addAll(items, file, { newId: () => `new-${++count}`, otherId: (id) => `${id}-x`, now: IMPORTED });
+};
+const ids = (items) => items.map((i) => i.id);
+
+test('the items of a file go last, in their order, and what was there stays as it is', () => {
+  const items = add(remove(tag(two, 'a', 'work'), 'a', { now: DELETED }), { title: 'Eggs' }, made('c'));
+  const before = structuredClone(items);
+  const file = [{ id: 'z', title: 'Zucchini' }, { id: 'd', title: 'Dates' }, { id: 'm', title: 'Mint' }];
+  const after = bring(items, file);
+  assert.deepEqual(after.slice(0, 3), before);
+  assert.deepEqual(ids(after), ['b', 'a', 'c', 'z', 'd', 'm']);
+  assert.deepEqual(items, before);
+  assert.deepEqual(bring(items, []), before);
+});
+
+test('an item from a file keeps everything it has', () => {
+  const file = [
+    // The 28th that February made of the 31st
+    { id: 'Rent_1-a', title: '월세, "gas" 🏠', done: true, created: '2025-12-31T23:59:59.999Z', due: '2026-02-28', tags: ['Money', '우리 집'], repeat: 'monthly', repeatDay: 31, repeated: true },
+    { id: 'b', title: 'Bins', done: false, created: '2026-01-01T00:00:00.000Z', due: '2026-03-03', repeat: 'weekly' },
+    { id: 'c', title: 'Eggs', done: true, created: '2026-01-02T00:00:00.000Z', repeated: true },
+  ];
+  assert.deepEqual(bring([], file), file);
+  assert.deepEqual(bring([], JSON.parse(JSON.stringify(file))), file);
+});
+
+test('an item from a file needs only a title', () => {
+  assert.deepEqual(bring(two, [{ title: ' Eggs ' }, { title: 'Eggs' }]).slice(2), [
+    { id: 'new-1', title: 'Eggs', done: false, created: IMPORTED },
+    { id: 'new-2', title: 'Eggs', done: false, created: IMPORTED },
+  ]);
+});
+
+test('an item from a file has nothing in it that an item of the list would not have', () => {
+  const item = { id: 'c', title: 'Eggs', done: false, created: IMPORTED };
+  const only = (more) => bring([], [{ ...item, ...more }])[0];
+  assert.deepEqual(only({ deleted: DELETED, gone: DELETED, position: 1, tags: [], repeated: false, repeatDay: 5 }), item);
+  assert.deepEqual(only({ tags: [' Work ', 'home', 'WORK'] }), { ...item, tags: ['Work', 'home'] });
+  assert.deepEqual(only({ due: '2026-01-31', repeat: 'monthly' }), { ...item, due: '2026-01-31', repeat: 'monthly', repeatDay: 31 });
+  assert.deepEqual(only({ due: '2026-01-31', repeat: 'daily', repeatDay: 31 }), { ...item, due: '2026-01-31', repeat: 'daily' });
+  const tags = Array.from({ length: MOST_TAGS }, (_, n) => String(n).repeat(LONGEST_TAG));
+  assert.deepEqual(only({ title: 'x'.repeat(LONGEST), tags: [...tags, tags[0]] }), { ...item, title: 'x'.repeat(LONGEST), tags });
+});
+
+test('an item that is in the list already is skipped, and so is a whole file the second time', () => {
+  const file = [{ id: 'b', title: 'Rye', done: true }, { id: 'c', title: 'Eggs' }, { id: 'd', title: 'Dates' }];
+  const once = bring(two, file);
+  assert.deepEqual(once, [...two, ...file.slice(1).map((i) => ({ ...i, done: false, created: IMPORTED }))]);
+  assert.deepEqual(bring(once, file), once);
+});
+
+test('of two items with the same id in one file only the first is added', () => {
+  const after = bring(two, [{ id: 'c', title: 'Eggs' }, { id: 'd', title: 'Dates' }, { id: 'c', title: 'Cherries' }]);
+  assert.deepEqual(after.slice(2).map((i) => i.title), ['Eggs', 'Dates']);
+  const left = remove(two, 'a', { now: DELETED });
+  assert.deepEqual(ids(bring(left, [{ id: 'a', title: 'Milk' }, { id: 'a', title: 'Oat milk' }])), ['b', 'a', 'a-x']);
+});
+
+test('an item whose id is in the trash is added with another id, and the deleted one can still be restored', () => {
+  const left = remove(two, 'a', { now: DELETED });
+  const after = bring(left, [{ id: 'a', title: 'Oat milk' }]);
+  assert.deepEqual(after, [...left, { id: 'a-x', title: 'Oat milk', done: false, created: IMPORTED }]);
+  assert.deepEqual(trash(after), trash(left));
+  assert.deepEqual(listed(restore(after, 'a')), [two[1], after[2], two[0]]);
+});
+
+test('an item whose id is in the trash is added only once, however often its file comes', () => {
+  const file = [{ id: 'a', title: 'Milk' }];
+  const once = bring(remove(two, 'a', { now: DELETED }), file);
+  assert.deepEqual(bring(once, file), once);
+  // Now the other id is in the trash too
+  const again = bring(remove(once, 'a-x', { now: DELETED }), file);
+  assert.deepEqual(ids(listed(again)), ['b', 'a-x-x']);
+  assert.deepEqual(ids(trash(again)), ['a-x', 'a']);
+  assert.deepEqual(bring(again, file), again);
+});
+
+test('no item is lost when another one of the file got its id because of the trash', () => {
+  const a = { id: 'a', title: 'Milk' };
+  const x = { id: 'a-x', title: 'Oat milk' };
+  const one = remove(two, 'a', { now: DELETED });
+  const both = remove(bring(one, [a]), 'a-x', { now: DELETED });
+  for (const items of [one, both]) {
+    for (const file of [[a, x], [x, a]]) {
+      const after = bring(items, file);
+      assert.deepEqual(after.slice(items.length).map((i) => i.title), file.map((i) => i.title));
+      assert.equal(new Set(ids(after)).size, after.length);
+      assert.deepEqual(bring(after, file), after);
+    }
+  }
+});
+
+test('how many were added is how much longer the list got, and the rest of the file was skipped', () => {
+  const items = remove(add(two, { title: 'Eggs' }, made('c')), 'a', { now: DELETED });
+  // In the list, in the trash, new, new without an id, and in this file before
+  const file = [{ id: 'b', title: 'Bread' }, { id: 'a', title: 'Milk' }, { id: 'd', title: 'Dates' }, { title: 'Figs' }, { id: 'd', title: 'Dates' }];
+  const count = (before, after) => ({ added: after.length - before.length, skipped: file.length - (after.length - before.length) });
+  const after = bring(items, file);
+  assert.deepEqual(after.slice(3).map((i) => i.title), ['Milk', 'Dates', 'Figs']);
+  assert.deepEqual(count(items, after), { added: 3, skipped: 2 });
+  file.splice(3, 1);
+  assert.deepEqual(count(after, bring(after, file)), { added: 0, skipped: 4 });
+});
+
+test('with one wrong item nothing of the file is added, and the message says which one and why', () => {
+  const before = structuredClone(two);
+  const title = 'Eggs';
+  const due = '2026-01-31';
+  const id = 'Write the id as text with only A-Z, a-z, 0-9, _ and -.';
+  const repeatDay = 'Pick a day of the month from 1 to 31.';
+  for (const [wrong, why] of [
+    [{ title: ' ' }, 'Write something first.'],
+    [{}, 'Write something first.'],
+    [null, 'Write something first.'],
+    ['Eggs', 'Write something first.'],
+    [{ title: 'x'.repeat(LONGEST + 1) }, 'Keep it to 200 characters.'],
+    [{ title, due: '2026-02-30' }, 'Pick a real date.'],
+    [{ title, due: '' }, 'Pick a real date.'],
+    [{ title, repeat: 'daily' }, 'Set a due date first.'],
+    [{ title, due, repeat: 'yearly' }, 'Repeat it daily, weekly or monthly.'],
+    [{ title, due, repeat: 'monthly', repeatDay: 0 }, repeatDay],
+    [{ title, due, repeat: 'monthly', repeatDay: 32 }, repeatDay],
+    [{ title, due, repeat: 'monthly', repeatDay: 1.5 }, repeatDay],
+    [{ title, due, repeat: 'monthly', repeatDay: '31' }, repeatDay],
+    [{ title, tags: Array.from({ length: MOST_TAGS + 1 }, (_, n) => `Tag ${n}`) }, 'Keep it to 10 tags.'],
+    [{ title, tags: ['x'.repeat(LONGEST_TAG + 1)] }, 'Keep it to 30 characters.'],
+    [{ title, tags: ['work', 7] }, 'Write something first.'],
+    [{ title, tags: 'work' }, 'Write the tags as a list.'],
+    [{ title, done: 'true' }, 'Write done as true or false.'],
+    [{ title, done: 1 }, 'Write done as true or false.'],
+    [{ title, repeated: 'no' }, 'Write repeated as true or false.'],
+    [{ title, created: 'yesterday' }, 'Write created as a date.'],
+    [{ title, created: 1767323045000 }, 'Write created as a date.'],
+    [{ title, id: 'a/b' }, id],
+    [{ title, id: '우유' }, id],
+    [{ title, id: '' }, id],
+    [{ title, id: 'c\n' }, id],
+    [{ title, id: 7 }, id],
+    // Also one that would be skipped
+    [{ title: '', id: 'a' }, 'Write something first.'],
+  ]) {
+    const file = [{ title: 'Dates' }, { id: 'f', title: 'Figs' }, wrong, { title: 'Mint' }];
+    assert.throws(() => bring(two, file), { constructor: ListError, status: 400, message: `Item 3: ${why}` }, JSON.stringify(wrong));
+  }
+  assert.deepEqual(two, before);
+});
+
+test('a file brings up to 5,000 items, also counting those that are skipped, and has to be a list', () => {
+  const file = Array.from({ length: MOST_AT_ONCE }, (_, n) => ({ id: `i${n}`, title: `Item ${n}` }));
+  assert.equal(file.length, 5000);
+  const after = bring(two, file);
+  assert.deepEqual(ids(after), ['a', 'b', ...ids(file)]);
+  assert.throws(() => bring(after, [...file, file[0]]), { constructor: ListError, status: 400, message: 'Keep it to 5000 items at once.' });
+  for (const wrong of [undefined, null, {}, { length: 1, 0: file[0] }, 'Eggs', 7]) {
+    assert.throws(() => bring(two, wrong), { constructor: ListError, status: 400, message: 'Send a list of items.' }, String(wrong));
+  }
 });

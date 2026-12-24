@@ -2,6 +2,8 @@
 export const LONGEST = 200;
 export const LONGEST_TAG = 30;
 export const MOST_TAGS = 10;
+/** How many items one file can bring */
+export const MOST_AT_ONCE = 5000;
 const REPEATS = ['daily', 'weekly', 'monthly'];
 /** How long a deleted item stays in the trash: 30 days, in milliseconds */
 const KEPT = 30 * 24 * 60 * 60 * 1000;
@@ -27,6 +29,16 @@ function day(due) {
   if (!date || Number.isNaN(date.getTime()) || !date.toISOString().startsWith(due)) throw new ListError(400, 'Pick a real date.');
   return due;
 }
+
+/** One of the three ways to repeat, for an item that is due on this day */
+function rhythm(repeat, due) {
+  if (!REPEATS.includes(repeat)) throw new ListError(400, 'Repeat it daily, weekly or monthly.');
+  if (!due) throw new ListError(400, 'Set a due date first.');
+  return repeat;
+}
+
+/** The day of the month to keep to when nobody said another one */
+const dayOfMonth = (due) => Number(due.slice(8));
 
 /** The due date after this one: whole steps on, and the first that is later than today. In UTC as in day, so the time zone of the server makes no difference */
 function following({ due, repeat, repeatDay }, today) {
@@ -101,14 +113,11 @@ export function change(items, id, { title, done, due, tag, untag, repeat, today 
   };
   if (due === null) delete next.due;
   if (!tags.length) delete next.tags;
-  if (repeat !== undefined && repeat !== null) {
-    if (!REPEATS.includes(repeat)) throw new ListError(400, 'Repeat it daily, weekly or monthly.');
-    if (!next.due) throw new ListError(400, 'Set a due date first.');
-  }
+  if (repeat !== undefined && repeat !== null) rhythm(repeat, next.due);
   if (!next.due || next.repeat === null) delete next.repeat;
   if (next.repeat !== 'monthly') delete next.repeatDay;
   // Only then: the 28th that February made of the 31st must not become the day to keep
-  else if (repeat !== undefined || next.due !== item.due) next.repeatDay = Number(next.due.slice(8));
+  else if (repeat !== undefined || next.due !== item.due) next.repeatDay = dayOfMonth(next.due);
 
   const all = items.map((i) => (i === item ? next : i));
   if (!next.repeat || !next.done || item.done) return all;
@@ -130,6 +139,62 @@ export function restore(items, id) {
   const item = find(items.filter(inTrash), id);
   const { deleted, ...rest } = item;
   return [...items.filter((i) => i !== item), rest];
+}
+
+function flag(value, name) {
+  if (typeof value !== 'boolean') throw new ListError(400, `Write ${name} as true or false.`);
+  return value;
+}
+
+/** An item from a file, checked and with nothing in it that an item of the list does not have. Only the title has to be there. Without an id it comes back without one */
+function read(item, now) {
+  const { id, title, done = false, created = now, due, tags = [], repeat, repeatDay, repeated = false } = item ?? {};
+  const next = { title: clean(title), done: flag(done, 'done'), created };
+  // The letters that the path /api/items/<id> takes. With others nobody could change or delete the item
+  if (id !== undefined && !(typeof id === 'string' && /^[\w-]+$/.test(id))) throw new ListError(400, 'Write the id as text with only A-Z, a-z, 0-9, _ and -.');
+  if (id !== undefined) next.id = id;
+  if (typeof created !== 'string' || Number.isNaN(Date.parse(created))) throw new ListError(400, 'Write created as a date.');
+  if (due !== undefined) next.due = day(due);
+  if (!Array.isArray(tags)) throw new ListError(400, 'Write the tags as a list.');
+  if (tags.length) next.tags = tags.reduce((all, tag) => withTag(all, tag), []);
+  if (repeat !== undefined) next.repeat = rhythm(repeat, next.due);
+  if (repeatDay !== undefined && !(Number.isInteger(repeatDay) && repeatDay >= 1 && repeatDay <= 31)) throw new ListError(400, 'Pick a day of the month from 1 to 31.');
+  if (repeat === 'monthly') next.repeatDay = repeatDay ?? dayOfMonth(next.due);
+  if (flag(repeated, 'repeated')) next.repeated = true;
+  return next;
+}
+
+/**
+ * Adds the items of a file at the end, in their order, or none of them when one is wrong.
+ * An item is skipped when its id is in the list already, or was in the file before. One whose id is in the trash gets another id, so that both can be in the list.
+ * How many were added is how much longer the list got: `after.length - items.length`. The rest of the file was skipped: `file.length` less that number.
+ * `newId()` gives an id to an item without one. `otherId(id)` gives the id to take instead of one in the trash, and has to give the same for the same id:
+ * that is how an item is known when its file comes a second time
+ */
+export function addAll(items, file, { newId, otherId, now }) {
+  if (!Array.isArray(file)) throw new ListError(400, 'Send a list of items.');
+  if (file.length > MOST_AT_ONCE) throw new ListError(400, `Keep it to ${MOST_AT_ONCE} items at once.`);
+  const all = file.map((item, n) => {
+    try {
+      return read(item, now);
+    } catch (e) {
+      throw e instanceof ListError ? new ListError(e.status, `Item ${n + 1}: ${e.message}`) : e;
+    }
+  });
+
+  const there = new Set(listed(items).map((i) => i.id));
+  const deleted = new Set(items.filter(inTrash).map((i) => i.id));
+  const seen = new Set();
+  const added = new Map();
+  for (const item of all) {
+    let id = item.id ?? newId();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    // Also when another item of this file has just taken the id: these are two items, and none may get lost
+    while (deleted.has(id) || added.has(id)) id = otherId(id);
+    if (!there.has(id)) added.set(id, { ...item, id });
+  }
+  return [...items, ...added.values()];
 }
 
 /** What is in the trash, the last deleted first, each with the time when it is gone for good */
