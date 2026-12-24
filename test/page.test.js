@@ -405,6 +405,36 @@ test('the button makes a share link of the address of the page, and a new one ta
   assert.deepEqual(asked.slice(2), ['POST /api/share', 'POST /api/share']);
 });
 
+test('a press while a new share link is on its way asks for no other one, and the button works again after the answer', async (t) => {
+  const { byId, asked, server, sees } = await visited(t, 'share-twice');
+  const waiting = [];
+  server['/api/share'] = () => new Promise((resolve) => waiting.push(resolve));
+  const press = async () => {
+    byId.make.on.click();
+    await settled();
+  };
+  const posts = () => asked.filter((a) => a === 'POST /api/share').length;
+
+  await press();
+  await press();
+  assert.equal(posts(), 1);
+  waiting.shift()(json(200, { share: 'one' })());
+  await settled();
+  assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=one']);
+
+  // Also after an answer that says no
+  await press();
+  assert.equal(posts(), 2);
+  waiting.shift()(json(500, { error: 'Something went wrong.' })());
+  await settled();
+  assert.equal(byId.problem.textContent, 'Something went wrong.');
+  await press();
+  assert.equal(posts(), 3);
+  waiting.shift()(json(200, { share: 'two' })());
+  await settled();
+  assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=two']);
+});
+
 test('a share link that was made before is shown', async (t) => {
   const { sees } = await visited(t, 'share-made', { share: json(200, { share: 'one' }) });
   assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=one']);

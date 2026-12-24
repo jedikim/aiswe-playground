@@ -143,7 +143,18 @@ at('login').addEventListener('submit', async (e) => {
   form.title.focus();
   offer('GET');
 });
-at('make').addEventListener('click', () => offer('POST'));
+/** Whether a new share link is on its way */
+let making = false;
+at('make').addEventListener('click', async () => {
+  // Two answers could arrive the wrong way round, and leave the link that was cut on the page. Not disabled: that takes the focus off the button
+  if (making) return;
+  making = true;
+  try {
+    await offer('POST');
+  } finally {
+    making = false;
+  }
+});
 
 /** Puts the chosen theme on the page, or leaves it to the device, and the text size. Each button says what a press switches to */
 function paint() {
