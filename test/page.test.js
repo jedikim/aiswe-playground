@@ -503,6 +503,36 @@ test('restoring into an empty list shows the item and what is left', async (t) =
   assert.deepEqual([byId.left.hidden, byId.empty.hidden], [false, true]);
 });
 
+test('two items restored right after each other are both in the list, also when the first answer is slow', async (t) => {
+  const { byId, toggle, listed, trashed } = await withTrash(t, 'both');
+  const tea = { id: 'c', title: 'Tea', done: false };
+  await toggle(json(200, [inTrash(MILK), inTrash(tea)]));
+
+  // A server that restores at once, and whose first answer takes long to arrive
+  const slow = Promise.withResolvers();
+  const list = [];
+  let trash = [MILK, tea];
+  t.mock.method(globalThis, 'fetch', async (path, { method }) => {
+    if (method === 'GET') return json(200, trash.map((i) => inTrash(i)))();
+    const item = trash.find((i) => path === `/api/trash/${i.id}/restore`);
+    trash = trash.filter((i) => i !== item);
+    list.push(item);
+    const answer = json(200, [...list])();
+    if (item === MILK) await slow.promise;
+    return answer;
+  });
+  const [first, second] = byId.deleted.children;
+  first.children[2].on.click();
+  second.children[2].on.click();
+  await settled();
+  slow.resolve();
+  await settled();
+  assert.deepEqual(listed(), ['Milk', 'Tea']);
+  assert.equal(byId.left.textContent, '2 items left');
+  assert.deepEqual(trashed(), []);
+  assert.equal(byId.none.hidden, false);
+});
+
 // What the server answers to a request that is overtaken by a later one
 const overtaken = { list: json(200, []), error: json(500, { error: 'Something went wrong.' }), password: refused };
 

@@ -103,13 +103,22 @@ function failed(e) {
 
 /** How many changes the server has accepted */
 let changes = 0;
+/** The last change, done when the server has answered it */
+let last = Promise.resolve();
+
+/** Sends a change after the ones before it are answered, also when they were refused. So the last answer has the newest list */
+function change(...request) {
+  const answer = last.then(() => call(...request));
+  last = answer.catch(() => {});
+  return answer;
+}
 
 /** Shows the list the server answered with, or what went wrong. A list asked for before an accepted change is out of date, so nothing is done with it */
 async function run(method, path = '/api/items', body) {
   const before = changes;
   const outdated = () => method === 'GET' && changes !== before;
   try {
-    const got = await call(method, path, body);
+    const got = await (method === 'GET' ? call : change)(method, path, body);
     if (outdated()) return true;
     if (method !== 'GET') changes++;
     items = got;
