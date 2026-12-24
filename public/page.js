@@ -113,8 +113,14 @@ async function run(method, path = '', body) {
   }
 }
 
-/** Shows the button that makes a share link, and the link if there is one. GET asks for the link of now, POST for a new one, DELETE for none */
-async function offer(method) {
+/** Done when everything that was asked about the share link so far is answered */
+let answered = Promise.resolve();
+/**
+ * Shows the button that makes a share link, and the link if there is one. GET asks for the link of now, POST for a new one, DELETE for none.
+ * Asks only after the answer before: two could arrive the wrong way round, and leave a link that was cut on the page
+ */
+const offer = (method) => (answered = answered.then(() => ask(method)));
+async function ask(method) {
   try {
     const { share } = await call(method, '/api/share');
     // The button that was pressed goes away, and would take the focus with it
@@ -124,8 +130,8 @@ async function offer(method) {
     at('share').hidden = false;
     at('problem').textContent = '';
   } catch (e) {
-    // Without a password on the server there is nothing to share, and nothing wrong
-    if (e.status !== 404) failed(e);
+    // Without a password on the server there is nothing to share, and nothing wrong as long as nobody pressed a button
+    if (method !== 'GET' || e.status !== 404) failed(e);
   }
 }
 
@@ -147,9 +153,9 @@ at('login').addEventListener('submit', async (e) => {
 });
 /** Whether the server is making or ending a share link */
 let sharing = false;
-/** Makes or ends the share link, one press at a time */
+/** Makes or ends the share link. A press before the answer does nothing */
 async function reshare(method) {
-  // Two answers could arrive the wrong way round, and leave a link that was cut on the page. Not disabled: that takes the focus off the button
+  // The buttons are not disabled instead: that takes the focus off them
   if (sharing) return;
   sharing = true;
   try {

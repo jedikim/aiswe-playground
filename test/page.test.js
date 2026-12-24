@@ -428,19 +428,55 @@ test('the other button ends the share link, and a new one can be made after it',
   assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=two']);
 });
 
-test('when the end of sharing is refused the link stays, and without the cookie the password is asked for', async (t) => {
-  const { byId, server, sees } = await visited(t, 'share-stay', { share: json(200, { share: 'one' }) });
-  const stop = async () => {
-    byId.stop.on.click();
-    await settled();
+test('a link that was ended does not come back when the server answered an earlier question about it late', async (t) => {
+  const { byId, asked, server, sees } = await visited(t, 'share-late', { items: refused });
+  let share = 'one';
+  const waiting = [];
+  // Reads or ends the link right away, and answers only when the test says so
+  server['/api/share'] = () => {
+    if (asked.at(-1) === 'DELETE /api/share') share = null;
+    const answer = json(200, { share })();
+    return new Promise((resolve) => waiting.push(() => resolve(answer)));
   };
-  server['/api/share'] = json(500, { error: 'Something went wrong.' });
-  await stop();
-  assert.equal(byId.problem.textContent, 'Something went wrong.');
+  server['/api/items'] = json(200, [MILK]);
+  // Enter pressed twice
+  for (let n = 0; n < 2; n++) byId.login.on.submit({ preventDefault() {} });
+  await settled();
+  waiting.shift()();
+  await settled();
   assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=one']);
 
+  byId.stop.on.click();
+  await settled();
+  while (waiting.length) {
+    // The newest first
+    waiting.pop()();
+    await settled();
+  }
+  assert.equal(asked.filter((a) => a === 'DELETE /api/share').length, 1);
+  assert.deepEqual(sees(), [true, null]);
+  assert.equal(byId.link.value, '');
+});
+
+test('when making or ending a link is refused the reason is shown and the link stays, and without the cookie the password is asked for', async (t) => {
+  const { byId, server, sees } = await visited(t, 'share-stay', { share: json(200, { share: 'one' }) });
+  const press = async (id) => {
+    byId.problem.textContent = '';
+    byId[id].on.click();
+    await settled();
+  };
+  // The 404 is from a server that was started again without a password
+  for (const [answer, reason] of [[json(500, { error: 'Something went wrong.' }), 'Something went wrong.'], [unshared, 'Nothing here.']]) {
+    server['/api/share'] = answer;
+    for (const id of ['make', 'stop']) {
+      await press(id);
+      assert.equal(byId.problem.textContent, reason, id);
+      assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=one']);
+    }
+  }
+
   server['/api/share'] = refused;
-  await stop();
+  await press('stop');
   assert.deepEqual(sees(), [false, null]);
   assert.deepEqual([byId.login.hidden, byId.list.hidden, byId.problem.textContent], [false, true, 'Enter the password first.']);
 });
