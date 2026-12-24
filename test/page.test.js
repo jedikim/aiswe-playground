@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { mock, test } from 'node:test';
 import { setTimeout as later, setImmediate as settled } from 'node:timers/promises';
-import { add, change, listed, remove } from '../src/list.js';
+import { add, change, changeAll, listed, remove, trash, undoAll } from '../src/list.js';
 
 /** How wide an element is. Only the tests about the width set it, for the others everything fits */
 let widthOf = () => 0;
@@ -38,6 +38,10 @@ const element = () => ({
     before?.on.blur?.();
     document.activeElement = this;
   },
+  contains(other) {
+    return inside(this).includes(other);
+  },
+  scrollIntoView() {},
   append(...children) {
     this.children.push(...children);
   },
@@ -62,8 +66,22 @@ const select = () => {
   });
 };
 
+/** What is in the bar */
+const inBar = () => ({
+  count: element(),
+  all: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
+  actions: Object.assign(element(), { tagName: 'FIELDSET', disabled: true }),
+  finish: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
+  due: Object.assign(element(), { tagName: 'INPUT', type: 'date', value: '' }),
+  'set-due': Object.assign(element(), { tagName: 'BUTTON', type: 'submit' }),
+  'clear-due': Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
+  'to-trash': Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
+  tag: Object.assign(element(), { tagName: 'INPUT', type: 'text', value: '' }),
+  'add-tag': Object.assign(element(), { tagName: 'BUTTON', type: 'submit' }),
+});
+
 /** The elements of public/index.html that page.js looks for */
-const elements = () => ({
+const elements = (bar = inBar()) => ({
   login: Object.assign(element(), { hidden: true }),
   password: Object.assign(element(), { tagName: 'INPUT', type: 'password', value: '' }),
   add: Object.assign(element(), { title: Object.assign(element(), { tagName: 'INPUT', type: 'text', value: '' }) }),
@@ -74,10 +92,11 @@ const elements = () => ({
   left: element(),
   sorted: Object.assign(element(), { tagName: 'INPUT', type: 'checkbox', checked: false }),
   select: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
+  result: Object.assign(element(), { textContent: '' }),
+  undo: Object.assign(element(), { tagName: 'BUTTON', type: 'button', hidden: true }),
   items: element(),
-  bar: Object.assign(element(), { hidden: true, getBoundingClientRect: () => ({ height: barHeight }) }),
-  count: element(),
-  all: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
+  bar: Object.assign(element(), { hidden: true, children: Object.values(bar), getBoundingClientRect: () => ({ height: barHeight }) }),
+  ...bar,
   empty: element(),
   trash: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
   bin: Object.assign(element(), { hidden: true }),
@@ -2336,6 +2355,497 @@ test('the page has as much room under it as the bar is high, only while the bar 
   await click(byId.select);
   assert.equal(byId.bar.hidden, true);
   room('');
+});
+
+let bulkPages = 0;
+/** A page of its own with these items, whose server keeps the rules of src/list.js for many items at once, and what the tests of that do and look at */
+async function withBulk(t, ...items) {
+  const page = await answered(t, `bulk${++bulkPages}`, json(200, items));
+  const { byId, asked } = page;
+  const undos = new Map();
+  /** Answers that come instead of those of the server, the next one first */
+  const instead = [];
+  let made = 0;
+  let tokens = 0;
+  asked.length = 0;
+  t.mock.method(globalThis, 'fetch', async (path, { method, body }) => {
+    const sent = body && JSON.parse(body);
+    asked.push({ method, path, body: sent });
+    if (instead.length) return instead.shift()();
+    const now = '2026-12-24T12:00:00.000Z';
+    try {
+      if (path === '/api/trash') return json(200, trash(items))();
+      if (path === '/api/bulk') {
+        const { ids, ...input } = sent;
+        const { skipped, record, ...after } = changeAll(items, ids, input, { newId: () => `next ${++made}`, now });
+        items = after.items;
+        const undo = record.changed.length ? `token ${++tokens}` : undefined;
+        if (undo) undos.set(undo, record);
+        return json(200, { items: listed(items), changed: ids.length - skipped, skipped, undo })();
+      }
+      if (path === '/api/bulk/undo') {
+        if (!undos.has(sent.undo)) return json(404, { error: 'That can no longer be undone.' })();
+        const { undone, kept, ...after } = undoAll(items, undos.get(sent.undo));
+        items = after.items;
+        undos.delete(sent.undo);
+        return json(200, { items: listed(items), undone, kept })();
+      }
+      const id = path.split('/')[3];
+      if (method === 'POST') items = add(items, sent, { id: sent.title, now });
+      if (method === 'PATCH') items = change(items, id, sent, { id: `after ${id}`, now });
+      if (method === 'DELETE') items = remove(items, id, { now });
+      return json(200, listed(items))();
+    } catch (e) {
+      return json(e.status, { error: e.message })();
+    }
+  });
+  const li = (name) => byId.items.children.find((li) => title(li).textContent === name);
+  const all = {
+    ...page,
+    instead,
+    li,
+    titles: () => byId.items.children.map((li) => title(li).textContent),
+    /** What somebody does on another page */
+    elsewhere: (rule) => (items = rule(items)),
+    /** Starts selecting and selects these */
+    async select(...names) {
+      await click(byId.select);
+      for (const name of names) await tap(all, name, box);
+    },
+    /** What was asked since the last look */
+    sent: () => asked.splice(0),
+    says: () => [byId.result.textContent, byId.problem.textContent],
+    selecting: () => byId.select.attributes['aria-pressed'] === 'true' && !byId.bar.hidden,
+    trashed: () => byId.deleted.children.map((li) => li.children[0].textContent),
+  };
+  return all;
+}
+
+test('what changes the selected items can be used only while something is selected', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Bread'));
+  const { actions, search } = page.byId;
+  assert.equal(actions.disabled, true);
+  await page.select();
+  assert.equal(actions.disabled, true);
+  await tap(page, 'Milk');
+  assert.equal(actions.disabled, false);
+  await tap(page, 'Bread');
+  await tap(page, 'Milk');
+  assert.equal(actions.disabled, false);
+  // What is no longer shown is no longer selected
+  search.value = 'milk';
+  search.on.input();
+  assert.equal(actions.disabled, true);
+});
+
+test('each button sends all selected items in one request, shows the list that comes back and says what was done to how many, with the button to undo it', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 11, 24, 12) });
+  const done = (li) => li.classList.names.includes('done');
+  for (const [button, body, says, field, value, look] of [
+    ['finish', { action: 'done', today: '2026-12-24' }, 'Finished 2.', null, null, done],
+    ['set-due', { action: 'due', due: '9999-12-31' }, 'Set the due date of 2.', 'due', '9999-12-31', (li) => summary(li)[0] === 'Dec 31, 9999'],
+    ['clear-due', { action: 'due', due: null }, 'Cleared the due date of 2.', null, null, (li) => summary(li)[0] === 'home'],
+    ['add-tag', { action: 'tag', tag: 'shop' }, 'Tagged 2.', 'tag', 'shop', (li) => summary(li).at(-1) === 'shop'],
+    ['to-trash', { action: 'trash' }, 'Moved 2 to trash.', null, null, (li) => !li],
+  ]) {
+    for (const safari of [false, true]) {
+      const page = await withBulk(t, item('Milk', ['home'], '9999-01-01'), item('Tea', ['home'], '9999-01-01'), item('Bread', ['home'], '9999-01-01'));
+      const { byId } = page;
+      await page.select('Milk', 'Bread');
+      assert.deepEqual([byId.undo.hidden, byId.result.textContent], [true, '']);
+      if (field) byId[field].value = value;
+      await click(byId[button], safari);
+      assert.deepEqual(page.sent(), [{ method: 'POST', path: '/api/bulk', body: { ids: ['Milk', 'Bread'], ...body } }], button);
+      assert.deepEqual(['Milk', 'Tea', 'Bread'].map((name) => look(page.li(name))), [true, false, true], button);
+      assert.deepEqual(page.says(), [says, '']);
+      assert.equal(page.selecting(), false);
+      assert.equal(names(page)[0].startsWith('Done '), true);
+      assert.deepEqual([byId.due.value, byId.tag.value], ['', '']);
+      assert.equal(byId.undo.hidden, false);
+      focused(byId.undo, button);
+      assert.equal(byId.left.textContent, { finish: '1 item left', 'to-trash': '1 item left' }[button] ?? '3 items left');
+      // Nothing is selected from before
+      await page.select();
+      assert.equal(byId.count.textContent, '0 selected');
+    }
+  }
+});
+
+test('items that search or a tag leaves out are not sent', async (t) => {
+  const page = await withBulk(t, item('Milk', ['shop']), item('Tea', ['shop']), item('Team', ['work']));
+  const { byId } = page;
+  const type = (value) => {
+    byId.search.value = value;
+    byId.search.on.input();
+  };
+  await page.select();
+  await click(byId.all);
+  type('tea');
+  byId.tags.children[0].on.click();
+  // Shown again, they are still not selected
+  byId.tags.children[0].on.click();
+  type('');
+  assert.deepEqual(page.titles(), ['Milk', 'Tea', 'Team']);
+  await click(byId.finish);
+  assert.deepEqual(page.sent().map(({ body }) => body.ids), [['Tea']]);
+});
+
+test('5,000 selected items are sent in one request', async (t) => {
+  const page = await withBulk(t, ...Array.from({ length: 5000 }, (_, n) => item(`Item ${n}`)));
+  await page.select();
+  await click(page.byId.all);
+  await click(page.byId['to-trash']);
+  const sent = page.sent();
+  assert.equal(sent.length, 1);
+  assert.equal(new Set(sent[0].body.ids).size, 5000);
+  assert.deepEqual(page.titles(), []);
+  assert.deepEqual(page.says(), ['Moved 5000 to trash.', '']);
+  await click(page.byId.undo);
+  assert.equal(page.titles().length, 5000);
+  assert.deepEqual(page.says(), ['Undone 5000.', '']);
+});
+
+test('items that somebody deleted in the meantime are counted as skipped, and without anything to undo there is no button', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Tea'), item('Bread'));
+  const { byId } = page;
+  const gone = (id) => page.elsewhere((items) => remove(items, id, { now: '2026-12-24T12:00:00.000Z' }));
+  await page.select('Milk', 'Tea', 'Bread');
+  gone('Tea');
+  await click(byId.finish);
+  assert.deepEqual(page.says(), ['Finished 2, skipped 1.', '']);
+  assert.deepEqual(page.titles(), ['Milk', 'Bread']);
+  assert.equal(byId.undo.hidden, false);
+
+  // The button of the change before goes too: only the last one can be undone
+  await page.select('Milk');
+  gone('Milk');
+  await click(byId['to-trash']);
+  assert.deepEqual(page.says(), ['Moved 0 to trash, skipped 1.', '']);
+  assert.equal(byId.undo.hidden, true);
+  focused(byId.select);
+});
+
+test('a refusal shows the reason of the server and leaves the list, what is selected and the button to undo as they were', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Report', TEN), item('Tea'));
+  const { byId } = page;
+  const scrolled = t.mock.method(byId.problem, 'scrollIntoView');
+  const refuse = async () => {
+    await page.select('Milk', 'Report');
+    byId.tag.value = 'shop';
+    const before = picture(page);
+    byId.tag.focus();
+    // Enter in the field: the browser presses the button
+    byId['add-tag'].on.click();
+    await settled();
+    assert.equal(byId.problem.textContent, '"Report": Keep it to 10 tags.');
+    assert.deepEqual(picture(page), before);
+    assert.deepEqual(selection(page), ['Milk', 'Report']);
+    assert.deepEqual([page.selecting(), byId.count.textContent, byId.actions.disabled, byId.tag.value], [true, '2 selected', false, 'shop']);
+    focused(byId.tag);
+  };
+  await refuse();
+  assert.equal(scrolled.mock.callCount(), 1);
+  assert.deepEqual([byId.undo.hidden, byId.result.textContent], [true, '']);
+
+  // It works without the one that was the reason
+  await tap(page, 'Report');
+  await click(byId['add-tag']);
+  assert.deepEqual(page.says(), ['Tagged 1.', '']);
+  await refuse();
+  assert.deepEqual([byId.undo.hidden, byId.result.textContent], [false, 'Tagged 1.']);
+  page.sent();
+  await click(byId.undo);
+  assert.deepEqual(page.sent().map(({ path }) => path), ['/api/bulk/undo']);
+  assert.equal(summary(page.li('Milk')), undefined);
+  // The undoing has nothing to do with what is selected now
+  assert.deepEqual([selection(page), page.selecting()], [['Milk', 'Report'], true]);
+});
+
+test('without a date the due dates are not taken away', async (t) => {
+  const page = await withBulk(t, item('Milk', null, '9999-01-01'));
+  await page.select('Milk');
+  await click(page.byId['set-due']);
+  assert.deepEqual(page.says(), ['', '"Milk": Pick a real date.']);
+  assert.deepEqual(summary(page.li('Milk')), ['Jan 1, 9999']);
+});
+
+test('the button undoes the last change once, and says how many were put back and how many stay', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Tea'), item('Bread'), item('Desk'));
+  const { byId } = page;
+  const before = picture(page);
+  await page.select('Milk', 'Tea');
+  await click(byId.finish);
+  page.sent();
+  await click(byId.undo, true);
+  assert.deepEqual(page.sent(), [{ method: 'POST', path: '/api/bulk/undo', body: { undo: 'token 1' } }]);
+  assert.deepEqual(picture(page), before);
+  assert.deepEqual(page.says(), ['Undone 2.', '']);
+  assert.equal(byId.left.textContent, '4 items left');
+  assert.equal(byId.undo.hidden, true);
+  focused(byId.select);
+
+  for (const [changed, says] of [[['Milk'], 'Undone 3, left 1 as it was.'], [['Milk', 'Tea'], 'Undone 2, left 2 as they were.']]) {
+    await page.select();
+    await click(byId.all);
+    await click(byId.finish);
+    for (const id of changed) page.elsewhere((items) => change(items, id, { done: false }, { id: '', now: '' }));
+    await click(byId.undo);
+    assert.deepEqual(page.says(), [says, '']);
+  }
+});
+
+test('after two changes only the second one is undone, and a page that is opened again has nothing to undo', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Tea'));
+  const { byId } = page;
+  const stored = t.mock.method(localStorage, 'setItem');
+  await page.select('Milk');
+  await click(byId.finish);
+  await page.select('Tea');
+  await click(byId['to-trash']);
+  page.sent();
+  await click(byId.undo);
+  assert.deepEqual(page.sent().map(({ body }) => body), [{ undo: 'token 2' }]);
+  assert.deepEqual(page.titles(), ['Milk', 'Tea']);
+  assert.deepEqual(page.li('Milk').classList.names, ['done']);
+  assert.equal(byId.undo.hidden, true);
+
+  await page.select('Tea');
+  await click(byId.finish);
+  assert.equal(stored.mock.callCount(), 0);
+  const again = await withBulk(t, item('Milk'));
+  assert.deepEqual([again.byId.undo.hidden, again.byId.result.textContent], [true, '']);
+});
+
+test('the button to undo stays, however long it takes and whatever is done to single items or selected', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const page = await withBulk(t, item('Milk'), item('Tea'), item('Bread'));
+  const { byId } = page;
+  const stays = () => assert.deepEqual([byId.undo.hidden, byId.result.textContent], [false, 'Finished 2.']);
+  await page.select('Milk', 'Tea');
+  await click(byId.finish);
+  t.mock.timers.tick(24 * 60 * 60 * 1000);
+  stays();
+  await pick(due(openRow(byId, 2)), '9999-01-01');
+  stays();
+  await click(removal(openRow(byId, 1)));
+  stays();
+  await page.select('Milk', 'Bread');
+  stays();
+  press('Escape');
+  stays();
+  await click(byId.undo);
+  assert.deepEqual(page.says(), ['Undone 1, left 1 as it was.', '']);
+  assert.deepEqual(page.titles(), ['Milk', 'Bread']);
+});
+
+test('what can no longer be undone says so and takes the button away, and after anything else that goes wrong it can be tried again', async (t) => {
+  const page = await withBulk(t, item('Milk'));
+  const { byId, instead } = page;
+  const offline = () => {
+    throw new TypeError('Failed to fetch');
+  };
+  await page.select('Milk');
+  await click(byId.finish);
+  for (const [answer, reason] of [[offline, 'Failed to fetch'], [json(500, { error: 'Something went wrong.' }), 'Something went wrong.']]) {
+    instead.push(answer);
+    await click(byId.undo);
+    assert.deepEqual([byId.problem.textContent, byId.undo.hidden], [reason, false]);
+    assert.deepEqual(page.li('Milk').classList.names, ['done']);
+    focused(byId.undo);
+  }
+  await click(byId.undo);
+  assert.deepEqual(page.says(), ['Undone 1.', '']);
+
+  await page.select('Milk');
+  await click(byId.finish);
+  instead.push(json(404, { error: 'That can no longer be undone.' }));
+  await click(byId.undo);
+  assert.deepEqual([byId.problem.textContent, byId.undo.hidden], ['That can no longer be undone.', true]);
+  assert.deepEqual(page.li('Milk').classList.names, ['done']);
+  focused(byId.select);
+});
+
+test('an open trash follows when many items go there and come back, and is not asked for otherwise', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Tea'), item('Bread'));
+  const { byId } = page;
+  const paths = () => page.sent().map(({ path }) => path);
+  const both = async (button) => {
+    await page.select('Milk', 'Bread');
+    await click(byId[button]);
+    const there = page.trashed();
+    await click(byId.undo);
+    return there;
+  };
+  await both('to-trash');
+  assert.deepEqual(paths(), ['/api/bulk', '/api/bulk/undo']);
+
+  await click(byId.trash);
+  assert.equal(byId.none.hidden, false);
+  assert.deepEqual((await both('to-trash')).sort(), ['Bread', 'Milk']);
+  assert.deepEqual(page.trashed(), []);
+  assert.equal(byId.none.hidden, false);
+  assert.deepEqual(page.titles(), ['Milk', 'Tea', 'Bread']);
+  assert.deepEqual(paths(), ['/api/trash', '/api/bulk', '/api/trash', '/api/bulk/undo', '/api/trash']);
+
+  await both('finish');
+  assert.deepEqual(paths(), ['/api/bulk', '/api/bulk/undo']);
+});
+
+test('the keyboard is enough to select, change and undo', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Tea'));
+  const { byId } = page;
+  /** What a browser does for Enter or Space on the button with the focus */
+  const enter = async (key) => {
+    const button = document.activeElement;
+    assert.deepEqual([button.tagName, Boolean(button.hidden)], ['BUTTON', false]);
+    assert.equal(press(key), 0);
+    button.on.click();
+    await settled();
+  };
+  byId.select.focus();
+  await enter('Enter');
+  box(page.li('Tea')).focus();
+  assert.equal(press(' '), 0);
+  await tap(page, 'Tea', box);
+  assert.deepEqual(selection(page), ['Tea']);
+  byId.finish.focus();
+  await enter(' ');
+  assert.deepEqual(page.li('Tea').classList.names, ['done']);
+  focused(byId.undo);
+  await enter('Enter');
+  assert.deepEqual(page.li('Tea').classList.names, []);
+  assert.deepEqual(page.says(), ['Undone 1.', '']);
+  focused(byId.select);
+});
+
+test('the password is asked for when the server wants it to change many items or to undo that, and the bar is hidden', async (t) => {
+  const page = await withBulk(t, item('Milk'));
+  const { byId, instead, locked, enter } = page;
+  await page.select('Milk');
+  instead.push(refused);
+  await click(byId.finish);
+  locked(true);
+  assert.equal(byId.bar.hidden, true);
+  focused(byId.password);
+
+  instead.push(json(200, {}));
+  await enter();
+  locked(false);
+  assert.deepEqual([page.selecting(), selection(page)], [true, ['Milk']]);
+  await click(byId.finish);
+  assert.deepEqual(page.says(), ['Finished 1.', '']);
+
+  await page.select('Milk');
+  instead.push(refused);
+  await click(byId.undo);
+  locked(true);
+  assert.equal(byId.bar.hidden, true);
+  focused(byId.password);
+  instead.push(json(200, {}));
+  await enter();
+  await click(byId.undo);
+  assert.deepEqual(page.says(), ['Undone 1.', '']);
+});
+
+test('a change of many items waits for the one before it, and its answer does not take away what came after it', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Tea'));
+  const { byId, instead } = page;
+  const [slow, slower] = [Promise.withResolvers(), Promise.withResolvers()];
+  const paths = () => page.sent().map(({ path }) => path);
+  await page.select('Milk');
+  instead.push(() => slow.promise, () => slower.promise);
+  byId.add.title.value = 'Bread';
+  byId.add.on.submit({ preventDefault() {} });
+  await click(byId.finish);
+  assert.deepEqual(paths(), ['/api/items']);
+  slow.resolve(json(200, [item('Milk'), item('Tea'), item('Bread')])());
+  await settled();
+  assert.deepEqual(paths(), ['/api/bulk']);
+
+  // Refused by the server while the change is not answered yet
+  instead.push(json(500, { error: 'Something went wrong.' }));
+  await click(byId.trash);
+  assert.equal(byId.problem.textContent, 'Something went wrong.');
+  byId.add.title.value = 'Desk';
+  byId.add.on.submit({ preventDefault() {} });
+  await settled();
+  assert.deepEqual(paths(), ['/api/trash']);
+  instead.push(json(200, [{ ...item('Milk'), done: true }, item('Tea'), item('Bread'), item('Desk')]));
+  slower.resolve(json(200, { items: [{ ...item('Milk'), done: true }, item('Tea'), item('Bread')], changed: 1, skipped: 0, undo: 'x' })());
+  await settled();
+  assert.deepEqual(page.titles(), ['Milk', 'Tea', 'Bread', 'Desk']);
+  assert.equal(byId.result.textContent, 'Finished 1.');
+});
+
+test('a refusal of many items that comes late leaves the reason of what was refused after it', async (t) => {
+  const page = await withBulk(t, item('Milk'));
+  const { byId, instead } = page;
+  const slow = Promise.withResolvers();
+  await page.select('Milk');
+  instead.push(() => slow.promise, json(500, { error: 'Something went wrong.' }));
+  await click(byId.finish);
+  await click(byId.trash);
+  slow.resolve(json(400, { error: '"Milk": Pick a real date.' })());
+  await settled();
+  assert.equal(byId.problem.textContent, 'Something went wrong.');
+});
+
+test('a second press before the answer sends nothing more, so that what was done can still be undone', async (t) => {
+  const page = await withBulk(t, item('Milk'));
+  const { byId } = page;
+  const twice = async (button) => {
+    button.on.click();
+    button.on.click();
+    await settled();
+    return page.sent().length;
+  };
+  await page.select('Milk');
+  assert.equal(await twice(byId.finish), 1);
+  assert.deepEqual([byId.undo.hidden, byId.result.textContent], [false, 'Finished 1.']);
+  assert.equal(await twice(byId.undo), 1);
+  assert.deepEqual(page.says(), ['Undone 1.', '']);
+
+  // Also after a refusal the next press counts
+  await page.select('Milk');
+  await click(byId['add-tag']);
+  assert.equal(byId.problem.textContent, '"Milk": Write something first.');
+  await click(byId.finish);
+  assert.deepEqual(page.says(), ['Finished 1.', '']);
+});
+
+test('the answer moves the focus only from what goes away, not from where the person went in the meantime', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Tea'));
+  const { byId } = page;
+  for (const [name, from, to] of [
+    ['bar', () => byId.all, byId.undo],
+    ['row', () => box(page.li('Tea')), byId.undo],
+    ['nothing', () => document.body, byId.undo],
+    ['search', () => byId.search, byId.search],
+    ['new item', () => byId.add.title, byId.add.title],
+  ]) {
+    await page.select('Milk');
+    byId.finish.focus();
+    byId.finish.on.click();
+    if (name === 'nothing') document.activeElement = document.body;
+    else from().focus();
+    await settled();
+    assert.equal(page.selecting(), false);
+    focused(to, name);
+    byId.undo.on.click();
+    byId.search.focus();
+    await settled();
+    assert.equal(byId.undo.hidden, true);
+    focused(byId.search, name);
+  }
+
+  // The person has ended the selecting, and is somewhere in the list as it always is
+  await page.select('Milk');
+  byId.finish.on.click();
+  press('Escape');
+  title(page.li('Tea')).focus();
+  await settled();
+  assert.deepEqual([byId.undo.hidden, byId.result.textContent], [false, 'Finished 1.']);
+  focused(title(page.li('Tea')));
 });
 
 test('the help panel is a dialog with a name that says what the four keys do',async () => {

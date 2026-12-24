@@ -54,7 +54,38 @@ test('the checkbox that sorts has a label, is off, and comes right before the li
 test('the button that starts selecting comes before the list and says that it is off, and the bar with the number is hidden at first and read out', async () => {
   const html = await (await fetch(home)).text();
   assert.match(html, /<div id="list">[^]*<button id="select" type="button" aria-pressed="false">Select<\/button>[^]*<ul id="items">/);
-  assert.match(html, /<ul id="items">[^]*<div id="bar" hidden>\s*<span id="count" role="status"><\/span>\s*<button id="all" type="button">Select all<\/button>\s*<\/div>[^]*<\/div>\s*<dialog id="help"/);
+  assert.match(html, /<ul id="items">[^]*<div id="bar" hidden>\s*<span id="count" role="status"><\/span>\s*<button id="all" type="button">Select all<\/button>[^]*<\/div>[^]*<\/div>\s*<dialog id="help"/);
+});
+
+test('the bar has a button for each change of the selected items, and fields with a label, all off at first', async () => {
+  const html = await (await fetch(home)).text();
+  const [, actions] = html.match(/<div id="bar" hidden>(?:(?!<\/div>)[^])*<fieldset id="actions" aria-label="[^"]+" disabled>([^]*)<\/fieldset>\s*<\/div>/);
+  const buttons = [...actions.matchAll(/<button id="([^"]+)" type="(\w+)">([^<]+)<\/button>/g)].map(([, ...all]) => all);
+  assert.deepEqual(buttons, [
+    ['finish', 'button', 'Finish'],
+    ['set-due', 'submit', 'Set due date'],
+    ['clear-due', 'button', 'Clear due date'],
+    ['to-trash', 'button', 'Move to trash'],
+    ['add-tag', 'submit', 'Add tag'],
+  ]);
+  // In a form, so that Enter in the field presses the button
+  assert.match(actions, /<form [^>]*>\s*<label for="due">[^<]+<\/label>\s*<input id="due" type="date" autocomplete="off" \/>\s*<button id="set-due"[^]*?<\/form>/);
+  assert.match(actions, /<form [^>]*>\s*<label for="tag">[^<]+<\/label>\s*<input id="tag" maxlength="30" autocomplete="off" \/>\s*<button id="add-tag"[^]*?<\/form>/);
+});
+
+test('the result of a change of many items is read out, next to the button that starts selecting, and the button to undo it is hidden at first', async () => {
+  assert.match(await (await fetch(home)).text(), /Select<\/button>\s*<span id="result" role="status"><\/span>\s*<button id="undo" type="button" hidden>Undo<\/button>[^]*<ul id="items">/);
+  // A display of its own would show it in spite of hidden
+  assert.doesNotMatch(await (await fetch(`${home}/style.css`)).text(), /#undo(?=[\s,{])[^{}]*\{[^}]*(?<![\w-])display:/);
+});
+
+test('what is in the bar is high enough for a finger, wraps instead of getting wider than the window, and is faint while it is off', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  assert.match(css, /\n#bar button,\n#bar input \{[^}]*(?<![\w-])min-height: 44px;/);
+  assert.match(css, /\n#actions \{\s*display: contents;\s*\}/);
+  const [, row] = css.match(/\n#actions \.row \{([^}]*)\}/);
+  for (const rule of ['flex-wrap: wrap', 'min-width: 0']) assert.ok(row.includes(` ${rule};`), rule);
+  assert.match(css, /\n#actions:disabled > \* \{\s*opacity: 0\.5;\s*\}/);
 });
 
 test('while selecting the rows are high enough for a finger, and the bar stays at the bottom of the window and wraps', async () => {

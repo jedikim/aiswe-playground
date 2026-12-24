@@ -371,6 +371,7 @@ function tally() {
   bar.hidden = !selecting || at('list').hidden;
   // The same text again could be read out again
   if (at('count').textContent !== text) at('count').textContent = text;
+  at('actions').disabled = selected.size === 0;
   const room = bar.hidden ? '' : `${bar.getBoundingClientRect().height}px`;
   const { style } = document.documentElement;
   style.paddingBottom = room;
@@ -378,10 +379,8 @@ function tally() {
   style.scrollPaddingBottom = room;
 }
 
-/** Starts or ends the selecting, with nothing selected and the focus on its button */
+/** Starts or ends the selecting, with nothing selected. The rows are made for something else then, so the focus must have left them */
 function choose(on) {
-  // First, because a date that was typed in the open item is sent when the focus leaves it
-  at('select').focus();
   if (on) unfinished = partOf(opened, 'new tag')?.element.value ?? '';
   selecting = on;
   selected.clear();
@@ -547,6 +546,71 @@ async function move(method, path) {
   if ((await moved) && !at('bin').hidden) await fill(asked);
 }
 
+/** What the button undoes: the token of the last change of many items, and whether that moved them to the trash. Null when there is nothing to undo */
+let undo = null;
+/** Whether a change of many items or its undoing is not answered yet. The same one twice would leave nothing to undo, so until then another press does nothing */
+let waiting = false;
+
+/** Shows the button that undoes this, or takes it away for null, and then the focus does not go with it */
+function offer(next) {
+  const held = document.activeElement === at('undo');
+  undo = next;
+  at('undo').hidden = !next;
+  if (held && !next) at('select').focus();
+}
+
+/** Does one thing to all selected items, which ends the selecting, or shows what went wrong and leaves them selected. `done` tells what was done to that many items */
+async function bulk(input, done) {
+  if (waiting) return;
+  waiting = true;
+  const mine = ++sent;
+  const trash = input.action === 'trash';
+  try {
+    const got = await change('POST', '/api/bulk', { ids: [...selected], ...input });
+    changes++;
+    items = got.items;
+    offer(got.undo ? { token: got.undo, trash } : null);
+    at('due').value = '';
+    at('tag').value = '';
+    if (selecting) {
+      const now = document.activeElement;
+      // The bar and the rows go away. The person can also have gone to what stays, like the search field
+      const goes = now === document.body || at('bar').contains(now) || parts.some((p) => p.element === now);
+      if (goes) at(undo ? 'undo' : 'select').focus();
+      choose(false);
+    }
+    accepted(mine);
+    at('result').textContent = `${done(got.changed)}${got.skipped ? `, skipped ${got.skipped}` : ''}.`;
+    if (trash && !at('bin').hidden) fill(mine);
+  } catch (e) {
+    failed(mine, e);
+    // The bar is there wherever the person is in the list, the reason is above it
+    at('problem').scrollIntoView({ block: 'nearest' });
+  }
+  waiting = false;
+}
+
+/** Undoes the last change of many items. The button stays when that can still be tried again */
+async function takeBack() {
+  if (waiting) return;
+  waiting = true;
+  const mine = ++sent;
+  const { token, trash } = undo;
+  try {
+    const got = await change('POST', '/api/bulk/undo', { undo: token });
+    changes++;
+    items = got.items;
+    offer(null);
+    accepted(mine);
+    at('result').textContent = `Undone ${got.undone}${got.kept ? `, left ${got.kept} as ${got.kept === 1 ? 'it was' : 'they were'}` : ''}.`;
+    if (trash && !at('bin').hidden) fill(mine);
+  } catch (e) {
+    failed(mine, e);
+    if (e.status === 404) offer(null);
+  }
+  waiting = false;
+}
+
 at('login').addEventListener('submit', async (e) => {
   e.preventDefault();
   try {
@@ -582,11 +646,36 @@ form.addEventListener('submit', async (e) => {
 });
 at('search').addEventListener('input', show);
 at('sorted').addEventListener('change', show);
-at('select').addEventListener('click', () => choose(!selecting));
+at('select').addEventListener('click', () => {
+  // First, because a date that was typed in the open item is sent when the focus leaves it
+  at('select').focus();
+  choose(!selecting);
+});
 at('all').addEventListener('click', () => {
   at('all').focus();
   for (const { id } of matching()) selected.add(id);
   show();
+});
+/** The buttons that change the selected items: what each sends, and what it did to so many items */
+const ACTIONS = {
+  finish: [() => ({ action: 'done', today: today(new Date()) }), (n) => `Finished ${n}`],
+  'set-due': [() => ({ action: 'due', due: at('due').value }), (n) => `Set the due date of ${n}`],
+  'clear-due': [() => ({ action: 'due', due: null }), (n) => `Cleared the due date of ${n}`],
+  'add-tag': [() => ({ action: 'tag', tag: at('tag').value }), (n) => `Tagged ${n}`],
+  'to-trash': [() => ({ action: 'trash' }), (n) => `Moved ${n} to trash`],
+};
+for (const [id, [input, done]] of Object.entries(ACTIONS)) {
+  at(id).addEventListener('click', () => {
+    // Safari does not do it. Enter in a field presses its button too, and leaves the focus in the field
+    if (!at('bar').contains(document.activeElement)) at(id).focus();
+    bulk(input(), done);
+  });
+}
+// The click on the button has sent it already
+at('bar').addEventListener('submit', (e) => e.preventDefault());
+at('undo').addEventListener('click', () => {
+  at('undo').focus();
+  takeBack();
 });
 at('trash').addEventListener('click', () => {
   unfold(at('bin').hidden);
@@ -633,7 +722,10 @@ document.addEventListener('keydown', (e) => {
     at('help').showModal();
   }
   if (does === 'close') at('help').close();
-  if (does === 'unselect') choose(false);
+  if (does === 'unselect') {
+    at('select').focus();
+    choose(false);
+  }
   if (does === 'fold') {
     const title = partOf(opened, 'title').element;
     // Before the focus leaves the due date, so that a date that is only half typed is not sent

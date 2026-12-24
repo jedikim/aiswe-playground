@@ -40,6 +40,8 @@
         <div id="tags" role="group" aria-label="Filter by tag" hidden></div>
         <p id="left" hidden></p>
         <button id="select" type="button" aria-pressed="false">Select</button>
+        <span id="result" role="status"></span>
+        <button id="undo" type="button" hidden>Undo</button>
         <p id="sort">
           <label><input id="sorted" type="checkbox" autocomplete="off" /> Sort by due date</label>
         </p>
@@ -53,6 +55,21 @@
         <div id="bar" hidden>
           <span id="count" role="status"></span>
           <button id="all" type="button">Select all</button>
+          <fieldset id="actions" aria-label="Change the selected items" disabled>
+            <button id="finish" type="button">Finish</button>
+            <form class="row" novalidate>
+              <label for="due">Due</label>
+              <input id="due" type="date" autocomplete="off" />
+              <button id="set-due" type="submit">Set due date</button>
+            </form>
+            <button id="clear-due" type="button">Clear due date</button>
+            <button id="to-trash" type="button">Move to trash</button>
+            <form class="row">
+              <label for="tag">Tag</label>
+              <input id="tag" maxlength="30" autocomplete="off" />
+              <button id="add-tag" type="submit">Add tag</button>
+            </form>
+          </fieldset>
         </div>
         <p id="export">
           <a href="/api/export?format=json" download>Download as JSON</a>

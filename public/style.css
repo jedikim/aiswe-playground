@@ -197,8 +197,12 @@ li button {
 #select {
   margin-top: 0.75rem;
 }
+#result {
+  margin: 0 0.5rem;
+}
 #tags button,
-#select {
+#select,
+#undo {
   min-width: 0;
   padding: 0.35rem 0.6rem;
   border: 1px solid var(--quiet);
@@ -232,8 +236,31 @@ li button {
   border-top: 1px solid var(--line);
   background: var(--paper);
 }
-#bar button {
+#bar button,
+#bar input {
   min-height: 44px;
+  padding: 0.35rem 0.6rem;
+}
+/* What is in it wraps together with the rest of the bar */
+#actions {
+  display: contents;
+}
+/* A line of its own on a phone. In large text the button goes below the field instead of out of the window */
+#actions .row {
+  flex: 1 1 18rem;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  margin: 0;
+}
+#actions input {
+  flex: 1 1 7rem;
+}
+#actions:disabled > * {
+  opacity: 0.5;
+}
+#actions:disabled button {
+  cursor: default;
 }
 .late .title,
 .late strong {
