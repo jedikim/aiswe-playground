@@ -6,11 +6,17 @@
     <title>To-do</title>
     <link rel="icon" href="data:," />
     <link rel="stylesheet" href="/style.css" />
-    <script type="module" src="/page.js"></script>
+    <script type="module" blocking="render" src="/page.js"></script>
   </head>
   <body>
     <main>
-      <h1>To-do</h1>
+      <header>
+        <h1>To-do</h1>
+        <div class="switches">
+          <button id="text" type="button"></button>
+          <button id="theme" type="button"></button>
+        </div>
+      </header>
       <form id="login" hidden>
         <label for="password">Password</label>
         <div class="row">

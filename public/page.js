@@ -1,11 +1,23 @@
 import { byDue, late, today } from './due.js';
 import { left } from './left.js';
 import { search } from './search.js';
+import { current, other } from './theme.js';
 
 const at = (id) => document.getElementById(id);
 const form = at('add');
 /** The whole list, as the server last answered */
 let items = [];
+const device = matchMedia('(prefers-color-scheme: dark)');
+/** 'light' or 'dark', or null as long as the person has not chosen */
+let chosen = null;
+/** Whether the person switched large text on */
+let large = false;
+try {
+  chosen = localStorage.getItem('theme');
+  large = localStorage.getItem('text') === 'large';
+} catch {
+  // A browser that blocks storage still shows the list
+}
 
 /** What the server answers. When it refuses, the error has its reason and its status */
 async function call(method, path, body) {
@@ -98,6 +110,14 @@ at('login').addEventListener('submit', async (e) => {
   if (await run('GET')) form.title.focus();
 });
 
+/** Puts the chosen theme on the page, or leaves it to the device, and the text size. Each button says what a press switches to */
+function paint() {
+  document.documentElement.style.colorScheme = chosen ?? '';
+  at('theme').textContent = other(current(chosen, device.matches)) === 'dark' ? 'Dark mode' : 'Light mode';
+  document.documentElement.dataset.text = large ? 'large' : 'normal';
+  at('text').textContent = large ? 'Normal text' : 'Large text';
+}
+
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (await run('POST', '', { title: form.title.value })) form.title.value = '';
@@ -105,4 +125,24 @@ form.addEventListener('submit', async (e) => {
 });
 at('search').addEventListener('input', show);
 at('sorted').addEventListener('change', show);
+at('theme').addEventListener('click', () => {
+  chosen = other(current(chosen, device.matches));
+  paint();
+  try {
+    localStorage.setItem('theme', chosen);
+  } catch {
+    // Then the choice lasts until the page is closed
+  }
+});
+at('text').addEventListener('click', () => {
+  large = !large;
+  paint();
+  try {
+    localStorage.setItem('text', large ? 'large' : 'normal');
+  } catch {
+    // Then the choice lasts until the page is closed
+  }
+});
+device.addEventListener('change', paint);
+paint();
 run('GET');

@@ -41,12 +41,23 @@ const elements = () => ({
   sorted: Object.assign(element(), { checked: false }),
   items: element(),
   empty: element(),
+  theme: element(),
+  text: element(),
 });
 
-// page.js is loaded once, so the tests share one page. Only the search test and the password tests load their own
+// page.js is loaded once, so the tests share one page. Only the search, password, theme and text size tests load their own
 const byId = elements();
 const form = byId.add;
-globalThis.document = { getElementById: (id) => byId[id], createElement: element };
+globalThis.document = { documentElement: { style: {}, dataset: {} }, getElementById: (id) => byId[id], createElement: element };
+// What the browser remembers and what the device prefers
+const browser = (stored = {}, dark = false) => {
+  const device = Object.assign(element(), { matches: dark });
+  const localStorage = { getItem: (key) => stored[key] ?? null, setItem: (key, value) => (stored[key] = value) };
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, writable: true, value: localStorage });
+  globalThis.matchMedia = () => device;
+  return device;
+};
+browser();
 let ok = true;
 let answer = [];
 let asked = [];
@@ -207,7 +218,7 @@ test('typing in the search field filters the list without asking the server', as
     asked.push(`${method} ${url}`);
     return { ok: true, json: async () => answer };
   });
-  globalThis.document = { getElementById: (id) => byId[id], createElement: element };
+  globalThis.document = { documentElement: { style: {}, dataset: {} }, getElementById: (id) => byId[id], createElement: element };
   t.after(() => delete globalThis.document);
   const shows = async (titles, text) => {
     await settled();
@@ -258,14 +269,15 @@ const json = (status, body) => () => ({ ok: status < 400, status, json: async ()
 const refused = json(401, { error: 'Enter the password first.' });
 
 /** A page of its own, whose server gives these answers one after the other */
-async function opened(t, name, ...answers) {
+async function answered(t,name, ...answers) {
   const byId = elements();
   const asked = [];
   t.mock.method(globalThis, 'fetch', async (path, { method, body }) => {
     asked.push({ method, path, body: body && JSON.parse(body) });
     return answers.shift()();
   });
-  globalThis.document = { getElementById: (id) => byId[id], createElement: element };
+  browser();
+  globalThis.document = { documentElement: { style: {}, dataset: {} }, getElementById: (id) => byId[id], createElement: element };
   t.after(() => delete globalThis.document);
   await import(`../public/page.js?${name}`);
   await settled();
@@ -280,7 +292,7 @@ async function opened(t, name, ...answers) {
 }
 
 test('the password is asked for when the server wants it, and opens the list', async (t) => {
-  const { byId, asked, enter, locked } = await opened(t, 'password', refused);
+  const { byId, asked, enter, locked } = await answered(t,'password', refused);
   locked(true);
 
   await enter(json(200, {}), json(200, [MILK]));
@@ -297,7 +309,7 @@ test('the password is asked for when the server wants it, and opens the list', a
 });
 
 test('a refused password shows the reason of the server and keeps the list hidden', async (t) => {
-  const { byId, asked, enter, locked } = await opened(t, 'refused', refused);
+  const { byId, asked, enter, locked } = await answered(t,'refused', refused);
   for (const [status, error] of [[401, 'Wrong password.'], [429, 'Too many tries. Wait a minute.']]) {
     await enter(json(status, { error }));
     assert.equal(byId.problem.textContent, error);
@@ -307,7 +319,7 @@ test('a refused password shows the reason of the server and keeps the list hidde
 });
 
 test('the password is asked for again when the server stops knowing the browser', async (t) => {
-  const { byId, answers, enter, locked } = await opened(t, 'again', json(200, [MILK]));
+  const { byId, answers, enter, locked } = await answered(t,'again', json(200, [MILK]));
   assert.equal(byId.login.hidden, true);
   assert.equal(byId.items.children.length, 1);
 
@@ -324,7 +336,7 @@ test('the password is asked for again when the server stops knowing the browser'
 
 test('the password is not repeated on the page or in the console when the login goes wrong', async (t) => {
   const logs = ['log', 'info', 'warn', 'error', 'debug'].map((name) => t.mock.method(console, name, () => {}));
-  const { byId, enter, locked } = await opened(t, 'quiet', refused);
+  const { byId, enter, locked } = await answered(t,'quiet', refused);
   const broken = [
     () => ({ ok: false, status: 502, json: async () => JSON.parse(TYPED) }),
     () => ({ ok: true, status: 200, json: async () => JSON.parse(TYPED) }),
@@ -342,4 +354,93 @@ test('the password is not repeated on the page or in the console when the login 
   }
   for (const [id, { textContent = '' }] of Object.entries(byId)) assert.equal(textContent.includes(TYPED), false, id);
   assert.deepEqual(logs.flatMap((l) => l.mock.calls), []);
+});
+
+let opened = 0;
+/** Opens the page as a fresh copy of the module */
+async function open(t, stored, dark) {
+  const byId = elements();
+  const root = { style: {}, dataset: {} };
+  const asked = [];
+  t.mock.method(globalThis, 'fetch', async (url, { method }) => {
+    asked.push(`${method} ${url}`);
+    return { ok: true, json: async () => [] };
+  });
+  const device = browser(stored, dark);
+  globalThis.document = { documentElement: root, getElementById: (id) => byId[id], createElement: element };
+  t.after(() => delete globalThis.document);
+  await import(`../public/page.js?theme${++opened}`);
+  await settled();
+  return { asked, device, press: () => byId.theme.on.click(), shows: () => [root.style.colorScheme, byId.theme.textContent], pressText: () => byId.text.on.click(), showsText: () => [root.dataset.text, byId.text.textContent] };
+}
+
+test('the button switches between light and dark without asking the server, and the choice is there after opening again', async (t) => {
+  const stored = {};
+  let page = await open(t, stored, false);
+  page.press();
+  assert.deepEqual(page.shows(), ['dark', 'Light mode']);
+  assert.deepEqual(stored, { theme: 'dark' });
+  await settled();
+  assert.deepEqual(page.asked, ['GET /api/items']);
+
+  page = await open(t, stored, false);
+  assert.deepEqual(page.shows(), ['dark', 'Light mode']);
+  page.press();
+  assert.deepEqual(page.shows(), ['light', 'Dark mode']);
+  assert.deepEqual(stored, { theme: 'light' });
+  await settled();
+  assert.deepEqual(page.asked, ['GET /api/items']);
+  assert.deepEqual((await open(t, stored, true)).shows(), ['light', 'Dark mode']);
+});
+
+test('without a choice the page follows the device, also when it changes, and the first press goes the other way', async (t) => {
+  const stored = {};
+  const page = await open(t, stored, false);
+  assert.deepEqual(page.shows(), ['', 'Dark mode']);
+  page.device.matches = true;
+  page.device.on.change();
+  assert.deepEqual(page.shows(), ['', 'Light mode']);
+  assert.deepEqual(stored, {});
+  page.press();
+  assert.deepEqual(page.shows(), ['light', 'Dark mode']);
+});
+
+test('a browser that blocks storage still shows the list and switches', async (t) => {
+  const blocked = new Proxy({}, { get: () => { throw new Error('blocked'); }, set: () => { throw new Error('blocked'); } });
+  const page = await open(t, blocked, false);
+  assert.deepEqual(page.asked, ['GET /api/items']);
+  page.press();
+  assert.deepEqual(page.shows(), ['dark', 'Light mode']);
+});
+
+test('the button switches large text on and off without asking the server, and the choice is there after opening again', async (t) => {
+  const stored = {};
+  let page = await open(t, stored, false);
+  assert.deepEqual(page.showsText(), ['normal', 'Large text']);
+  assert.deepEqual(stored, {});
+  page.pressText();
+  assert.deepEqual(page.showsText(), ['large', 'Normal text']);
+  assert.deepEqual(page.shows(), ['', 'Dark mode']);
+  assert.deepEqual(stored, { text: 'large' });
+  await settled();
+  assert.deepEqual(page.asked, ['GET /api/items']);
+
+  page = await open(t, stored, false);
+  assert.deepEqual(page.showsText(), ['large', 'Normal text']);
+  page.pressText();
+  assert.deepEqual(page.showsText(), ['normal', 'Large text']);
+  await settled();
+  assert.deepEqual(page.asked, ['GET /api/items']);
+  assert.deepEqual((await open(t, stored, false)).showsText(), ['normal', 'Large text']);
+});
+
+test('a browser that blocks storage still shows the list and switches the text size', async (t) => {
+  const blocked = new Proxy({}, { get: () => { throw new Error('blocked'); }, set: () => { throw new Error('blocked'); } });
+  const page = await open(t, blocked, false);
+  assert.deepEqual(page.asked, ['GET /api/items']);
+  assert.deepEqual(page.showsText(), ['normal', 'Large text']);
+  page.pressText();
+  assert.deepEqual(page.showsText(), ['large', 'Normal text']);
+  page.pressText();
+  assert.deepEqual(page.showsText(), ['normal', 'Large text']);
 });

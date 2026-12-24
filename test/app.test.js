@@ -71,8 +71,25 @@ test('the search field has a label and comes after the form and before the list,
 
 test('the password form has a label and is hidden at first, and what it takes the place of is together', async () => {
   const html = await (await fetch(home)).text();
-  assert.match(html, /<form id="login" hidden>\s*<label for="password">Password<\/label>\s*<div class="row">\s*<input id="password" type="password" autocomplete="current-password" \/>\s*<button type="submit">Enter<\/button>\s*<\/div>\s*<\/form>/);
+  assert.match(html, /<\/header>\s*<form id="login" hidden>\s*<label for="password">Password<\/label>\s*<div class="row">\s*<input id="password" type="password" autocomplete="current-password" \/>\s*<button type="submit">Enter<\/button>\s*<\/div>\s*<\/form>/);
   assert.match(html, /<form id="add">[^]*<\/form>\s*<p id="problem" role="alert"><\/p>\s*<div id="list">[^]*id="search"[^]*id="left"[^]*id="items"[^]*id="empty"[^]*<\/div>\s*<\/main>/);
+});
+
+test('the buttons that switch the text size and the theme are next to the heading, and the module of the theme is served', async () => {
+  assert.match(await (await fetch(home)).text(), /<header>\s*<h1>To-do<\/h1>\s*<div class="switches">\s*<button id="text" type="button"><\/button>\s*<button id="theme" type="button"><\/button>\s*<\/div>\s*<\/header>/);
+  const css = await (await fetch(`${home}/style.css`)).text();
+  for (const name of ['header', '\\.switches']) assert.match(css, new RegExp(`\\n${name} \\{\\s*display: flex;\\s*flex-wrap: wrap;`));
+  const res = await fetch(`${home}/theme.js`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/javascript/);
+  assert.match(await res.text(), /export function current/);
+});
+
+test('large text makes the root larger, and the text of the page follows the root', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  assert.match(css, /:root\[data-text='large'\] \{\s*font-size: 125%;/);
+  assert.match(css, /\nbody \{[^}]*(?<![\w-])font: 1\.0625rem\/1\.5 /);
+  assert.doesNotMatch(css, /(?<![\w-])font(-size)?:[^;]*\dpx/);
 });
 
 test('an item is added, ticked and deleted', async () => {
