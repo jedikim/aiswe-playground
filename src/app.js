@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import { createGate } from './gate.js';
-import { add, change, expire, listed, ListError, remove, restore, search, trash } from './list.js';
+import { add, change, expire, listed, ListError, remove, restore, search, tagged, trash } from './list.js';
 import { open } from './store.js';
 
 const PAGES = {
@@ -11,6 +11,7 @@ const PAGES = {
   '/left.js': ['left.js', 'text/javascript; charset=utf-8'],
   '/due.js': ['due.js', 'text/javascript; charset=utf-8'],
   '/search.js': ['search.js', 'text/javascript; charset=utf-8'],
+  '/tags.js': ['tags.js', 'text/javascript; charset=utf-8'],
   '/theme.js': ['theme.js', 'text/javascript; charset=utf-8'],
   '/keys.js': ['keys.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
@@ -37,7 +38,9 @@ async function sent(req) {
 const token = (req) => new RegExp(`(?:^|; *)${COOKIE}=([^;]*)`).exec(req.headers.cookie ?? '')?.[1];
 
 /**
- * GET /api/items, POST /api/items, PATCH and DELETE /api/items/<id>. Each answers with the whole list, only GET with ?q= leaves out what does not match.
+ * GET /api/items, POST /api/items, PATCH and DELETE /api/items/<id>. Each answers with the whole list, only GET with ?q= or ?tag= leaves out what does not match.
+ * ?q= looks in the titles. ?tag= can be there more than once, and then an item needs all of these tags.
+ * PATCH with { tag } puts one tag on the item, with { untag } takes one off.
  * DELETE puts the item into the trash for 30 days. GET /api/trash answers with what is there, POST /api/trash/<id>/restore puts one back and answers with the list.
  * With a password they need the cookie that POST /api/login gives for { password }
  */
@@ -52,7 +55,7 @@ export function createApp({ file, password }) {
     });
   const answer = async (req, path, query) => {
     if (path === '/api/items') {
-      if (req.method === 'GET') return search(listed(await store.read()), query.get('q'));
+      if (req.method === 'GET') return tagged(search(listed(await store.read()), query.get('q')), query.getAll('tag'));
       if (req.method === 'POST') {
         const input = await sent(req);
         return listed(await update((items, now) => add(items, input, { id: randomUUID(), now })));

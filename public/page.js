@@ -2,12 +2,15 @@ import { byDue, late, today } from './due.js';
 import { action } from './keys.js';
 import { left } from './left.js';
 import { search } from './search.js';
+import { tagged, used } from './tags.js';
 import { current, other } from './theme.js';
 
 const at = (id) => document.getElementById(id);
 const form = at('add');
 /** The whole list, as the server last answered */
 let items = [];
+/** The tags that the person picked to filter by, in lower case */
+let picked = [];
 const device = matchMedia('(prefers-color-scheme: dark)');
 /** 'light' or 'dark', or null as long as the person has not chosen */
 let chosen = null;
@@ -39,6 +42,42 @@ function lock(on) {
   if (on) unfold(false);
 }
 
+/** The tags of an item, each with a button that takes it off, and the field that puts on one more */
+function tagsOf(item) {
+  const all = document.createElement('div');
+  const add = document.createElement('form');
+  const field = document.createElement('input');
+  const button = document.createElement('button');
+  all.className = 'tags';
+  for (const tag of item.tags ?? []) {
+    const one = document.createElement('div');
+    const text = document.createElement('span');
+    const off = document.createElement('button');
+    one.className = 'tag';
+    text.textContent = tag;
+    off.type = 'button';
+    off.textContent = '×';
+    off.setAttribute('aria-label', `Take tag ${tag} off ${item.title}`);
+    off.addEventListener('click', () => run('PATCH', `/api/items/${item.id}`, { untag: tag }));
+    one.append(text, off);
+    all.append(one);
+  }
+  add.className = 'row';
+  field.maxLength = 30;
+  field.autocomplete = 'off';
+  field.setAttribute('aria-label', `New tag for ${item.title}`);
+  button.type = 'submit';
+  button.textContent = 'Add tag';
+  button.setAttribute('aria-label', `Add tag to ${item.title}`);
+  add.addEventListener('submit', (e) => {
+    e.preventDefault();
+    run('PATCH', `/api/items/${item.id}`, { tag: field.value });
+  });
+  add.append(field, button);
+  all.append(add);
+  return all;
+}
+
 function row(item) {
   const li = document.createElement('li');
   const label = document.createElement('label');
@@ -59,7 +98,7 @@ function row(item) {
   remove.setAttribute('aria-label', `Delete ${item.title}`);
   remove.addEventListener('click', () => move('DELETE', `/api/items/${item.id}`));
   label.append(box, title);
-  li.append(label, due, remove);
+  li.append(label, due, remove, tagsOf(item));
   li.classList.toggle('done', item.done);
   const overdue = late(item, today(new Date()));
   li.classList.toggle('late', overdue);
@@ -87,9 +126,31 @@ function trashed(item) {
   return li;
 }
 
-/** Shows the items that match what is in the search field, in the order that the checkbox asks for */
+/** The button that picks a tag to filter by, or lets go of it */
+function filter(tag) {
+  const button = document.createElement('button');
+  const key = tag.toLowerCase();
+  const on = picked.includes(key);
+  button.type = 'button';
+  button.textContent = tag;
+  button.setAttribute('aria-pressed', String(on));
+  button.addEventListener('click', () => {
+    const place = [...at('tags').children].indexOf(button);
+    picked = on ? picked.filter((p) => p !== key) : [...picked, key];
+    show();
+    at('tags').children[place].focus();
+  });
+  return button;
+}
+
+/** Shows the items that have the picked tags and match what is in the search field, in the order that the checkbox asks for */
 function show() {
-  const found = search(items, at('search').value);
+  const tags = used(items);
+  // A tag that no item has any more has no button to let go of it
+  picked = picked.filter((p) => tags.some((t) => t.toLowerCase() === p));
+  at('tags').replaceChildren(...tags.map(filter));
+  at('tags').hidden = tags.length === 0;
+  const found = tagged(search(items, at('search').value), picked);
   at('items').replaceChildren(...(at('sorted').checked ? byDue(found) : found).map(row));
 }
 
