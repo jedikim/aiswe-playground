@@ -41,6 +41,24 @@ test('a title comes back exactly as it was, also with half of a surrogate pair',
   assert.deepEqual(await open(file).read(), [...items, eggs]);
 });
 
+test('titles that another program put into the database come back as they are, also after a change', async () => {
+  const file = join(folder, 'direct.db');
+  const items = ['Milk', '우유 🥛', 'a\0b', 'a\ud800b'].map((title, n) => ({ ...milk, id: `item-${n}`, title }));
+  const db = new DatabaseSync(file);
+  db.exec('CREATE TABLE items (position INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, title TEXT NOT NULL, done INTEGER NOT NULL, created TEXT NOT NULL, due TEXT)');
+  const insert = db.prepare('INSERT INTO items (position, id, title, done, created) VALUES (?, ?, ?, 0, ?)');
+  items.forEach((i, n) => insert.run(n, i.id, i.title.isWellFormed() ? i.title : Buffer.from(i.title, 'utf16le'), i.created));
+  const kept = () => db.prepare('SELECT typeof(title) AS type, hex(title) AS bytes FROM items ORDER BY position').all().map(({ type, bytes }) => `${type} ${bytes}`);
+  const before = kept();
+  assert.deepEqual(before.slice(2), ['text 610062', 'blob 610000D86200']);
+  assert.deepEqual(await open(file).read(), items);
+
+  await open(file).update((all) => [...all, eggs]);
+  assert.deepEqual(await open(file).read(), [...items, eggs]);
+  assert.deepEqual(kept().slice(0, -1), before);
+  db.close();
+});
+
 test('the file is a SQLite database, in a folder that is made when it is missing', async () => {
   const file = join(folder, 'not', 'there', 'items.db');
   await open(file).update(() => [milk]);
