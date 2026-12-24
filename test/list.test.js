@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { add, change, LONGEST, remove } from '../src/list.js';
+import { add, change, ListError, LONGEST, remove } from '../src/list.js';
 
 const made = (id) => ({ id, now: '2026-01-02T03:04:05.000Z' });
 const two = add(add([], { title: 'Milk' }, made('a')), { title: 'Bread' }, made('b'));
@@ -20,6 +20,28 @@ test('one item can be ticked or renamed', () => {
   assert.deepEqual(change(two, 'b', { done: true }).map((i) => i.done), [false, true]);
   assert.deepEqual(change(two, 'a', { title: 'Oat milk' }).map((i) => i.title), ['Oat milk', 'Bread']);
   assert.throws(() => change(two, 'a', { title: ' ' }), { status: 400 });
+});
+
+test('one item can be given a due date, and the rest stays as it is', () => {
+  const dated = change(two, 'b', { due: '2026-12-31' });
+  assert.deepEqual(dated, [two[0], { ...two[1], due: '2026-12-31' }]);
+  assert.equal(change(two, 'a', { due: '2028-02-29' })[0].due, '2028-02-29');
+  assert.deepEqual(change(dated, 'b', { title: 'Rye', done: true })[1], { ...two[1], title: 'Rye', done: true, due: '2026-12-31' });
+});
+
+test('a due date can be taken away, also when there is none', () => {
+  const dated = change(two, 'b', { due: '2026-12-31' });
+  assert.deepEqual(change(dated, 'b', { due: null }), two);
+  assert.deepEqual(change(two, 'b', { due: null }), two);
+});
+
+test('a due date that is not a real day is refused', () => {
+  const dated = change(two, 'a', { due: '2026-12-31' });
+  const before = structuredClone(dated);
+  for (const due of ['2026-02-30', '2027-02-29', '2026-13-01', '2026-01-00', '2026-1-5', '2026-12-31T00:00', '2026-12-31\n', '내일', '', 7, false, ['2026-12-31']]) {
+    assert.throws(() => change(dated, 'a', { due }), { name: 'Error', constructor: ListError, status: 400 }, String(due));
+  }
+  assert.deepEqual(dated, before);
 });
 
 test('one item can be deleted, and only once', () => {

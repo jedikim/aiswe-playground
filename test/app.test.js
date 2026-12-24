@@ -49,6 +49,19 @@ test('an item is added, ticked and deleted', async () => {
   assert.deepEqual((await call('DELETE', `/api/items/${item.id}`)).body, []);
 });
 
+test('a due date is set, kept, refused when wrong, and taken away', async () => {
+  const [item] = (await call('POST', '/api/items', { title: 'Milk' })).body;
+  const path = `/api/items/${item.id}`;
+  const dated = { status: 200, body: [{ ...item, due: '2026-12-31' }] };
+  assert.deepEqual(await call('PATCH', path, { due: '2026-12-31' }), dated);
+  assert.deepEqual(await call('GET', '/api/items'), dated);
+  assert.deepEqual(await call('PATCH', path, { due: '2026-02-30' }), { status: 400, body: { error: 'Pick a real date.' } });
+  assert.deepEqual(await call('GET', '/api/items'), dated);
+  assert.deepEqual(await call('PATCH', path, { due: null }), { status: 200, body: [item] });
+  assert.deepEqual(await call('GET', '/api/items'), { status: 200, body: [item] });
+  await call('DELETE', path);
+});
+
 test('what cannot be done is answered with a reason', async () => {
   assert.deepEqual(await call('POST', '/api/items', { title: ' ' }), { status: 400, body: { error: 'Write something first.' } });
   assert.equal((await call('POST', '/api/items', 'not json')).status, 400);
