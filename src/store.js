@@ -1,5 +1,5 @@
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 const TABLE = `CREATE TABLE IF NOT EXISTS items (
@@ -15,42 +15,76 @@ const TABLE = `CREATE TABLE IF NOT EXISTS items (
 const kept = (title) => (title.isWellFormed() ? title : Buffer.from(title, 'utf16le'));
 const text = (title) => (typeof title === 'string' ? title : Buffer.from(title).toString('utf16le'));
 
+const all = (db) =>
+  db
+    .prepare('SELECT id, title, done, created, due FROM items ORDER BY position')
+    .all()
+    .map(({ id, title, done, created, due }) => ({ id, title: text(title), done: done === 1, created, ...(due === null ? {} : { due }) }));
+
+function write(db, items) {
+  db.exec('DELETE FROM items');
+  const insert = db.prepare('INSERT INTO items (position, id, title, done, created, due) VALUES (?, ?, ?, ?, ?, ?)');
+  items.forEach((i, n) => insert.run(n, i.id, kept(i.title), i.done ? 1 : 0, i.created, i.due ?? null));
+}
+
+/** All of the work is kept, or nothing of it */
+function transaction(db, work) {
+  // Takes the lock before reading, so that another process cannot write in between
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = work();
+    db.exec('COMMIT');
+    return result;
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  }
+}
+
+/** The items of the JSON file used before SQLite, or undefined when there is none */
+function before(file) {
+  // The database itself may have this name
+  if (basename(file) === 'items.json') return undefined;
+  try {
+    return JSON.parse(readFileSync(join(dirname(file), 'items.json'), 'utf8'));
+  } catch (e) {
+    if (e.code === 'ENOENT') return undefined;
+    throw e;
+  }
+}
+
+/** Takes over the old items once. SQLite's user_version, a number that is free for the app, turns 1 together with them: looking at the ids would bring back what was deleted since */
+function takeOver(db, file) {
+  if (db.prepare('PRAGMA user_version').get().user_version !== 0) return;
+  const old = before(file);
+  if (old === undefined) return;
+  write(db, old.concat(all(db)));
+  db.exec('PRAGMA user_version = 1');
+}
+
 function connect(file) {
   mkdirSync(dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
-  db.exec(TABLE);
-  return db;
+  try {
+    db.exec(TABLE);
+    transaction(db, () => takeOver(db, file));
+    return db;
+  } catch (e) {
+    db.close();
+    throw e;
+  }
 }
 
-/** Keeps the list in one SQLite file, made when it is first needed. A change runs from reading to writing without a pause, so two at the same time do not lose each other */
+/** Keeps the list in one SQLite file, made when it is missing. A change runs from reading to writing without a pause, so two at the same time do not lose each other */
 export function open(file) {
-  let opened;
-  const database = () => (opened ??= connect(file));
-  const all = (db) =>
-    db
-      .prepare('SELECT id, title, done, created, due FROM items ORDER BY position')
-      .all()
-      .map(({ id, title, done, created, due }) => ({ id, title: text(title), done: done === 1, created, ...(due === null ? {} : { due }) }));
-  const write = (db, items) => {
-    db.exec('DELETE FROM items');
-    const insert = db.prepare('INSERT INTO items (position, id, title, done, created, due) VALUES (?, ?, ?, ?, ?, ?)');
-    items.forEach((i, n) => insert.run(n, i.id, kept(i.title), i.done ? 1 : 0, i.created, i.due ?? null));
-  };
+  const db = connect(file);
   return {
-    read: async () => all(database()),
-    async update(change) {
-      const db = database();
-      // Takes the lock before reading, so that another process cannot write in between
-      db.exec('BEGIN IMMEDIATE');
-      try {
+    read: async () => all(db),
+    update: async (change) =>
+      transaction(db, () => {
         const items = change(all(db));
         write(db, items);
-        db.exec('COMMIT');
         return items;
-      } catch (e) {
-        db.exec('ROLLBACK');
-        throw e;
-      }
-    },
+      }),
   };
 }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -67,4 +67,61 @@ test('a change that is refused or cannot be written leaves the list as it was, a
   assert.deepEqual(await open(file).read(), [milk, bread]);
   await store.update((items) => [...items, eggs]);
   assert.deepEqual(await open(file).read(), [milk, bread, eggs]);
+});
+
+/** A folder of its own with the JSON file used before SQLite, written the way it was then */
+async function used(items) {
+  const own = await mkdtemp(join(folder, 'used-'));
+  const old = join(own, 'items.json');
+  await writeFile(old, typeof items === 'string' ? items : JSON.stringify(items, null, 2));
+  return { old, file: join(own, 'items.db') };
+}
+
+test('an old items.json is taken over once, in its order, and stays as it is', async () => {
+  const items = [milk, bread, { ...eggs, title: 'half \ud83d' }];
+  const { old, file } = await used(items);
+  const text = await readFile(old, 'utf8');
+  for (const time of ['first', 'second', 'third']) assert.deepEqual(await open(file).read(), items, time);
+  assert.equal(await readFile(old, 'utf8'), text);
+});
+
+test('what was deleted or changed after the takeover does not come back', async () => {
+  const { file } = await used([milk, bread, eggs]);
+  const changed = { ...milk, title: 'Oat milk', done: true, due: '2027-01-01' };
+  const { due, ...undated } = bread;
+  await open(file).update(() => [changed, undated]);
+  assert.deepEqual(await open(file).read(), [changed, undated]);
+  // Also when nothing is left
+  await open(file).update(() => []);
+  assert.deepEqual(await open(file).read(), []);
+});
+
+test('an items.json that cannot be taken over is an error every time, until it is repaired', async () => {
+  const { id, ...nameless } = eggs;
+  // Not JSON, empty, not a list, and a list that breaks off after two good items
+  for (const broken of ['[{"id": "b", ', '', 'null', '{}', JSON.stringify([milk, bread, nameless])]) {
+    const { old, file } = await used(broken);
+    assert.throws(() => open(file), undefined, broken);
+    assert.throws(() => open(file), undefined, broken);
+    const db = new DatabaseSync(file);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM items').get().n, 0, broken);
+    db.close();
+    await writeFile(old, JSON.stringify([milk, bread, eggs]));
+    assert.deepEqual(await open(file).read(), [milk, bread, eggs], broken);
+  }
+});
+
+test('items that are already in the database stay, after the old ones', async () => {
+  const { old, file } = await used([milk, bread]);
+  await rm(old);
+  await open(file).update(() => [eggs]);
+  await writeFile(old, JSON.stringify([milk, bread]));
+  assert.deepEqual(await open(file).read(), [milk, bread, eggs]);
+  assert.deepEqual(await open(file).read(), [milk, bread, eggs]);
+});
+
+test('a database that is itself named items.json is not taken for the old file', async () => {
+  const file = join(await mkdtemp(join(folder, 'named-')), 'items.json');
+  await open(file).update(() => [milk]);
+  assert.deepEqual(await open(file).read(), [milk]);
 });
