@@ -1,3 +1,4 @@
+import { byDue, late, today } from './due.js';
 import { left } from './left.js';
 import { search } from './search.js';
 
@@ -21,24 +22,37 @@ function row(item) {
   const label = document.createElement('label');
   const box = document.createElement('input');
   const title = document.createElement('span');
+  const due = document.createElement('input');
   const remove = document.createElement('button');
   box.type = 'checkbox';
   box.checked = item.done;
   box.addEventListener('change', () => run('PATCH', `/${item.id}`, { done: box.checked }));
   title.textContent = item.title;
+  due.type = 'date';
+  due.value = item.due ?? '';
+  due.setAttribute('aria-label', `Due date for ${item.title}`);
+  due.addEventListener('change', () => run('PATCH', `/${item.id}`, { due: due.value || null }));
   remove.type = 'button';
   remove.textContent = 'Delete';
   remove.setAttribute('aria-label', `Delete ${item.title}`);
   remove.addEventListener('click', () => run('DELETE', `/${item.id}`));
   label.append(box, title);
-  li.append(label, remove);
+  li.append(label, due, remove);
   li.classList.toggle('done', item.done);
+  const overdue = late(item, today(new Date()));
+  li.classList.toggle('late', overdue);
+  if (overdue) {
+    const mark = document.createElement('strong');
+    mark.textContent = 'Overdue';
+    label.append(mark);
+  }
   return li;
 }
 
-/** Shows the items that match what is in the search field */
+/** Shows the items that match what is in the search field, in the order that the checkbox asks for */
 function show() {
-  at('items').replaceChildren(...search(items, at('search').value).map(row));
+  const found = search(items, at('search').value);
+  at('items').replaceChildren(...(at('sorted').checked ? byDue(found) : found).map(row));
 }
 
 /** Shows the list the server answered with, or what went wrong */
@@ -63,4 +77,5 @@ form.addEventListener('submit', async (e) => {
   form.title.focus();
 });
 at('search').addEventListener('input', show);
+at('sorted').addEventListener('change', show);
 run('GET');

@@ -36,11 +36,29 @@ test('the page opens', async () => {
 });
 
 test('the line with what is left comes before the list, and its module is served', async () => {
-  assert.match(await (await fetch(home)).text(), /<p id="left" hidden><\/p>\s*<ul id="items">/);
+  assert.match(await (await fetch(home)).text(), /<p id="left" hidden><\/p>[^]*<ul id="items">/);
   const res = await fetch(`${home}/left.js`);
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /text\/javascript/);
   assert.match(await res.text(), /export function left/);
+});
+
+test('the checkbox that sorts has a label, is off, and comes right before the list, in the quiet color', async () => {
+  assert.match(await (await fetch(home)).text(), /<label><input id="sorted" type="checkbox" autocomplete="off" \/> Sort by due date<\/label>\s*<\/p>\s*<ul id="items">/);
+  const css = await (await fetch(`${home}/style.css`)).text();
+  assert.match(css, /#sort\b[^{}]*\{[^}]*(?<![\w-])color: var\(--quiet\)/);
+});
+
+test('the module that tells what is late is served', async () => {
+  const res = await fetch(`${home}/due.js`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/javascript/);
+  assert.match(await res.text(), /export function late/);
+});
+
+test('what is late has the color for what is wrong', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  assert.match(css, /\.late\b[^{}]*\{[^}]*(?<![\w-])color: var\(--wrong\)/);
 });
 
 test('the search field has a label and comes after the form and before the list, and its module is served', async () => {
@@ -51,12 +69,25 @@ test('the search field has a label and comes after the form and before the list,
   assert.match(await res.text(), /export function search/);
 });
 
-test('an item is added, ticked and deleted',async () => {
+test('an item is added, ticked and deleted', async () => {
   assert.deepEqual(await call('GET', '/api/items'), { status: 200, body: [] });
   const [item] = (await call('POST', '/api/items', { title: 'Milk' })).body;
   assert.equal(item.title, 'Milk');
   assert.equal((await call('PATCH', `/api/items/${item.id}`, { done: true })).body[0].done, true);
   assert.deepEqual((await call('DELETE', `/api/items/${item.id}`)).body, []);
+});
+
+test('a due date is set, kept, refused when wrong, and taken away', async () => {
+  const [item] = (await call('POST', '/api/items', { title: 'Milk' })).body;
+  const path = `/api/items/${item.id}`;
+  const dated = { status: 200, body: [{ ...item, due: '2026-12-31' }] };
+  assert.deepEqual(await call('PATCH', path, { due: '2026-12-31' }), dated);
+  assert.deepEqual(await call('GET', '/api/items'), dated);
+  assert.deepEqual(await call('PATCH', path, { due: '2026-02-30' }), { status: 400, body: { error: 'Pick a real date.' } });
+  assert.deepEqual(await call('GET', '/api/items'), dated);
+  assert.deepEqual(await call('PATCH', path, { due: null }), { status: 200, body: [item] });
+  assert.deepEqual(await call('GET', '/api/items'), { status: 200, body: [item] });
+  await call('DELETE', path);
 });
 
 test('what cannot be done is answered with a reason', async () => {
