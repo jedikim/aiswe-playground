@@ -89,7 +89,14 @@ test('the password form has a label and is hidden at first, and what it takes th
 
 test('the trash is closed at first and comes after the list, in the part that the password form takes the place of', async () => {
   const html = await (await fetch(home)).text();
-  assert.match(html, /<div id="list">[^]*<ul id="items"><\/ul>\s*<p id="empty" hidden>[^<]*<\/p>\s*<button id="trash" type="button" aria-expanded="false" aria-controls="bin">Trash<\/button>\s*<div id="bin" hidden>\s*<ul id="deleted"><\/ul>\s*<p id="none" hidden>Trash is empty\.<\/p>\s*<\/div>\s*<\/div>\s*<dialog id="help"/);
+  assert.match(html, /<div id="list">[^]*<ul id="items"><\/ul>\s*<p id="empty" hidden>[^<]*<\/p>\s*<button id="trash" type="button" aria-expanded="false" aria-controls="bin">Trash<\/button>\s*<div id="bin" hidden>\s*<ul id="deleted"><\/ul>\s*<p id="none" hidden>Trash is empty\.<\/p>\s*<\/div>[^]*<\/div>\s*<dialog id="help"/);
+});
+
+test('the links that download the list and the field for a file, with its label, come after the list, in the part that the password form takes the place of', async () => {
+  const html = await (await fetch(home)).text();
+  const after = html.match(/<div id="list">[^]*<ul id="items"><\/ul>([^]*)<\/div>\s*<dialog id="help"/)[1];
+  for (const format of ['json', 'csv']) assert.match(after, new RegExp(`<a href="/api/export\\?format=${format}" download>[^<]*${format}[^<]*</a>`, 'i'));
+  assert.match(after, /<label for="file">[^<]+<\/label>\s*<div class="row">\s*<input id="file" type="file" accept="\.json,\.csv" \/>\s*<\/div>\s*<p id="imported" role="status"><\/p>\s*$/);
 });
 
 test('the buttons that switch the text size and the theme are next to the heading, and the module of the theme is served', async () => {

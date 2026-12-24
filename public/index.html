@@ -49,6 +49,15 @@
           <ul id="deleted"></ul>
           <p id="none" hidden>Trash is empty.</p>
         </div>
+        <p id="export">
+          <a href="/api/export?format=json" download>Download as JSON</a>
+          <a href="/api/export?format=csv" download>Download as CSV</a>
+        </p>
+        <label for="file">Add items from a JSON or CSV file</label>
+        <div class="row">
+          <input id="file" type="file" accept=".json,.csv" />
+        </div>
+        <p id="imported" role="status"></p>
       </div>
       <dialog id="help" aria-labelledby="help-name">
         <h2 id="help-name">Keyboard shortcuts</h2>
