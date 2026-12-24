@@ -1,4 +1,6 @@
 // The rules of the list. No files and no network here, so everything can be tested with plain values
+import { isDeepStrictEqual } from 'node:util';
+
 export const LONGEST = 200;
 export const LONGEST_TAG = 30;
 export const MOST_TAGS = 10;
@@ -198,6 +200,123 @@ export function addAll(items, file, { newId, otherId, now }) {
     if (!there.has(id)) added.set(id, { ...item, id });
   }
   return [...items, ...added.values()];
+}
+
+/** What can be done to many items at once, each with the fields it changes. Of one item they are undone together or not at all */
+const ACTIONS = { done: ['done'], due: ['due', 'repeat', 'repeatDay'], tag: ['tags'], trash: ['deleted'] };
+
+/** Only these fields of an item, without those it does not have */
+const part = (item, fields) => Object.fromEntries(fields.filter((f) => item[f] !== undefined).map((f) => [f, item[f]]));
+
+/**
+ * Does one thing to all items with these ids, by the rules for one item, or to none of them when one cannot take it. `action` is 'done' (with `today`), 'due' (with `due`, null takes it away),
+ * 'tag' (with `tag`) or 'trash'. `newId()` gives an id to each next one of an item that repeats.
+ * An id that is not in the list is skipped, and one that is there twice counts once: `new Set(ids).size - skipped` items were in the list.
+ * `record` is what undoAll takes, and can be written as JSON. `record.changed` has only the items that are different now, so it is empty when there is nothing to undo
+ */
+export function changeAll(items, ids, { action, today, due = '', tag = '' }, { newId, now }) {
+  if (!Object.hasOwn(ACTIONS, action)) throw new ListError(400, 'Pick done, due, tag or trash.');
+  const input = { done: { done: true, today }, due: { due }, tag: { tag } }[action];
+  /** The item as it is then, and the next one if it makes one */
+  const act = (item) => {
+    try {
+      // In a list of its own. The other items make no difference to it, and going through all of them for each one takes long
+      return action === 'trash' ? remove([item], item.id, { now }) : change([item], item.id, input, { id: newId(), now });
+    } catch (e) {
+      throw e instanceof ListError ? new ListError(e.status, `"${item.title}": ${e.message}`) : e;
+    }
+  };
+
+  const there = new Map(listed(items).map((i) => [i.id, i]));
+  const wanted = [...new Set(ids)];
+  const found = wanted.filter((id) => there.has(id));
+  const skipped = wanted.length - found.length;
+  const results = new Map();
+  const added = [];
+  const changed = [];
+  for (const id of found) {
+    const item = there.get(id);
+    const [result, next] = act(item);
+    results.set(id, result);
+    if (next) added.push(next);
+    const [before, after] = [item, result].map((i) => part(i, ACTIONS[action]));
+    if (isDeepStrictEqual(before, after)) continue;
+    // Of the tags only the new one: the others are not what was changed here
+    changed.push({ id, ...(action === 'tag' ? { tag: after.tags.at(-1) } : { before, after }), ...(next ? { next } : {}) });
+  }
+  if (action !== 'trash') return { items: [...items.map((i) => results.get(i.id) ?? i), ...added], skipped, record: { action, changed } };
+  // Where they were: the whole list in its order, each id with whether it was in the trash already
+  const order = items.map((i) => [i.id, inTrash(i)]);
+  return { items: [...items.filter((i) => !results.has(i.id)), ...results.values()], skipped, record: { action, changed, order } };
+}
+
+/**
+ * Puts items back to where they were in `order`: behind the nearest one before them that is in the list now, else first. What was added since stays behind them.
+ * What was in the trash then and still is did not move, so they also go back to the right side of it
+ */
+function putBack(items, back, order) {
+  const here = new Set(listed(items).map((i) => i.id));
+  const behind = new Map();
+  /** The ids that come before the next item of the list */
+  let waiting = [];
+  const first = waiting;
+  for (const [id, deleted] of order) {
+    if (back.has(id) || (deleted && !here.has(id))) waiting.push(id);
+    else if (!deleted && here.has(id)) behind.set(id, (waiting = []));
+  }
+
+  const all = [];
+  waiting = first;
+  const putUntil = (end) => {
+    while (waiting.length) {
+      const id = waiting.shift();
+      if (id === end) return;
+      if (back.has(id)) all.push(back.get(id));
+    }
+  };
+  for (const item of items) {
+    putUntil(item.id);
+    all.push(item);
+    waiting = behind.get(item.id) ?? waiting;
+  }
+  putUntil();
+  return all;
+}
+
+/**
+ * Undoes what changeAll did, from its `record`. An item is only put back when what was changed is still as changeAll left it. Else somebody changed it since, and it stays as it is.
+ * `undone` is how many were put back. `kept` is how many were not, and also counts the next one of an item that repeats when it stays although that item was put back
+ */
+export function undoAll(items, { action, changed, order }) {
+  const fields = ACTIONS[action];
+  const there = new Map(items.map((i) => [i.id, i]));
+  const back = new Map();
+  const dropped = new Set();
+  let kept = 0;
+  for (const { id, before, after, tag, next } of changed) {
+    const item = there.get(id);
+    // An item in the trash is out of reach, but for undoing what put it there
+    const same = item && inTrash(item) === (action === 'trash') && (action === 'tag' ? item.tags?.includes(tag) : isDeepStrictEqual(part(item, fields), after));
+    if (!same) {
+      kept++;
+      continue;
+    }
+    if (action === 'tag') {
+      back.set(id, change([item], id, { untag: tag })[0]);
+      continue;
+    }
+    const old = { ...item, ...before };
+    for (const field of fields) if (!(field in before)) delete old[field];
+    if (next) {
+      if (isDeepStrictEqual(there.get(next.id), next)) {
+        dropped.add(next.id);
+        delete old.repeated;
+      } else kept++; // With `repeated` still there, so that finishing it again does not make a second one
+    }
+    back.set(id, old);
+  }
+  const all = action === 'trash' ? putBack(items.filter((i) => !back.has(i.id)), back, order) : items.filter((i) => !dropped.has(i.id)).map((i) => back.get(i.id) ?? i);
+  return { items: all, undone: back.size, kept };
 }
 
 /** What is in the trash, the last deleted first, each with the time when it is gone for good */
