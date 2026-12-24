@@ -69,8 +69,14 @@ test('true and false are read also as Excel writes them', () => {
   assert.deepEqual(fromCsv('title,done,repeated\nMilk,TRUE,FALSE\n'), [{ title: 'Milk', done: true, repeated: false }]);
 });
 
+test('a day of the month is read as a number however it is written, also one that the list refuses', () => {
+  for (const [cell, repeatDay] of [['31', 31], ['2.0', 2], ['3.1E+01', 31], ['-1', -1], ['1.5', 1.5]]) {
+    assert.deepEqual(fromCsv(`title,repeatDay\nMilk,${cell}\n`), [{ title: 'Milk', repeatDay }]);
+  }
+});
+
 test('a cell that cannot be read stays text', () => {
-  for (const [name, cell] of [['done', 'yes'], ['done', '1'], ['done', 'constructor'], ['repeated', 'no'], ['repeatDay', 'last'], ['repeatDay', '-1'], ['tags', 'home'], ['tags', '{}'], ['tags', '7'], ['tags', '[home]']]) {
+  for (const [name, cell] of [['done', 'yes'], ['done', '1'], ['done', 'constructor'], ['repeated', 'no'], ['repeatDay', 'last'], ['repeatDay', '2.'], ['repeatDay', '0x1F'],['tags', 'home'], ['tags', '{}'], ['tags', '7'], ['tags', '[home]']]) {
     assert.deepEqual(fromCsv(`title,${name}\nMilk,${cell}\n`), [{ title: 'Milk', [name]: cell }]);
   }
 });

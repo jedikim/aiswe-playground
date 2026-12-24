@@ -69,7 +69,10 @@ function list(cell) {
   }
 }
 
-const READ = { done: flag, repeated: flag, tags: list, repeatDay: (cell) => (/^\d+$/.test(cell) ? Number(cell) : cell) };
+// Not Number alone, which also reads spaces and 0x1F
+const number = (cell) => (/^-?\d+(\.\d+)?(e[+-]?\d+)?$/i.test(cell) ? Number(cell) : cell);
+
+const READ = { done: flag, repeated: flag, tags: list, repeatDay: number };
 
 /**
  * The items in CSV, as plain values like those of a JSON file. They are not checked here: a cell that cannot be read stays text,
