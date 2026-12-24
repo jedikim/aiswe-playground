@@ -48,7 +48,7 @@ test('while an input method is composing no key means anything', () => {
 
 test('while somebody is typing no key means anything', () => {
   const fields = [undefined, '', 'text', 'search', 'password', 'date'].map((type) => ({ tag: 'INPUT', type }));
-  for (const field of [...fields, { tag: 'TEXTAREA', type: 'textarea' }]) {
+  for (const field of [...fields, { tag: 'TEXTAREA', type: 'textarea' }, { tag: 'SELECT', type: 'select-one' }]) {
     for (const press of [SLASH, N, QUESTION, ...KOREAN]) assert.equal(action({ ...press, ...field }), null, `${press.key} ${JSON.stringify(field)}`);
   }
 });

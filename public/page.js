@@ -77,6 +77,24 @@ function tagsOf(item) {
   return all;
 }
 
+/** The field that shows how an item repeats, and sets it */
+function repeatOf(item) {
+  const field = document.createElement('select');
+  for (const [value, text] of [['', 'No repeat'], ['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly']]) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = text;
+    field.append(option);
+  }
+  field.value = item.repeat ?? '';
+  field.setAttribute('aria-label', `Repeat ${item.title}`);
+  field.addEventListener('change', async () => {
+    // A refusal leaves the row as it is, so the field has to go back to what is set
+    if (!(await run('PATCH', `/${item.id}`, { repeat: field.value || null }))) field.value = item.repeat ?? '';
+  });
+  return field;
+}
+
 function row(item) {
   const li = document.createElement('li');
   const label = document.createElement('label');
@@ -86,7 +104,7 @@ function row(item) {
   const remove = document.createElement('button');
   box.type = 'checkbox';
   box.checked = item.done;
-  box.addEventListener('change', () => run('PATCH', `/${item.id}`, { done: box.checked }));
+  box.addEventListener('change', () => run('PATCH', `/${item.id}`, { done: box.checked, today: today(new Date()) }));
   title.textContent = item.title;
   due.type = 'date';
   due.value = item.due ?? '';
@@ -97,7 +115,7 @@ function row(item) {
   remove.setAttribute('aria-label', `Delete ${item.title}`);
   remove.addEventListener('click', () => run('DELETE', `/${item.id}`));
   label.append(box, title);
-  li.append(label, due, remove, tagsOf(item));
+  li.append(label, due, repeatOf(item), remove, tagsOf(item));
   li.classList.toggle('done', item.done);
   const overdue = late(item, today(new Date()));
   li.classList.toggle('late', overdue);
