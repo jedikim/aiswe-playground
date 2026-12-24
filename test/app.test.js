@@ -76,6 +76,11 @@ test('the password form has a label and is hidden at first, and what it takes th
   assert.match(html, /<form id="add">[^]*<\/form>\s*<p id="problem" role="alert"><\/p>\s*<div id="list">[^]*id="search"[^]*id="left"[^]*id="items"[^]*id="empty"[^]*<\/div>\s*<\/main>/);
 });
 
+test('the trash is closed at first and comes after the list, in the part that the password form takes the place of', async () => {
+  const html = await (await fetch(home)).text();
+  assert.match(html, /<div id="list">[^]*<ul id="items"><\/ul>\s*<p id="empty" hidden>[^<]*<\/p>\s*<button id="trash" type="button" aria-expanded="false" aria-controls="bin">Trash<\/button>\s*<div id="bin" hidden>\s*<ul id="deleted"><\/ul>\s*<p id="none" hidden>Trash is empty\.<\/p>\s*<\/div>\s*<\/div>\s*<\/main>/);
+});
+
 test('the buttons that switch the text size and the theme are next to the heading, and the module of the theme is served', async () => {
   assert.match(await (await fetch(home)).text(), /<header>\s*<h1>To-do<\/h1>\s*<div class="switches">\s*<button id="text" type="button"><\/button>\s*<button id="theme" type="button"><\/button>\s*<\/div>\s*<\/header>/);
   const css = await (await fetch(`${home}/style.css`)).text();

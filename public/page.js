@@ -35,6 +35,7 @@ function lock(on) {
   at('login').hidden = !on;
   form.hidden = on;
   at('list').hidden = on;
+  if (on) unfold(false);
 }
 
 function row(item) {
@@ -46,16 +47,16 @@ function row(item) {
   const remove = document.createElement('button');
   box.type = 'checkbox';
   box.checked = item.done;
-  box.addEventListener('change', () => run('PATCH', `/${item.id}`, { done: box.checked }));
+  box.addEventListener('change', () => run('PATCH', `/api/items/${item.id}`, { done: box.checked }));
   title.textContent = item.title;
   due.type = 'date';
   due.value = item.due ?? '';
   due.setAttribute('aria-label', `Due date for ${item.title}`);
-  due.addEventListener('change', () => run('PATCH', `/${item.id}`, { due: due.value || null }));
+  due.addEventListener('change', () => run('PATCH', `/api/items/${item.id}`, { due: due.value || null }));
   remove.type = 'button';
   remove.textContent = 'Delete';
   remove.setAttribute('aria-label', `Delete ${item.title}`);
-  remove.addEventListener('click', () => run('DELETE', `/${item.id}`));
+  remove.addEventListener('click', () => move('DELETE', `/api/items/${item.id}`));
   label.append(box, title);
   li.append(label, due, remove);
   li.classList.toggle('done', item.done);
@@ -69,16 +70,41 @@ function row(item) {
   return li;
 }
 
+/** An item in the trash, with the day it goes for good */
+function trashed(item) {
+  const li = document.createElement('li');
+  const title = document.createElement('span');
+  const gone = document.createElement('span');
+  const restore = document.createElement('button');
+  title.textContent = item.title;
+  gone.textContent = `Gone on ${today(new Date(item.gone))}`;
+  restore.type = 'button';
+  restore.textContent = 'Restore';
+  restore.setAttribute('aria-label', `Restore ${item.title}`);
+  restore.addEventListener('click', () => move('POST', `/api/trash/${item.id}/restore`));
+  li.append(title, gone, restore);
+  return li;
+}
+
 /** Shows the items that match what is in the search field, in the order that the checkbox asks for */
 function show() {
   const found = search(items, at('search').value);
   at('items').replaceChildren(...(at('sorted').checked ? byDue(found) : found).map(row));
 }
 
-/** Shows the list the server answered with, or what went wrong. Asks for the password when the server wants it */
-async function run(method, path = '', body) {
+/** Shows what went wrong, and asks for the password when the server wants it */
+function failed(e) {
+  at('problem').textContent = e.message;
+  if (e.status === 401) {
+    lock(true);
+    at('password').focus();
+  }
+}
+
+/** Shows the list the server answered with, or what went wrong */
+async function run(method, path = '/api/items', body) {
   try {
-    items = await call(method, `/api/items${path}`, body);
+    items = await call(method, path, body);
     show();
     at('left').textContent = left(items);
     at('left').hidden = items.length === 0;
@@ -86,13 +112,37 @@ async function run(method, path = '', body) {
     at('problem').textContent = '';
     return true;
   } catch (e) {
-    at('problem').textContent = e.message;
-    if (e.status === 401) {
-      lock(true);
-      at('password').focus();
-    }
+    failed(e);
     return false;
   }
+}
+
+/** Opens or closes the trash, with nothing in it until the server has answered */
+function unfold(on) {
+  at('bin').hidden = !on;
+  at('trash').setAttribute('aria-expanded', String(on));
+  at('deleted').replaceChildren();
+  at('none').hidden = true;
+}
+
+/** Fills the open trash. When that goes wrong it closes, so it never shows what is no longer true */
+async function fill() {
+  try {
+    const found = await call('GET', '/api/trash');
+    // It may have been closed while the server was answering
+    if (at('bin').hidden) return;
+    at('deleted').replaceChildren(...found.map(trashed));
+    at('none').hidden = found.length > 0;
+    at('problem').textContent = '';
+  } catch (e) {
+    unfold(false);
+    failed(e);
+  }
+}
+
+/** Moves an item into the trash or out of it. The trash is only asked for again when it is open */
+async function move(method, path) {
+  if ((await run(method, path)) && !at('bin').hidden) await fill();
 }
 
 at('login').addEventListener('submit', async (e) => {
@@ -120,11 +170,15 @@ function paint() {
 
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
-  if (await run('POST', '', { title: form.title.value })) form.title.value = '';
+  if (await run('POST', '/api/items', { title: form.title.value })) form.title.value = '';
   form.title.focus();
 });
 at('search').addEventListener('input', show);
 at('sorted').addEventListener('change', show);
+at('trash').addEventListener('click', () => {
+  unfold(at('bin').hidden);
+  if (!at('bin').hidden) fill();
+});
 at('theme').addEventListener('click', () => {
   chosen = other(current(chosen, device.matches));
   paint();
