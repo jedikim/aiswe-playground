@@ -18,17 +18,22 @@ function row(item) {
   const label = document.createElement('label');
   const box = document.createElement('input');
   const title = document.createElement('span');
+  const due = document.createElement('input');
   const remove = document.createElement('button');
   box.type = 'checkbox';
   box.checked = item.done;
   box.addEventListener('change', () => run('PATCH', `/${item.id}`, { done: box.checked }));
   title.textContent = item.title;
+  due.type = 'date';
+  due.value = item.due ?? '';
+  due.setAttribute('aria-label', `Due date for ${item.title}`);
+  due.addEventListener('change', () => run('PATCH', `/${item.id}`, { due: due.value || null }));
   remove.type = 'button';
   remove.textContent = 'Delete';
   remove.setAttribute('aria-label', `Delete ${item.title}`);
   remove.addEventListener('click', () => run('DELETE', `/${item.id}`));
   label.append(box, title);
-  li.append(label, remove);
+  li.append(label, due, remove);
   li.classList.toggle('done', item.done);
   return li;
 }
