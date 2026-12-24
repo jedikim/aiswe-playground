@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { add, change, ListError, LONGEST, remove, search } from '../src/list.js';
+import { add, change, expire, listed, ListError, LONGEST, remove, restore, search, trash } from '../src/list.js';
 
 const made = (id) => ({ id, now: '2026-01-02T03:04:05.000Z' });
 const two = add(add([], { title: 'Milk' }, made('a')), { title: 'Bread' }, made('b'));
+const DELETED = '2026-03-02T10:00:00.000Z';
 
 test('a new item goes last, without the spaces around it', () => {
   const items = add(two, { title: '  Eggs ' }, made('c'));
@@ -45,9 +46,51 @@ test('a due date that is not a real day is refused', () => {
 });
 
 test('one item can be deleted, and only once', () => {
-  const left = remove(two, 'a');
-  assert.deepEqual(left.map((i) => i.id), ['b']);
-  assert.throws(() => remove(left, 'a'), { status: 404 });
+  const left = remove(two, 'a', { now: DELETED });
+  assert.deepEqual(listed(left).map((i) => i.id), ['b']);
+  assert.throws(() => remove(left, 'a', { now: DELETED }), { status: 404 });
+});
+
+test('a deleted item is kept with the time, out of the list and out of reach for a change', () => {
+  const dated = change(two, 'a', { due: '2026-12-31', done: true });
+  const left = remove(dated, 'a', { now: DELETED });
+  assert.deepEqual(listed(left), [two[1]]);
+  assert.deepEqual(trash(left), [{ ...dated[0], deleted: DELETED, gone: '2026-04-01T10:00:00.000Z' }]);
+  assert.throws(() => change(left, 'a', { done: false }), { status: 404, message: 'That item is gone.' });
+  assert.deepEqual(listed(dated), dated);
+  assert.deepEqual(trash(dated), []);
+});
+
+test('the trash has the last deleted first, also when two were deleted in the same millisecond', () => {
+  const four = ['a', 'b', 'c', 'd'].reduce((all, id) => add(all, { title: id }, made(id)), []);
+  const left = [
+    ['c', '2026-03-02T10:00:00.000Z'],
+    ['a', '2026-03-02T10:00:00.001Z'],
+    ['d', '2026-03-03T10:00:00.000Z'],
+    ['b', '2026-03-03T10:00:00.000Z'],
+  ].reduce((all, [id, now]) => remove(all, id, { now }), four);
+  assert.deepEqual(trash(left).map((i) => i.id), ['b', 'd', 'a', 'c']);
+  // The time decides, wherever the items are
+  assert.deepEqual(trash(left.toReversed()).map((i) => i.id).slice(2), ['a', 'c']);
+});
+
+test('a restored item goes last in the list as it was, and only from the trash', () => {
+  const dated = change(two, 'a', { due: '2026-12-31', done: true });
+  const left = add(remove(dated, 'a', { now: DELETED }), { title: 'Eggs' }, made('c'));
+  const back = restore(left, 'a');
+  assert.deepEqual(back, [two[1], listed(left)[1], dated[0]]);
+  assert.deepEqual(trash(back), []);
+  for (const [items, id] of [[left, 'b'], [left, 'none'], [back, 'a']]) assert.throws(() => restore(items, id), { constructor: ListError, status: 404 });
+});
+
+test('what is in the trash is dropped when its 30 days are over, not a millisecond before', () => {
+  const left = remove(remove(two, 'a', { now: DELETED }), 'b', { now: '2026-03-02T10:00:00.001Z' });
+  const items = add(left, { title: 'Eggs' }, made('c'));
+  const ids = (now) => expire(items, { now }).map((i) => i.id);
+  assert.deepEqual(ids('2026-04-01T09:59:59.999Z'), ['a', 'b', 'c']);
+  assert.deepEqual(ids('2026-04-01T10:00:00.000Z'), ['b', 'c']);
+  assert.deepEqual(ids('2026-04-01T10:00:00.001Z'), ['c']);
+  assert.deepEqual(ids('2036-01-01T00:00:00.000Z'), ['c']);
 });
 
 test('a search keeps the items with these letters in the title, in their order', () => {

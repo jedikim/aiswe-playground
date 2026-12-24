@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import { createGate } from './gate.js';
-import { add, change, ListError, remove, search } from './list.js';
+import { add, change, expire, listed, ListError, remove, restore, search, trash } from './list.js';
 import { open } from './store.js';
 
 const PAGES = {
@@ -37,25 +37,35 @@ const token = (req) => new RegExp(`(?:^|; *)${COOKIE}=([^;]*)`).exec(req.headers
 
 /**
  * GET /api/items, POST /api/items, PATCH and DELETE /api/items/<id>. Each answers with the whole list, only GET with ?q= leaves out what does not match.
+ * DELETE puts the item into the trash for 30 days. GET /api/trash answers with what is there, POST /api/trash/<id>/restore puts one back and answers with the list.
  * With a password they need the cookie that POST /api/login gives for { password }
  */
 export function createApp({ file, password }) {
   const store = open(file);
   const gate = password ? createGate(password) : null;
+  /** Applies a rule after dropping what was in the trash too long. Resolves to everything that is kept, with the trash */
+  const update = (rule) =>
+    store.update((items) => {
+      const now = new Date().toISOString();
+      return rule(expire(items, { now }), now);
+    });
   const answer = async (req, path, query) => {
     if (path === '/api/items') {
-      if (req.method === 'GET') return search(await store.read(), query.get('q'));
+      if (req.method === 'GET') return search(listed(await store.read()), query.get('q'));
       if (req.method === 'POST') {
         const input = await sent(req);
-        return store.update((items) => add(items, input, { id: randomUUID(), now: new Date().toISOString() }));
+        return listed(await update((items, now) => add(items, input, { id: randomUUID(), now })));
       }
     }
     const id = /^\/api\/items\/([\w-]+)$/.exec(path)?.[1];
     if (id && req.method === 'PATCH') {
       const input = await sent(req);
-      return store.update((items) => change(items, id, input));
+      return listed(await update((items) => change(items, id, input)));
     }
-    if (id && req.method === 'DELETE') return store.update((items) => remove(items, id));
+    if (id && req.method === 'DELETE') return listed(await update((items, now) => remove(items, id, { now })));
+    if (path === '/api/trash' && req.method === 'GET') return trash(await update((items) => items));
+    const deleted = /^\/api\/trash\/([\w-]+)\/restore$/.exec(path)?.[1];
+    if (deleted && req.method === 'POST') return listed(await update((items) => restore(items, deleted)));
     throw new ListError(404, 'Nothing here.');
   };
   return http.createServer(async (req, res) => {
