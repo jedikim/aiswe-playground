@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -84,12 +84,15 @@ function takeOver(db, file) {
   db.exec('PRAGMA user_version = 1');
 }
 
-/** Gives a table made before there were tags, repeats or a trash a place for them, which CREATE TABLE IF NOT EXISTS does not */
+const columns = (db) => db.prepare('PRAGMA table_info(items)').all().map(({ name }) => name);
+
+/** The columns, as [name, type], that a table made before there were tags, repeats or a trash does not have */
+const missing = (there) =>
+  [['tags', 'TEXT'], ['repeat', 'TEXT'], ['repeatDay', 'INTEGER'], ['repeated', 'INTEGER'], ['deleted', 'TEXT']].filter(([name]) => !there.includes(name));
+
+/** Gives an older table a place for them, which CREATE TABLE IF NOT EXISTS does not */
 function addColumns(db) {
-  const there = db.prepare('PRAGMA table_info(items)').all().map(({ name }) => name);
-  for (const [name, type] of [['tags', 'TEXT'], ['repeat', 'TEXT'], ['repeatDay', 'INTEGER'], ['repeated', 'INTEGER'], ['deleted', 'TEXT']]) {
-    if (!there.includes(name)) db.exec(`ALTER TABLE items ADD COLUMN ${name} ${type}`);
-  }
+  for (const [name, type] of missing(columns(db))) db.exec(`ALTER TABLE items ADD COLUMN ${name} ${type}`);
 }
 
 function connect(file) {
@@ -105,6 +108,24 @@ function connect(file) {
   } catch (e) {
     db.close();
     throw e;
+  }
+}
+
+/** The items as they are in the file now, or undefined when there is no file. Changes and makes nothing, also while the app has the file open */
+export function peek(file) {
+  if (!statSync(file, { throwIfNoEntry: false })) return undefined;
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    // The app locks the file for a moment when it writes. Without this, reading would fail at once
+    db.exec('PRAGMA busy_timeout = 5000');
+    const there = columns(db);
+    if (!there.length) return [];
+    const without = missing(there);
+    // An older table cannot get its columns here. A temporary view is only in this connection, and goes before the table of the same name
+    if (without.length) db.exec(`CREATE TEMP VIEW items AS SELECT *, ${without.map(([name]) => `NULL AS ${name}`).join(', ')} FROM main.items`);
+    return all(db);
+  } finally {
+    db.close();
   }
 }
 
