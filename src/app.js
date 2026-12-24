@@ -76,6 +76,7 @@ const token = (req) => new RegExp(`(?:^|; *)${COOKIE}=([^;]*)`).exec(req.headers
 /**
  * GET /api/items, POST /api/items, PATCH and DELETE /api/items/<id>. Each answers with the whole list, only GET with ?q= or ?tag= leaves out what does not match.
  * ?q= looks in the titles. ?tag= can be there more than once, and then an item needs all of these tags.
+ * POST takes { title } and, if the sender wants to choose it, an { id }: up to 200 of A-Z, a-z, 0-9, _ and -. One that is in the list or in the trash already adds nothing, so the same add can be sent again.
  * PATCH with { tag } puts one tag on the item, with { untag } takes one off.
  * PATCH with { repeat: 'daily', 'weekly' or 'monthly' } makes an item with a due date repeat, with { repeat: null } no longer.
  * Finishing one that repeats takes { done: true, today: 'YYYY-MM-DD' }, the date where the person is, and adds the next one to the list.

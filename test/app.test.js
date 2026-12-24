@@ -163,6 +163,41 @@ test('an item is added, ticked and deleted', async () => {
   assert.deepEqual((await call('DELETE', `/api/items/${item.id}`)).body, []);
 });
 
+test('an item is added with the id that was sent, and only once when it is sent again', async (t) => {
+  const [bread] = await listed(t, 'Bread');
+  const milk = { id: 'Milk_1-a', title: 'Milk' };
+  t.after(() => call('DELETE', `/api/items/${milk.id}`));
+  const once = await call('POST', '/api/items', milk);
+  assert.equal(once.status, 200);
+  assert.deepEqual(once.body, [bread, { ...milk, done: false, created: once.body[1].created }]);
+  assert.deepEqual(await call('POST', '/api/items', milk), once);
+  assert.deepEqual(await call('GET', '/api/items'), once);
+});
+
+test('an item that was deleted in the meantime stays in the trash when its add is sent again', async (t) => {
+  const [bread] = await listed(t, 'Bread');
+  const eggs = { id: 'eggs-1', title: 'Eggs' };
+  await call('POST', '/api/items', eggs);
+  await call('DELETE', `/api/items/${eggs.id}`);
+  const trash = await call('GET', '/api/trash');
+  assert.equal(trash.body[0].id, eggs.id);
+  assert.deepEqual(await call('POST', '/api/items', eggs), { status: 200, body: [bread] });
+  assert.deepEqual(await call('GET', '/api/items'), { status: 200, body: [bread] });
+  assert.deepEqual(await call('GET', '/api/trash'), trash);
+});
+
+test('an item with a wrong id is refused with the reason that an import gives, and nothing is added', async (t) => {
+  const items = await listed(t, 'Bread');
+  for (const id of ['a/b', '우유', '', 7, null, 'x'.repeat(201)]) {
+    const refused = await call('POST', '/api/items', { id, title: 'Milk' });
+    assert.equal(refused.status, 400);
+    const { error } = (await call('POST', '/api/import', [{ id, title: 'Milk' }])).body;
+    assert.equal(`Item 1: ${refused.body.error}`, error);
+    assert.match(error, /\bid\b/);
+    assert.deepEqual((await call('GET', '/api/items')).body, items);
+  }
+});
+
 test('a due date is set, kept, refused when wrong, and taken away', async () => {
   const [item] = (await call('POST', '/api/items', { title: 'Milk' })).body;
   const path = `/api/items/${item.id}`;
@@ -532,6 +567,17 @@ test('an item finished many times at the same moment has one next one', async (t
   const answers = await Promise.all(Array.from({ length: 10 }, () => call('PATCH', path, { done: true, today: '2026-02-03' })));
   for (const { status, body } of answers) assert.deepEqual([status, body.map((i) => i.due)], [200, ['2026-01-31', '2026-02-04']]);
   assert.equal((await call('GET', '/api/items')).body.length, 2);
+});
+
+test('finishing sent twice adds one next item, due after the day that was sent and not after the day of the server', async (t) => {
+  // For the server it is March 2
+  const { good, items: [{ id }] } = await dated(t, 'Rent');
+  const path = `/api/items/${id}`;
+  await good('PATCH', path, { due: '2026-01-31', repeat: 'daily' });
+  const once = await good('PATCH', path, { done: true, today: '2026-02-03' });
+  assert.deepEqual(once.map((i) => [i.done, i.due]), [[true, '2026-01-31'], [false, '2026-02-04']]);
+  assert.deepEqual(await good('PATCH', path, { done: true, today: '2026-02-03' }), once);
+  assert.deepEqual(await good('GET', '/api/items'), once);
 });
 
 test('an item that repeats is not finished without today, and nothing changes', async (t) => {
