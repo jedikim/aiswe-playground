@@ -2216,6 +2216,74 @@ test('what is selected and the focus stay when the rows are made again, and a de
   focused(box(page.li('Milk')));
 });
 
+test('the answer to a new item leaves the focus where the person is selecting, and else moves it to the box for the next one', async (t) => {
+  const page = await withTags(t, item('Milk'));
+  const { add, select } = page.byId;
+  const submit = (name) => {
+    add.title.value = name;
+    add.on.submit({ preventDefault() {} });
+  };
+  // The second one is refused
+  for (const [name, left] of [['Bread', ''], [' ', ' ']]) {
+    submit(name);
+    select.on.click();
+    box(page.li('Milk')).focus();
+    await settled();
+    assert.deepEqual(page.titles(), ['Milk', 'Bread']);
+    assert.equal(add.title.value, left);
+    focused(box(page.li('Milk')), name);
+    await click(select);
+  }
+  submit('Tea');
+  await settled();
+  focused(add.title);
+});
+
+test('the list that comes after the password leaves the focus where the person is selecting', async (t) => {
+  const { byId, answers, enter } = await answered(t, 'selecting', json(200, [MILK]));
+  const first = () => box(byId.items.children[0]);
+  const lose = async () => {
+    answers.push(refused);
+    byId.add.on.submit({ preventDefault() {} });
+    await settled();
+    focused(byId.password);
+  };
+  // The person gets there while the list is asked for
+  const listed = (act) => () => {
+    act();
+    return json(200, [MILK])();
+  };
+  await click(byId.select);
+  await lose();
+  await enter(json(200, {}), json(200, [MILK]));
+  focused(byId.add.title);
+  await lose();
+  await enter(json(200, {}), listed(() => first().focus()));
+  focused(first());
+
+  await click(byId.select);
+  byId.add.title.focus();
+  answers.push(refused);
+  byId.add.on.submit({ preventDefault() {} });
+  await settled();
+  await enter(json(200, {}), listed(() => byId.select.on.click()));
+  focused(byId.select);
+});
+
+test('a tag that is being typed is there after selecting, unless it was put on that same item in the meantime', async (t) => {
+  for (const [typedIn, left] of [['Bread', 'shop'], ['Milk', '']]) {
+    const page = await withTags(t, item('Milk'), item('Bread'));
+    const sent = page.put('Milk', 'shop');
+    page.open(typedIn);
+    page.form(typedIn).children[0].value = 'shop';
+    page.byId.select.on.click();
+    await sent;
+    await click(page.byId.select);
+    assert.equal(page.form(typedIn).children[0].value, left, typedIn);
+    assert.deepEqual(page.tags('Milk'), ['shop']);
+  }
+});
+
 test('Esc ends the selecting from anywhere and moves the focus to its button, but not while composing or while the help is open', async (t) => {
   const page = await withTags(t, item('Milk'), item('Report', ['work']));
   const { select, search, help } = page.byId;

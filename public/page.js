@@ -130,7 +130,8 @@ function tagsOf(item) {
     const next = partOf(item.id, 'new tag')?.element;
     // The person can already have typed another one
     if (next?.value === tag) next.value = '';
-    if (unfinished === tag) unfinished = '';
+    // While selecting it waits here instead, but it can be that of another item
+    if (opened === item.id && unfinished === tag) unfinished = '';
     // After a press on the button the next tag can be typed, unless the person has gone somewhere else
     if (partOf(item.id, 'add tag')?.element === document.activeElement) next.focus();
   });
@@ -558,7 +559,9 @@ at('login').addEventListener('submit', async (e) => {
   }
   at('password').value = '';
   lock(false);
-  if (await run('GET')) form.title.focus();
+  // While selecting not after the answer, when the person can be in the list already
+  if (selecting) form.title.focus();
+  if ((await run('GET')) && !selecting) form.title.focus();
 });
 
 /** Puts the chosen theme on the page, or leaves it to the device, and the text size. Each button says what a press switches to */
@@ -574,7 +577,8 @@ function paint() {
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (await run('POST', '/api/items', { title: form.title.value })) form.title.value = '';
-  form.title.focus();
+  // The person can have gone on to select items before the answer
+  if (!selecting) form.title.focus();
 });
 at('search').addEventListener('input', show);
 at('sorted').addEventListener('change', show);
