@@ -825,6 +825,128 @@ test('an imported item that is in the trash gets an id of its own, once, and bot
   assert.deepEqual(await list(), [milk]);
 });
 
+const NOTE = '\n  First, "quoted"\r\n\r\n\n우유 🥛, 빵\n ';
+
+test('a note is written, kept after a restart with its line breaks and empty lines, and taken off by one with only spaces', async (t) => {
+  const [milk, bread] = await listed(t, 'Milk', 'Bread');
+  const path = `/api/items/${milk.id}`;
+  const noted = { status: 200, body: [{ ...milk, note: NOTE }, bread] };
+  assert.deepEqual(await call('PATCH', path, { note: NOTE }), noted);
+  server.close();
+  await start();
+  assert.deepEqual(await call('GET', '/api/items'), noted);
+  const none = { status: 200, body: [milk, bread] };
+  assert.deepEqual(await call('PATCH', path, { note: ' \n\t\r\n ' }), none);
+  server.close();
+  await start();
+  assert.deepEqual(await call('GET', '/api/items'), none);
+});
+
+test('any note of 5,000 characters is saved as it is, also with a noteWas as long, and one more character is refused', async (t) => {
+  const [milk] = await listed(t, 'Milk');
+  const path = `/api/items/${milk.id}`;
+  const all = (note) => ({ status: 200, body: [{ ...milk, note }] });
+  // Line breaks between two letters: with nothing else it would be no note
+  const notes = ['"'.repeat(5000), `a${'\n'.repeat(4998)}b`, '\u0001'.repeat(5000), '\ud83d'.repeat(5000), '가'.repeat(5000), '🥛'.repeat(2500), '"\n\u0001\ud83d가🥛\\ab'.repeat(500)];
+  let noteWas = '';
+  for (const note of notes) {
+    assert.equal(note.length, 5000);
+    assert.deepEqual(await call('PATCH', path, { note }), all(note));
+    assert.deepEqual(await call('PATCH', path, { note, noteWas: note }), all(note));
+    assert.deepEqual(await call('GET', '/api/items'), all(note));
+    noteWas = note;
+  }
+  for (const character of ['x', '\u0001']) {
+    const refused = { status: 400, body: { error: 'Keep the note to 5000 characters.' } };
+    assert.deepEqual(await call('PATCH', path, { title: 'Bread', note: character.repeat(5001), noteWas }), refused);
+    assert.deepEqual(await call('GET', '/api/items'), all(noteWas));
+  }
+  // Nothing but line breaks is no note, however many there are
+  assert.deepEqual(await call('PATCH', path, { note: '\n'.repeat(5000), noteWas }), { status: 200, body: [milk] });
+});
+
+test('a note that somebody else changed in the meantime is not overwritten', async (t) => {
+  const [milk] = await listed(t, 'Milk');
+  const path = `/api/items/${milk.id}`;
+  const theirs = { status: 200, body: [{ ...milk, note: 'Theirs' }] };
+  const refused = { status: 409, body: { error: 'Somebody else changed this note.' } };
+  assert.deepEqual(await call('PATCH', path, { note: 'Theirs', noteWas: '' }), theirs);
+  for (const [note, noteWas] of [['Mine', ''], ['Mine', 'Old'], ['', 'Old']]) {
+    assert.deepEqual(await call('PATCH', path, { title: 'Bread', note, noteWas }), refused);
+    assert.deepEqual(await call('GET', '/api/items'), theirs);
+  }
+  assert.deepEqual(await call('PATCH', path, { note: 'Mine', noteWas: 'Theirs' }), { status: 200, body: [{ ...milk, note: 'Mine' }] });
+});
+
+test('?q= finds items by title or note, in upper or lower case, also with ?tag=', async (t) => {
+  const [milk, shop, bread] = await listed(t, 'Oat MILK', 'Shop', 'Bread');
+  await call('PATCH', `/api/items/${shop.id}`, { note: 'Bread\nand Milk, 우유', tag: 'home' });
+  await call('PATCH', `/api/items/${bread.id}`, { note: 'Rye' });
+  const found = async (query) => (await call('GET', `/api/items${query}`)).body.map((i) => i.id);
+  for (const q of ['milk', 'mILK']) assert.deepEqual(await found(`?q=${q}`), [milk.id, shop.id]);
+  assert.deepEqual(await found(`?q=${encodeURIComponent('우유')}`), [shop.id]);
+  assert.deepEqual(await found('?q=milk&tag=home'), [shop.id]);
+  assert.deepEqual(await found('?q=rye&tag=home'), []);
+});
+
+test('notes come back from both files letter by letter, and an item without one has none', async (t) => {
+  const from = await fresh(t);
+  const notes = [NOTE, undefined, 'a, b', '"quoted"', 'one\n\ntwo\r\n', '👨‍👩‍👧', '=1+1', '우유 \ud83d', '"우유 \\ud83d"', '\u0000\u0001'];
+  for (const [n, note] of notes.entries()) {
+    const { id } = (await from.good('POST', '/api/items', { title: `Item ${n}` })).at(-1);
+    if (note !== undefined) await from.good('PATCH', `/api/items/${id}`, { note });
+  }
+  const items = await from.list();
+  assert.deepEqual(items.map((i) => i.note), notes);
+  assert.equal('note' in items[1], false);
+  for (const [format, headers] of KINDS) {
+    const to = await fresh(t);
+    await to.good('POST', '/api/import', (await from.file(format)).bytes, headers);
+    assert.deepEqual(await to.list(), items);
+  }
+});
+
+test('files that were exported before there were notes bring the same items as before', async (t) => {
+  const items = [
+    { id: 'rent-1', title: '우유 \ud83d', done: true, created: '2026-01-31T10:00:00.000Z', due: '2026-01-31', tags: ['home', '우리 집'], repeat: 'monthly', repeatDay: 31, repeated: true },
+    { id: 'milk-2', title: 'Milk, "fresh"', done: false, created: '2026-01-31T10:01:00.000Z' },
+  ];
+  const json = String.raw`[{"id":"rent-1","title":"우유 \ud83d","done":true,"created":"2026-01-31T10:00:00.000Z","due":"2026-01-31","tags":["home","우리 집"],"repeat":"monthly","repeatDay":31,"repeated":true},{"id":"milk-2","title":"Milk, \"fresh\"","done":false,"created":"2026-01-31T10:01:00.000Z"}]`;
+  const csv = [
+    '\uFEFFid,title,done,created,due,tags,repeat,repeatDay,repeated',
+    String.raw`rent-1,"""우유 \ud83d""",true,2026-01-31T10:00:00.000Z,2026-01-31,"[""home"",""우리 집""]",monthly,31,true`,
+    'milk-2,"Milk, ""fresh""",false,2026-01-31T10:01:00.000Z,,,,,',
+    '',
+  ].join('\r\n');
+  for (const [file, headers] of [[json, {}], [csv, CSV]]) {
+    const { good, list } = await fresh(t);
+    assert.deepEqual(await good('POST', '/api/import', file, headers), { items, added: 2, skipped: 0 });
+    assert.deepEqual(await list(), items);
+  }
+});
+
+test('a file with a note that is too long adds nothing, and the answer says which item it is', async (t) => {
+  const { ask, good, list } = await fresh(t);
+  const kept = await good('POST', '/api/items', { title: 'Milk' });
+  const long = 'x'.repeat(5001);
+  for (const [file, headers] of [[[{ title: 'Bread' }, { title: 'Eggs', note: long }], {}], [`title,note\nBread,\nEggs,${long}\n`, CSV]]) {
+    assert.deepEqual(await ask('POST', '/api/import', file, headers), { status: 400, body: { error: 'Item 2: Keep the note to 5000 characters.' } });
+    assert.deepEqual(await list(), kept);
+  }
+});
+
+test('the next one of an item that repeats has its note, and a restored item its own, also after a restart', async (t) => {
+  const { good, restart, items: [rent, milk] } = await dated(t, 'Rent', 'Milk');
+  await good('PATCH', `/api/items/${rent.id}`, { due: '2026-03-02', repeat: 'weekly', note: NOTE });
+  await good('PATCH', `/api/items/${milk.id}`, { note: `${NOTE}milk` });
+  await good('PATCH', `/api/items/${rent.id}`, { done: true, today: '2026-03-02' });
+  await good('DELETE', `/api/items/${milk.id}`);
+  const items = await good('POST', `/api/trash/${milk.id}/restore`);
+  assert.deepEqual(items.map((i) => [i.title, i.due, i.note]), [['Rent', '2026-03-02', NOTE], ['Rent', '2026-03-09', NOTE], ['Milk', undefined, `${NOTE}milk`]]);
+  await restart();
+  assert.deepEqual(await good('GET', '/api/items'), items);
+});
+
 const RIGHT = 'made-up horse';
 
 /** An app of its own that asks for a password */
@@ -921,20 +1043,20 @@ test('with a password nothing is exported or imported without the cookie', async
   assert.deepEqual(JSON.parse((await ask('GET', '/api/items', { cookie })).text).map((i) => i.title), ['Milk', 'Bread']);
 });
 
-test('only a file may be larger than 10,000 characters', async (t) => {
+test('only a file may be larger than 10,000 characters, and a change by the room for two notes', async (t) => {
   const { ask, enter } = await locked(t);
   const cookie = await enter();
   const [{ id }] = JSON.parse((await ask('POST', '/api/items', { cookie, body: { title: 'Milk' } })).text);
-  const large = (body) => JSON.stringify(body).padEnd(10_001);
-  for (const [method, path, body] of [
-    ['POST', '/api/items', { title: 'Bread' }],
-    ['PATCH', `/api/items/${id}`, { title: 'Bread' }],
-    ['POST', '/api/login', { password: RIGHT }],
+  for (const [method, path, body, most] of [
+    ['POST', '/api/items', { title: 'Bread' }, 10_000],
+    ['PATCH', `/api/items/${id}`, { title: 'Bread' }, 70_000],
+    ['POST', '/api/login', { password: RIGHT }, 10_000],
   ]) {
-    assert.equal((await ask(method, path, { cookie, body: large(body) })).status, 413, `${method} ${path}`);
-    assert.equal((await ask(method, path, { cookie, body: large(body).slice(0, -1) })).status, 200, `${method} ${path}`);
+    const send = async (size) => (await ask(method, path, { cookie, body: JSON.stringify(body).padEnd(size) })).status;
+    for (const size of [most + 1, 2 * MB]) assert.equal(await send(size), 413, `${method} ${path} with ${size}`);
+    assert.equal(await send(most), 200, `${method} ${path}`);
   }
-  assert.equal((await ask('POST', '/api/import', { cookie, body: large([{ title: 'Eggs' }]) })).status, 200);
+  assert.equal((await ask('POST', '/api/import', { cookie, body: JSON.stringify([{ title: 'Eggs' }]).padEnd(70_001) })).status, 200);
 });
 
 test('the cookie from the right password opens the list, also next to other cookies', async (t) => {
@@ -1039,6 +1161,17 @@ test('with a password no tag is put on or taken off without the cookie', async (
   assert.equal((await ask('PATCH', path, { cookie, body: { tag: 'work' } })).status, 200);
   for (const body of [{ tag: 'home' }, { untag: 'work' }]) assert.equal((await ask('PATCH', path, { body })).status, 401);
   assert.deepEqual(JSON.parse((await ask('GET', '/api/items', { cookie })).text), [{ ...item, tags: ['work'] }]);
+});
+
+test('with a password no note is changed or taken off without the cookie', async (t) => {
+  const { ask, enter } = await locked(t);
+  const cookie = await enter();
+  const [{ id }] = JSON.parse((await ask('POST', '/api/items', { cookie, body: { title: 'Milk' } })).text);
+  const path = `/api/items/${id}`;
+  const kept = await ask('PATCH', path, { cookie, body: { note: 'Oat' } });
+  assert.equal(kept.status, 200);
+  for (const body of [{ note: 'Rye' }, { note: 'Rye', noteWas: 'Oat' }, { note: '' }]) assert.equal((await ask('PATCH', path, { body })).status, 401);
+  assert.equal((await ask('GET', '/api/items', { cookie })).text, kept.text);
 });
 
 test('with a password no item is made to repeat, or finished when it does, without the cookie', async (t) => {
