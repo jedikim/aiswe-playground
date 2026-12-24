@@ -1,4 +1,4 @@
-import { late, today } from './due.js';
+import { byDue, late, today } from './due.js';
 import { left } from './left.js';
 import { search } from './search.js';
 
@@ -49,9 +49,10 @@ function row(item) {
   return li;
 }
 
-/** Shows the items that match what is in the search field */
+/** Shows the items that match what is in the search field, in the order that the checkbox asks for */
 function show() {
-  at('items').replaceChildren(...search(items, at('search').value).map(row));
+  const found = search(items, at('search').value);
+  at('items').replaceChildren(...(at('sorted').checked ? byDue(found) : found).map(row));
 }
 
 /** Shows the list the server answered with, or what went wrong */
@@ -76,4 +77,5 @@ form.addEventListener('submit', async (e) => {
   form.title.focus();
 });
 at('search').addEventListener('input', show);
+at('sorted').addEventListener('change', show);
 run('GET');

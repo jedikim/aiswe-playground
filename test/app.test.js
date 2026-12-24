@@ -34,11 +34,17 @@ test('the page opens', async () => {
 });
 
 test('the line with what is left comes before the list, and its module is served', async () => {
-  assert.match(await (await fetch(home)).text(), /<p id="left" hidden><\/p>\s*<ul id="items">/);
+  assert.match(await (await fetch(home)).text(), /<p id="left" hidden><\/p>[^]*<ul id="items">/);
   const res = await fetch(`${home}/left.js`);
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /text\/javascript/);
   assert.match(await res.text(), /export function left/);
+});
+
+test('the checkbox that sorts has a label, is off, and comes right before the list, in the quiet color', async () => {
+  assert.match(await (await fetch(home)).text(), /<label><input id="sorted" type="checkbox" autocomplete="off" \/> Sort by due date<\/label>\s*<\/p>\s*<ul id="items">/);
+  const css = await (await fetch(`${home}/style.css`)).text();
+  assert.match(css, /#sort\b[^{}]*\{[^}]*(?<![\w-])color: var\(--quiet\)/);
 });
 
 test('the module that tells what is late is served', async () => {

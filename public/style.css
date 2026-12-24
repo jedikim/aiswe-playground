@@ -106,6 +106,7 @@ li button {
   color: var(--wrong);
 }
 #left,
+#sort,
 #empty {
   color: var(--quiet);
 }

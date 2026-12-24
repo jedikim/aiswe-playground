@@ -30,7 +30,7 @@ const element = () => ({
 });
 
 // page.js is loaded once, so the tests share one page. Only the search test loads its own
-const byId = { items: element(), left: element(), empty: element(), problem: element(), search: Object.assign(element(), { value: '' }) };
+const byId = { items: element(), left: element(), empty: element(), problem: element(), search: Object.assign(element(), { value: '' }), sorted: Object.assign(element(), { checked: false }) };
 const form = Object.assign(element(), { title: Object.assign(element(), { value: '' }) });
 globalThis.document = { getElementById: (id) => byId[id], querySelector: () => form, createElement: element };
 let ok = true;
@@ -128,8 +128,61 @@ test('an item past its due date is marked and says so, unless it is done', async
   ]);
 });
 
+test('the checkbox sorts by due date without asking the server, and the order stays after every change', async () => {
+  const milk = { id: 'a', title: 'Milk', done: false };
+  const bread = { id: 'b', title: 'Bread', done: false, due: '9999-02-01' };
+  const tea = { id: 'c', title: 'Tea', done: false, due: '9999-01-01' };
+  const eggs = { id: 'd', title: 'Eggs', done: false, due: '9999-01-15' };
+  const shows = async (...titles) => {
+    await settled();
+    assert.deepEqual(byId.items.children.map((li) => li.children[0].children[1].textContent), titles);
+  };
+  const sort = (on) => {
+    byId.sorted.checked = on;
+    byId.sorted.on.change();
+  };
+  const add = () => form.on.submit({ preventDefault() {} });
+
+  answer = [milk, bread, tea];
+  add();
+  await shows('Milk', 'Bread', 'Tea');
+
+  asked = [];
+  sort(true);
+  await shows('Tea', 'Bread', 'Milk');
+  sort(false);
+  await shows('Milk', 'Bread', 'Tea');
+  sort(true);
+  byId.search.value = 'e';
+  byId.search.on.input();
+  await shows('Tea', 'Bread');
+  byId.search.value = '';
+  byId.search.on.input();
+  assert.deepEqual(asked, []);
+
+  answer = [milk, bread, tea, eggs];
+  add();
+  await shows('Tea', 'Eggs', 'Bread', 'Milk');
+
+  answer = [milk, bread, { ...tea, done: true }, eggs];
+  byId.items.children[0].children[0].children[0].on.change();
+  await shows('Tea', 'Eggs', 'Bread', 'Milk');
+
+  answer = [{ ...milk, due: '9998-12-31' }, bread, tea, eggs];
+  byId.items.children[3].children[1].on.change();
+  await shows('Milk', 'Tea', 'Eggs', 'Bread');
+
+  answer = [milk, bread, eggs];
+  byId.items.children[1].children[2].on.click();
+  await shows('Eggs', 'Bread', 'Milk');
+  assert.deepEqual(asked.map(({ method, path }) => `${method} ${path}`), ['POST /api/items', 'PATCH /api/items/c', 'PATCH /api/items/a', 'DELETE /api/items/c']);
+
+  sort(false);
+  await shows('Milk', 'Bread', 'Eggs');
+});
+
 test('typing in the search field filters the list without asking the server', async (t) => {
-  const byId = { items: element(), left: element(), empty: element(), problem: element(), search: Object.assign(element(), { value: '' }) };
+  const byId = { items: element(), left: element(), empty: element(), problem: element(), search: Object.assign(element(), { value: '' }), sorted: Object.assign(element(), { checked: false }) };
   const form = Object.assign(element(), { title: Object.assign(element(), { value: '' }) });
   const milk = { id: 'a', title: 'Milk', done: false };
   const bread = { id: 'b', title: 'Bread', done: false };
