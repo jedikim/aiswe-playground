@@ -13,13 +13,14 @@ const TABLE = `CREATE TABLE IF NOT EXISTS items (
 
 // SQLite text is UTF-8, which has no place for half of a surrogate pair. A title with one is kept as its UTF-16 bytes
 const kept = (title) => (title.isWellFormed() ? title : Buffer.from(title, 'utf16le'));
-const text = (title) => (typeof title === 'string' ? title : Buffer.from(title).toString('utf16le'));
+// Read as bytes, because node:sqlite in Node 22 ends a text at the first NUL
+const text = (type, bytes) => Buffer.from(bytes).toString(type === 'text' ? 'utf8' : 'utf16le');
 
 const all = (db) =>
   db
-    .prepare('SELECT id, title, done, created, due FROM items ORDER BY position')
+    .prepare('SELECT id, typeof(title) AS type, CAST(title AS BLOB) AS bytes, done, created, due FROM items ORDER BY position')
     .all()
-    .map(({ id, title, done, created, due }) => ({ id, title: text(title), done: done === 1, created, ...(due === null ? {} : { due }) }));
+    .map(({ id, type, bytes, done, created, due }) => ({ id, title: text(type, bytes), done: done === 1, created, ...(due === null ? {} : { due }) }));
 
 function write(db, items) {
   db.exec('DELETE FROM items');
