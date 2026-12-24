@@ -33,6 +33,16 @@ const element = () => ({
   },
 });
 
+/** As in the browser, it has the value of one of its options, or '' */
+const select = () => {
+  let picked = '';
+  const field = element();
+  return Object.defineProperty(field, 'value', {
+    get: () => picked,
+    set: (value) => (picked = field.children.some((o) => o.value === value) ? value : ''),
+  });
+};
+
 /** The elements of public/index.html that page.js looks for */
 const elements = () => ({
   login: Object.assign(element(), { hidden: true }),
@@ -72,7 +82,7 @@ const page = (byId, root = { style: {}, dataset: {} }) => ({
   documentElement: root,
   activeElement: Object.assign(element(), { tagName: 'BODY' }),
   getElementById: (id) => byId[id],
-  createElement: (tag) => Object.assign(element(), { tagName: tag.toUpperCase() }),
+  createElement: (tag) => Object.assign(tag === 'select' ? select() : element(), { tagName: tag.toUpperCase() }),
 });
 
 // page.js is loaded once, so the tests share one page. Only the search, password, theme and text size tests load their own
@@ -104,7 +114,7 @@ test('what is left follows adding, ticking, unticking and deleting', async () =>
     assert.equal(byId.left.hidden, hidden);
   };
   const box = () => byId.items.children[0].children[0].children[0];
-  const remove = () => byId.items.children[0].children[2];
+  const remove = () => byId.items.children[0].children[3];
 
   await shows('', true);
 
@@ -228,7 +238,7 @@ test('the checkbox sorts by due date without asking the server, and the order st
   await shows('Milk', 'Tea', 'Eggs', 'Bread');
 
   answer = [milk, bread, eggs];
-  byId.items.children[1].children[2].on.click();
+  byId.items.children[1].children[3].on.click();
   await shows('Eggs', 'Bread', 'Milk');
   assert.deepEqual(asked.map(({ method, path }) => `${method} ${path}`), ['POST /api/items', 'PATCH /api/items/c', 'PATCH /api/items/a', 'DELETE /api/items/c']);
 
@@ -285,7 +295,7 @@ test('typing in the search field filters the list without asking the server', as
   await shows(['Milk', 'Oat milk'], '2 items left');
 
   answer = [bread, oat];
-  byId.items.children[0].children[2].on.click();
+  byId.items.children[0].children[3].on.click();
   await shows(['Oat milk'], '2 items left');
   assert.deepEqual(asked, ['GET /api/items', 'POST /api/items', 'PATCH /api/items/a', 'DELETE /api/items/a']);
 
@@ -422,7 +432,7 @@ test('the trash is asked for when it is opened, not before and not when it is cl
 
   assert.deepEqual(await toggle(), []);
   assert.deepEqual(open(), [false, 'false']);
-  assert.deepEqual(await press(byId.items.children[0].children[2], json(200, [BREAD])), ['DELETE /api/items/a']);
+  assert.deepEqual(await press(byId.items.children[0].children[3], json(200, [BREAD])), ['DELETE /api/items/a']);
 });
 
 test('the trash shows what the server gave in that order, with the day where the person is and a button to restore', async (t) => {
@@ -448,7 +458,7 @@ test('an item deleted while the trash is open goes from the list and the search 
   byId.search.on.input();
   assert.deepEqual(listed(), ['Milk', 'Oat milk']);
 
-  const calls = await press(byId.items.children[1].children[2], json(200, [MILK]), json(200, [inTrash({ ...MILK, id: 'c', title: 'Oat milk' })]));
+  const calls = await press(byId.items.children[1].children[3], json(200, [MILK]), json(200, [inTrash({ ...MILK, id: 'c', title: 'Oat milk' })]));
   assert.deepEqual(calls, ['DELETE /api/items/c', 'GET /api/trash']);
   assert.deepEqual(listed(), ['Milk']);
   assert.equal(byId.left.textContent, '1 item left');
@@ -575,7 +585,7 @@ test('an item restored while the list is narrowed to a tag is shown with its tag
   const restore = () => byId.deleted.children[0].children[2];
   assert.deepEqual(await press(restore(), json(200, [milk, BREAD, tea]), json(200, [inTrash(eggs)])), ['POST /api/trash/c/restore', 'GET /api/trash']);
   assert.deepEqual(listed(), ['Milk', 'Tea']);
-  const tags = byId.items.children[1].children[3].children.slice(0, -1);
+  const tags = byId.items.children[1].children[4].children.slice(0, -1);
   assert.deepEqual(tags.map((one) => one.children[0].textContent), ['Home', 'Work']);
   assert.deepEqual(buttons(), [['work', 'true'], ['Home', 'false']]);
 
@@ -594,7 +604,7 @@ for (const [kind, old] of Object.entries(overtaken)) {
     const slow = Promise.withResolvers();
     answers.push(() => slow.promise);
     byId.trash.on.click();
-    await press(byId.items.children[0].children[2], json(200, []), json(200, [inTrash(MILK)]));
+    await press(byId.items.children[0].children[3], json(200, []), json(200, [inTrash(MILK)]));
     assert.deepEqual(trashed(), ['Milk']);
 
     slow.resolve(old());
@@ -724,7 +734,7 @@ async function withTags(t, ...items) {
     if (method !== 'GET') asked.push({ method, path, body: sent });
     try {
       if (method === 'POST') items = add(items, sent, { id: sent.title, now: '' });
-      if (method === 'PATCH') items = change(items, id, sent);
+      if (method === 'PATCH') items = change(items, id, sent, { id: `after ${id}`, now: '' });
       if (method === 'DELETE') items = remove(items, id, { now: '2026-12-24T12:00:00.000Z' });
       return json(200, listed(items))();
     } catch (e) {
@@ -737,7 +747,7 @@ async function withTags(t, ...items) {
   await import(`../public/page.js?tags${++tagPages}`);
   await settled();
   const li = (title) => byId.items.children.find((li) => li.children[0].children[1].textContent === title);
-  const parts = (title) => li(title).children[3].children;
+  const parts = (title) => li(title).children[4].children;
   return {
     byId,
     asked,
@@ -808,9 +818,9 @@ test('every tag in use has one button above the list, and without tags there are
   const page = await withTags(t, item('Milk'), item('Report', ['Work']), item('Desk', ['home', 'work']));
   assert.deepEqual(page.buttons(), [['Work', 'false'], ['home', 'false']]);
   assert.equal(page.byId.tags.hidden, false);
-  page.byId.items.children[1].children[2].on.click();
+  page.byId.items.children[1].children[3].on.click();
   await settled();
-  page.byId.items.children[1].children[2].on.click();
+  page.byId.items.children[1].children[3].on.click();
   await settled();
   assert.deepEqual(page.buttons(), []);
   assert.equal(page.byId.tags.hidden, true);
@@ -876,7 +886,7 @@ test('a picked tag stays picked while the list changes, until no item has it', a
   await page.put('Milk', 'work');
   assert.deepEqual(page.buttons(), [['work', 'false']]);
   page.press('work');
-  page.li('Milk').children[2].on.click();
+  page.li('Milk').children[3].on.click();
   await settled();
   assert.deepEqual(page.titles(), ['Report', 'Desk', 'Bread']);
 });
@@ -886,6 +896,74 @@ test('a tag is shown as the text it is, never as HTML', async (t) => {
   assert.deepEqual(page.tags('Milk'), ['<b>x</b>']);
   assert.deepEqual(page.buttons(), [['<b>x</b>', 'false']]);
   assert.doesNotMatch(await readFile(new URL('../public/page.js', import.meta.url), 'utf8'), /innerHTML|outerHTML|insertAdjacentHTML/);
+});
+
+const repeat = (li) => li.children[2];
+const pick = async (field, value) => {
+  field.value = value;
+  field.on.change();
+  await settled();
+};
+
+test('every item has a field that shows how it repeats, and picking sets it or turns it off', async (t) => {
+  const page = await withTags(t, item('Milk'), { ...item('Report', null, '9999-01-01'), repeat: 'weekly' });
+  for (const [title, value] of [['Milk', ''], ['Report', 'weekly']]) {
+    const field = repeat(page.li(title));
+    assert.deepEqual([field.tagName, field.value, field.attributes['aria-label']], ['SELECT', value, `Repeat ${title}`]);
+    assert.deepEqual(field.children.map((o) => [o.value, o.textContent]), [['', 'No repeat'], ['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly']]);
+  }
+  for (const value of ['daily', 'weekly', 'monthly', '']) {
+    page.asked.length = 0;
+    await pick(repeat(page.li('Report')), value);
+    assert.deepEqual(page.asked, [{ method: 'PATCH', path: '/api/items/Report', body: { repeat: value || null } }]);
+    assert.equal(repeat(page.li('Report')).value, value);
+  }
+});
+
+test('a refused repeat shows the reason of the server, and the field goes back to what is set', async (t) => {
+  const page = await withTags(t, item('Milk'), { ...item('Report', null, '9999-01-01'), repeat: 'weekly' });
+  await pick(repeat(page.li('Milk')), 'daily');
+  assert.equal(page.byId.problem.textContent, 'Set a due date first.');
+  assert.equal(repeat(page.li('Milk')).value, '');
+
+  t.mock.method(globalThis, 'fetch', async () => json(500, { error: 'Something went wrong.' })());
+  await pick(repeat(page.li('Report')), 'daily');
+  assert.equal(repeat(page.li('Report')).value, 'weekly');
+});
+
+test('clearing the due date shows that the item no longer repeats', async (t) => {
+  const page = await withTags(t, { ...item('Report', null, '9999-01-01'), repeat: 'weekly' });
+  await pick(page.li('Report').children[1], '');
+  assert.equal(repeat(page.li('Report')).value, '');
+});
+
+test('finishing sends the date where the person is, and shows the next item with the same repeat', async (t) => {
+  const zone = process.env.TZ;
+  t.after(() => {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  });
+  t.mock.timers.enable({ apis: ['Date'] });
+  // Each time it is another date in UTC
+  for (const [TZ, now, today, next] of [
+    ['Asia/Seoul', '2026-12-30T20:00:00Z', '2026-12-31', '2027-01-01'],
+    ['America/Los_Angeles', '2026-12-31T04:00:00Z', '2026-12-30', '2026-12-31'],
+  ]) {
+    process.env.TZ = TZ;
+    t.mock.timers.setTime(Date.parse(now));
+    const page = await withTags(t, item('Milk'), { ...item('Report', null, '2026-12-30'), repeat: 'daily' });
+    for (const title of ['Milk', 'Report']) {
+      const box = page.li(title).children[0].children[0];
+      box.checked = true;
+      box.on.change();
+      await settled();
+    }
+    assert.deepEqual(page.asked.map(({ body }) => body), [{ done: true, today }, { done: true, today }]);
+    assert.deepEqual(
+      page.byId.items.children.map((li) => [li.children[0].children[1].textContent, li.children[0].children[0].checked, li.children[1].value, repeat(li).value]),
+      [['Milk', true, '', ''], ['Report', true, '2026-12-30', 'daily'], ['Report', false, next, 'daily']],
+    );
+  }
 });
 
 /** Presses a key and answers how often the page cancelled it */
@@ -948,7 +1026,7 @@ test('keys that are typed in a field, pressed with Ctrl, Alt or Cmd, or composed
   };
   const due = byId.items.children[0].children[1];
   assert.equal(due.type, 'date');
-  for (const field of [byId.add.title, byId.search, byId.password, due]) nothing(field);
+  for (const field of [byId.add.title, byId.search, byId.password, due, repeat(byId.items.children[0])]) nothing(field);
   for (const more of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }, { isComposing: true }]) nothing(byId.theme, more);
 });
 

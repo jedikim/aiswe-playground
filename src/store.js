@@ -10,6 +10,9 @@ const TABLE = `CREATE TABLE IF NOT EXISTS items (
   created TEXT NOT NULL,
   due TEXT,
   tags TEXT,
+  repeat TEXT,
+  repeatDay INTEGER,
+  repeated INTEGER,
   deleted TEXT
 )`;
 
@@ -21,22 +24,28 @@ const text = (type, bytes) => Buffer.from(bytes).toString(type === 'text' ? 'utf
 // Tags are kept as JSON, which escapes a NUL and half of a surrogate pair, so they need no bytes as a title does
 const all = (db) =>
   db
-    .prepare('SELECT id, typeof(title) AS type, CAST(title AS BLOB) AS bytes, done, created, due, tags, deleted FROM items ORDER BY position')
+    .prepare('SELECT id, typeof(title) AS type, CAST(title AS BLOB) AS bytes, done, created, due, tags, repeat, repeatDay, repeated, deleted FROM items ORDER BY position')
     .all()
-    .map(({ id, type, bytes, done, created, due, tags, deleted }) => ({
+    .map(({ id, type, bytes, done, created, due, tags, repeat, repeatDay, repeated, deleted }) => ({
       id,
       title: text(type, bytes),
       done: done === 1,
       created,
       ...(due === null ? {} : { due }),
       ...(tags === null ? {} : { tags: JSON.parse(tags) }),
+      ...(repeat === null ? {} : { repeat }),
+      ...(repeatDay === null ? {} : { repeatDay }),
+      ...(repeated === null ? {} : { repeated: true }),
       ...(deleted === null ? {} : { deleted }),
     }));
 
 function write(db, items) {
   db.exec('DELETE FROM items');
-  const insert = db.prepare('INSERT INTO items (position, id, title, done, created, due, tags, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
-  items.forEach((i, n) => insert.run(n, i.id, kept(i.title), i.done ? 1 : 0, i.created, i.due ?? null, i.tags?.length ? JSON.stringify(i.tags) : null, i.deleted ?? null));
+  const insert = db.prepare('INSERT INTO items (position, id, title, done, created, due, tags, repeat, repeatDay, repeated, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  items.forEach((i, n) => {
+    const tags = i.tags?.length ? JSON.stringify(i.tags) : null;
+    insert.run(n, i.id, kept(i.title), i.done ? 1 : 0, i.created, i.due ?? null, tags, i.repeat ?? null, i.repeatDay ?? null, i.repeated ? 1 : null, i.deleted ?? null);
+  });
 }
 
 /** All of the work is kept, or nothing of it */
@@ -51,12 +60,6 @@ function transaction(db, work) {
     db.exec('ROLLBACK');
     throw e;
   }
-}
-
-/** A table made before there was a trash has no column for the time of deletion */
-function addDeleted(db) {
-  if (db.prepare('PRAGMA table_info(items)').all().some(({ name }) => name === 'deleted')) return;
-  db.exec('ALTER TABLE items ADD COLUMN deleted TEXT');
 }
 
 /** The items of the JSON file used before SQLite, or undefined when there is none */
@@ -81,10 +84,12 @@ function takeOver(db, file) {
   db.exec('PRAGMA user_version = 1');
 }
 
-/** Gives a table made before there were tags a place for them, which CREATE TABLE IF NOT EXISTS does not */
-function addTags(db) {
-  if (db.prepare('PRAGMA table_info(items)').all().some(({ name }) => name === 'tags')) return;
-  db.exec('ALTER TABLE items ADD COLUMN tags TEXT');
+/** Gives a table made before there were tags, repeats or a trash a place for them, which CREATE TABLE IF NOT EXISTS does not */
+function addColumns(db) {
+  const there = db.prepare('PRAGMA table_info(items)').all().map(({ name }) => name);
+  for (const [name, type] of [['tags', 'TEXT'], ['repeat', 'TEXT'], ['repeatDay', 'INTEGER'], ['repeated', 'INTEGER'], ['deleted', 'TEXT']]) {
+    if (!there.includes(name)) db.exec(`ALTER TABLE items ADD COLUMN ${name} ${type}`);
+  }
 }
 
 function connect(file) {
@@ -93,8 +98,7 @@ function connect(file) {
   try {
     db.exec(TABLE);
     transaction(db, () => {
-      addTags(db);
-      addDeleted(db);
+      addColumns(db);
       takeOver(db, file);
     });
     return db;

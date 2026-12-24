@@ -41,6 +41,8 @@ const token = (req) => new RegExp(`(?:^|; *)${COOKIE}=([^;]*)`).exec(req.headers
  * GET /api/items, POST /api/items, PATCH and DELETE /api/items/<id>. Each answers with the whole list, only GET with ?q= or ?tag= leaves out what does not match.
  * ?q= looks in the titles. ?tag= can be there more than once, and then an item needs all of these tags.
  * PATCH with { tag } puts one tag on the item, with { untag } takes one off.
+ * PATCH with { repeat: 'daily', 'weekly' or 'monthly' } makes an item with a due date repeat, with { repeat: null } no longer.
+ * Finishing one that repeats takes { done: true, today: 'YYYY-MM-DD' }, the date where the person is, and adds the next one to the list.
  * DELETE puts the item into the trash for 30 days. GET /api/trash answers with what is there, POST /api/trash/<id>/restore puts one back and answers with the list.
  * With a password they need the cookie that POST /api/login gives for { password }
  */
@@ -64,7 +66,7 @@ export function createApp({ file, password }) {
     const id = /^\/api\/items\/([\w-]+)$/.exec(path)?.[1];
     if (id && req.method === 'PATCH') {
       const input = await sent(req);
-      return listed(await update((items) => change(items, id, input)));
+      return listed(await update((items, now) => change(items, id, input, { id: randomUUID(), now })));
     }
     if (id && req.method === 'DELETE') return listed(await update((items, now) => remove(items, id, { now })));
     if (path === '/api/trash' && req.method === 'GET') return trash(await update((items) => items));

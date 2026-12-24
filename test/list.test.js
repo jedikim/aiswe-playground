@@ -164,3 +164,160 @@ test('the items that have all of the tags are kept, in their order', () => {
   assert.deepEqual(found('work', 'workshop'), []);
   for (const none of [[], [''], ['  ', '']]) assert.deepEqual(tagged(items, none), items);
 });
+
+/** One item that is due on this day and repeats, and what finishing the last item of a list gives */
+const repeating = (due, repeat) => change(add([], { title: 'Rent' }, made('0')), '0', { due, repeat });
+const finish = (items, today) => change(items, items.at(-1).id, { done: true, today }, { id: String(items.length), now: `${today}T20:00:00.000Z` });
+
+test('an item with a due date can repeat, and no longer', () => {
+  const [plain] = change(two, 'b', { due: '2026-01-31' }).slice(1);
+  const dated = [two[0], plain];
+  for (const repeat of ['daily', 'weekly']) {
+    const items = change(dated, 'b', { repeat });
+    assert.deepEqual(items, [two[0], { ...plain, repeat }]);
+    assert.deepEqual(change(items, 'b', { repeat: null }), dated);
+  }
+  const monthly = change(dated, 'b', { repeat: 'monthly' });
+  assert.deepEqual(monthly, [two[0], { ...plain, repeat: 'monthly', repeatDay: 31 }]);
+  assert.deepEqual(change(monthly, 'b', { repeat: 'weekly' }), [two[0], { ...plain, repeat: 'weekly' }]);
+  assert.deepEqual(change(monthly, 'b', { repeat: null }), dated);
+  assert.deepEqual(change(dated, 'b', { repeat: null }), dated);
+  assert.deepEqual(change(two, 'b', { repeat: null }), two);
+  assert.deepEqual(change(two, 'b', { due: '2026-01-31', repeat: 'monthly' }), monthly);
+});
+
+test('an item repeats only with a due date, and only in one of the three ways', () => {
+  const dated = repeating('2026-01-31', 'monthly');
+  const before = structuredClone(dated);
+  const first = { constructor: ListError, status: 400, message: 'Set a due date first.' };
+  for (const repeat of ['daily', 'weekly', 'monthly']) {
+    assert.throws(() => change(two, 'a', { repeat }), first);
+    assert.throws(() => change(dated, '0', { due: null, repeat }), first);
+  }
+  for (const repeat of ['yearly', 'Daily', '', 0, 7, false, true, ['daily'], {}]) {
+    assert.throws(() => change(dated, '0', { repeat }), { constructor: ListError, status: 400, message: 'Repeat it daily, weekly or monthly.' }, String(repeat));
+  }
+  assert.deepEqual(dated, before);
+});
+
+test('without its due date an item no longer repeats', () => {
+  for (const repeat of ['daily', 'weekly', 'monthly']) {
+    const items = change(repeating('2026-01-31', repeat), '0', { due: null });
+    assert.deepEqual(items, [{ id: '0', title: 'Rent', done: false, created: made('0').now }]);
+    assert.deepEqual(change(items, '0', { due: '2026-03-01' }), [{ ...items[0], due: '2026-03-01' }]);
+  }
+});
+
+test('finishing an item that repeats leaves it and adds the next one at the end', () => {
+  const items = tag([...repeating('2026-01-31', 'monthly'), ...two], '0', 'home', 'Money');
+  const after = change(items, '0', { done: true, today: '2026-01-31' }, { id: 'new', now: '2026-01-31T09:00:00.000Z' });
+  assert.deepEqual(after, [
+    { ...items[0], done: true, repeated: true },
+    ...two,
+    { id: 'new', title: 'Rent', done: false, created: '2026-01-31T09:00:00.000Z', due: '2026-02-28', tags: ['home', 'Money'], repeat: 'monthly', repeatDay: 31 },
+  ]);
+});
+
+test('the next due date is the first one after today, whole steps from the last', () => {
+  for (const [repeat, due, today, next] of [
+    ['daily', '2026-03-10', '2026-03-10', '2026-03-11'],
+    ['daily', '2026-03-10', '2026-03-01', '2026-03-11'],
+    ['daily', '2026-03-10', '2026-03-15', '2026-03-16'],
+    ['daily', '2026-12-31', '2026-12-31', '2027-01-01'],
+    ['daily', '2028-02-28', '2028-02-28', '2028-02-29'],
+    ['weekly', '2026-03-10', '2026-03-10', '2026-03-17'],
+    ['weekly', '2026-03-10', '2026-02-01', '2026-03-17'],
+    ['weekly', '2026-03-10', '2026-03-16', '2026-03-17'],
+    ['weekly', '2026-03-10', '2026-03-17', '2026-03-24'],
+    ['weekly', '2026-12-29', '2026-12-29', '2027-01-05'],
+    ['monthly', '2026-03-10', '2026-03-10', '2026-04-10'],
+    ['monthly', '2026-03-10', '2026-01-01', '2026-04-10'],
+    ['monthly', '2026-03-10', '2026-06-09', '2026-06-10'],
+    ['monthly', '2026-03-10', '2026-06-10', '2026-07-10'],
+    ['monthly', '2026-01-31', '2026-02-28', '2026-03-31'],
+    ['monthly', '2026-12-15', '2026-12-15', '2027-01-15'],
+    ['monthly', '0026-01-31', '2026-03-05', '2026-03-31'],
+  ]) {
+    const items = finish(repeating(due, repeat), today);
+    assert.deepEqual(items.slice(1).map((i) => i.due), [next], `${repeat} from ${due}, finished on ${today}`);
+  }
+});
+
+test('the next due date is the same in every time zone of the server', (t) => {
+  const zone = process.env.TZ;
+  t.after(() => {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  });
+  for (const [there, offset] of [['America/Los_Angeles', 480], ['UTC', 0], ['Pacific/Kiritimati', -840]]) {
+    process.env.TZ = there;
+    assert.equal(new Date('2026-01-31').getTimezoneOffset(), offset);
+    // The clocks change in Los Angeles on March 8
+    for (const [repeat, due, next] of [['daily', '2026-03-07', '2026-03-08'], ['daily', '2026-03-08', '2026-03-09'], ['weekly', '2026-03-05', '2026-03-12'], ['monthly', '2026-01-31', '2026-02-28'], ['monthly', '2026-03-01', '2026-04-01']]) {
+      assert.equal(finish(repeating(due, repeat), due)[1].due, next, `${repeat} from ${due} in ${there}`);
+    }
+  }
+});
+
+test('monthly keeps to the day it was set for, or the last day of a month without it', () => {
+  const dues = (due, times) => {
+    let items = repeating(due, 'monthly');
+    for (let n = 0; n < times; n++) items = finish(items, items.at(-1).due);
+    return items.map((i) => i.due);
+  };
+  assert.deepEqual(dues('2026-01-31', 3), ['2026-01-31', '2026-02-28', '2026-03-31', '2026-04-30']);
+  assert.deepEqual(dues('2028-01-31', 3), ['2028-01-31', '2028-02-29', '2028-03-31', '2028-04-30']);
+  assert.deepEqual(dues('2026-11-30', 4), ['2026-11-30', '2026-12-30', '2027-01-30', '2027-02-28', '2027-03-30']);
+});
+
+test('another due date sets another day of the month, the same one does not', () => {
+  const february = finish(repeating('2026-01-31', 'monthly'), '2026-01-31');
+  assert.equal(change(february, '1', { due: '2026-02-28', title: 'Rent and gas' })[1].repeatDay, 31);
+  const moved = change(february, '1', { due: '2026-02-15' });
+  assert.equal(moved[1].repeatDay, 15);
+  assert.equal(finish(moved, '2026-02-15').at(-1).due, '2026-03-15');
+  assert.equal('repeatDay' in change(repeating('2026-01-31', 'daily'), '0', { due: '2026-02-15' })[0], false);
+});
+
+test('an item that repeats is not finished without the real date of today', () => {
+  const items = repeating('2026-01-31', 'daily');
+  const before = structuredClone(items);
+  for (const today of [undefined, null, '', '2026-02-30', '2026-2-1', '2026-02-01T00:00', 'today', 7, ['2026-02-01']]) {
+    assert.throws(() => finish(items, today), { constructor: ListError, status: 400, message: 'Pick a real date.' }, String(today));
+  }
+  // There is no way to write the day after this one
+  assert.throws(() => finish(items, '9999-12-31'), { constructor: ListError, status: 400 });
+  assert.deepEqual(items, before);
+});
+
+test('an item makes the next one only once', () => {
+  const today = '2026-01-31';
+  const again = { id: 'again', now: '' };
+  const items = finish(repeating(today, 'daily'), today);
+  assert.deepEqual(change(items, '0', { done: true, today }, again), items);
+  const open = change(items, '0', { done: false });
+  assert.equal(open.length, 2);
+  assert.throws(() => change(open, '0', { done: true }, again), { constructor: ListError, status: 400 });
+  assert.deepEqual(change(open, '0', { done: true, today }, again), items);
+  const later = change(change(open, '0', { repeat: null }), '0', { repeat: 'weekly' });
+  assert.equal(change(later, '0', { done: true, today }, again).length, 2);
+});
+
+test('what is sent together with done counts for the next one', () => {
+  const items = change(two, 'a', { title: 'Rent', due: '2026-03-10', repeat: 'weekly', tag: 'home', done: true, today: '2026-03-10' }, made('c'));
+  assert.deepEqual(items[2], { id: 'c', title: 'Rent', done: false, created: made('c').now, due: '2026-03-17', tags: ['home'], repeat: 'weekly' });
+  assert.equal(change(repeating('2026-03-10', 'daily'), '0', { repeat: null, done: true, today: '2026-03-10' }).length, 1);
+});
+
+test('nothing is added for an item that does not repeat, that is not finished, or that is deleted', () => {
+  const dated = change(two, 'a', { due: '2026-01-31' });
+  for (const today of [undefined, '2026-01-31', 'nonsense']) {
+    assert.deepEqual(change(dated, 'a', { done: true, today }, made('c')), [{ ...dated[0], done: true }, two[1]]);
+  }
+  // Finished before it was made to repeat, and ticked once more by somebody who did not see that
+  const finished = change(change(dated, 'a', { done: true }), 'a', { repeat: 'daily' });
+  assert.deepEqual(change(finished, 'a', { done: true, today: '2026-01-31' }, made('c')), finished);
+  const items = repeating('2026-01-31', 'daily');
+  assert.deepEqual(change(items, '0', { title: 'Gas', done: false, today: '2026-01-31' }, made('c')), [{ ...items[0], title: 'Gas' }]);
+  assert.deepEqual(remove(items, '0', { now: DELETED }), [{ ...items[0], deleted: DELETED }]);
+});

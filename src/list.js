@@ -2,6 +2,7 @@
 export const LONGEST = 200;
 export const LONGEST_TAG = 30;
 export const MOST_TAGS = 10;
+const REPEATS = ['daily', 'weekly', 'monthly'];
 /** How long a deleted item stays in the trash: 30 days, in milliseconds */
 const KEPT = 30 * 24 * 60 * 60 * 1000;
 
@@ -25,6 +26,21 @@ function day(due) {
   const date = typeof due === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(due) ? new Date(`${due}T00:00:00Z`) : null;
   if (!date || Number.isNaN(date.getTime()) || !date.toISOString().startsWith(due)) throw new ListError(400, 'Pick a real date.');
   return due;
+}
+
+/** The due date after this one: whole steps on, and the first that is later than today. In UTC as in day, so the time zone of the server makes no difference */
+function following({ due, repeat, repeatDay }, today) {
+  const date = new Date(due);
+  const end = new Date(today);
+  do {
+    if (repeat === 'monthly') {
+      // Day 0 of a month is the last day of the month before it
+      date.setUTCMonth(date.getUTCMonth() + 2, 0);
+      date.setUTCDate(Math.min(repeatDay, date.getUTCDate()));
+    } else date.setUTCDate(date.getUTCDate() + (repeat === 'weekly' ? 7 : 1));
+  } while (date <= end);
+  // Refuses what comes after the year 9999, which would not be written as 'YYYY-MM-DD'
+  return day(date.toISOString().slice(0, 10));
 }
 
 function find(items, id) {
@@ -66,8 +82,12 @@ function withTag(tags, tag) {
 
 export const add = (items, { title }, { id, now }) => [...items, { id, title: clean(title), done: false, created: now }];
 
-/** `tag` puts one tag on the item and `untag` takes one off. Never all at once: that would undo what somebody else just did */
-export function change(items, id, { title, done, due, tag, untag }) {
+/**
+ * `tag` puts one tag on the item and `untag` takes one off. Never all at once: that would undo what somebody else just did.
+ * `repeat` needs a due date and goes with it. Finishing an item that repeats adds the next one, once, with the id and the time in `made`.
+ * `today` is the date where the person is who finishes it
+ */
+export function change(items, id, { title, done, due, tag, untag, repeat, today }, made) {
   const item = find(listed(items), id);
   const left = (item.tags ?? []).filter((t) => plain(t) !== plain(untag));
   const tags = tag === undefined ? left : withTag(left, tag);
@@ -76,11 +96,27 @@ export function change(items, id, { title, done, due, tag, untag }) {
     ...(title === undefined ? {} : { title: clean(title) }),
     ...(done === undefined ? {} : { done: done === true }),
     ...(due === undefined || due === null ? {} : { due: day(due) }),
+    ...(repeat === undefined ? {} : { repeat }),
     tags,
   };
   if (due === null) delete next.due;
   if (!tags.length) delete next.tags;
-  return items.map((i) => (i === item ? next : i));
+  if (repeat !== undefined && repeat !== null) {
+    if (!REPEATS.includes(repeat)) throw new ListError(400, 'Repeat it daily, weekly or monthly.');
+    if (!next.due) throw new ListError(400, 'Set a due date first.');
+  }
+  if (!next.due || next.repeat === null) delete next.repeat;
+  if (next.repeat !== 'monthly') delete next.repeatDay;
+  // Only then: the 28th that February made of the 31st must not become the day to keep
+  else if (repeat !== undefined || next.due !== item.due) next.repeatDay = Number(next.due.slice(8));
+
+  const all = items.map((i) => (i === item ? next : i));
+  if (!next.repeat || !next.done || item.done) return all;
+  day(today);
+  if (item.repeated) return all;
+  all.push({ ...next, id: made.id, done: false, created: made.now, due: following(next, today) });
+  next.repeated = true;
+  return all;
 }
 
 /** Puts one item of the list into the trash. It goes last, so that the trash knows the order also of two deleted in the same millisecond */
