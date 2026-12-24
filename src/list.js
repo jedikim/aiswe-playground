@@ -3,6 +3,8 @@ export const LONGEST = 200;
 export const LONGEST_TAG = 30;
 export const MOST_TAGS = 10;
 const REPEATS = ['daily', 'weekly', 'monthly'];
+/** How long a deleted item stays in the trash: 30 days, in milliseconds */
+const KEPT = 30 * 24 * 60 * 60 * 1000;
 
 /** Something the person can fix. The message is shown on the page */
 export class ListError extends Error {
@@ -47,6 +49,12 @@ function find(items, id) {
   return item;
 }
 
+const inTrash = (item) => item.deleted !== undefined;
+const gone = (item) => new Date(Date.parse(item.deleted) + KEPT).toISOString();
+
+/** The items that are not in the trash */
+export const listed = (items) => items.filter((i) => !inTrash(i));
+
 /** What is compared: spaces around it and upper or lower case make no difference */
 const plain = (value) => (typeof value === 'string' ? value.trim().toLowerCase() : '');
 
@@ -80,7 +88,7 @@ export const add = (items, { title }, { id, now }) => [...items, { id, title: cl
  * `today` is the date where the person is who finishes it
  */
 export function change(items, id, { title, done, due, tag, untag, repeat, today }, made) {
-  const item = find(items, id);
+  const item = find(listed(items), id);
   const left = (item.tags ?? []).filter((t) => plain(t) !== plain(untag));
   const tags = tag === undefined ? left : withTag(left, tag);
   const next = {
@@ -111,7 +119,26 @@ export function change(items, id, { title, done, due, tag, untag, repeat, today 
   return all;
 }
 
-export function remove(items, id) {
-  const item = find(items, id);
-  return items.filter((i) => i !== item);
+/** Puts one item of the list into the trash. It goes last, so that the trash knows the order also of two deleted in the same millisecond */
+export function remove(items, id, { now }) {
+  const item = find(listed(items), id);
+  return [...items.filter((i) => i !== item), { ...item, deleted: now }];
 }
+
+/** Takes one item out of the trash and puts it last in the list */
+export function restore(items, id) {
+  const item = find(items.filter(inTrash), id);
+  const { deleted, ...rest } = item;
+  return [...items.filter((i) => i !== item), rest];
+}
+
+/** What is in the trash, the last deleted first, each with the time when it is gone for good */
+export const trash = (items) =>
+  items
+    .filter(inTrash)
+    .reverse()
+    .sort((a, b) => Date.parse(b.deleted) - Date.parse(a.deleted))
+    .map((i) => ({ ...i, gone: gone(i) }));
+
+/** The items without those whose time in the trash is over */
+export const expire = (items, { now }) => items.filter((i) => !inTrash(i) || Date.parse(now) < Date.parse(gone(i)));

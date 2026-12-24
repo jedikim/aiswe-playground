@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { mock, test } from 'node:test';
 import { setImmediate as settled } from 'node:timers/promises';
-import { add, change, remove } from '../src/list.js';
+import { add, change, listed, remove } from '../src/list.js';
 
 // Just enough of a browser to run public/page.js
 const element = () => ({
@@ -56,6 +56,10 @@ const elements = () => ({
   sorted: Object.assign(element(), { tagName: 'INPUT', type: 'checkbox', checked: false }),
   items: element(),
   empty: element(),
+  trash: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
+  bin: Object.assign(element(), { hidden: true }),
+  deleted: element(),
+  none: Object.assign(element(), { hidden: true }),
   theme: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
   text: element(),
   help: Object.assign(element(), {
@@ -392,6 +396,244 @@ test('the password is not repeated on the page or in the console when the login 
   assert.deepEqual(logs.flatMap((l) => l.mock.calls), []);
 });
 
+const BREAD = { id: 'b', title: 'Bread', done: true, due: '9999-01-01' };
+const inTrash = (item, gone = '2027-01-23T12:00:00.000Z') => ({ ...item, deleted: '2026-12-24T12:00:00.000Z', gone });
+
+/** A page of its own with these items, and what the tests of the trash do and look at */
+async function withTrash(t, name, ...items) {
+  const page = await answered(t, name, json(200, items));
+  const { byId, asked, answers } = page;
+  const press = async (button, ...next) => {
+    answers.push(...next);
+    asked.length = 0;
+    button.on.click();
+    await settled();
+    assert.equal(answers.length, 0);
+    return asked.map(({ method, path }) => `${method} ${path}`);
+  };
+  return {
+    ...page,
+    press,
+    toggle: (...next) => press(byId.trash, ...next),
+    listed: () => byId.items.children.map((li) => li.children[0].children[1].textContent),
+    trashed: () => byId.deleted.children.map((li) => li.children[0].textContent),
+    open: () => [!byId.bin.hidden, byId.trash.attributes['aria-expanded']],
+  };
+}
+
+test('the trash is asked for when it is opened, not before and not when it is closed', async (t) => {
+  const { byId, asked, press, toggle, open } = await withTrash(t, 'trash', MILK, BREAD);
+  assert.deepEqual(asked.map(({ path }) => path), ['/api/items']);
+  assert.equal(byId.bin.hidden, true);
+
+  assert.deepEqual(await toggle(json(200, [])), ['GET /api/trash']);
+  assert.deepEqual(open(), [true, 'true']);
+  assert.equal(byId.none.hidden, false);
+
+  assert.deepEqual(await toggle(), []);
+  assert.deepEqual(open(), [false, 'false']);
+  assert.deepEqual(await press(byId.items.children[0].children[3], json(200, [BREAD])), ['DELETE /api/items/a']);
+});
+
+test('the trash shows what the server gave in that order, with the day where the person is and a button to restore', async (t) => {
+  const zone = process.env.TZ;
+  process.env.TZ = 'Asia/Seoul';
+  t.after(() => (zone === undefined ? delete process.env.TZ : (process.env.TZ = zone)));
+  const { byId, toggle } = await withTrash(t, 'rows');
+  // Half past midnight in Seoul, when the date in UTC is still the 22nd
+  await toggle(json(200, [inTrash({ ...MILK, title: '<b>x</b>' }, '2027-01-22T15:30:00.000Z'), inTrash(BREAD, '2027-01-20T12:00:00.000Z')]));
+  const rows = byId.deleted.children.map((li) => [...li.children.map((e) => e.textContent), li.children[2].attributes['aria-label']]);
+  assert.deepEqual(rows, [
+    ['<b>x</b>', 'Gone on 2027-01-23', 'Restore', 'Restore <b>x</b>'],
+    ['Bread', 'Gone on 2027-01-20', 'Restore', 'Restore Bread'],
+  ]);
+  assert.equal(byId.none.hidden, true);
+  assert.doesNotMatch(await readFile(new URL('../public/page.js', import.meta.url), 'utf8'), /innerHTML/);
+});
+
+test('an item deleted while the trash is open goes from the list and the search to the trash', async (t) => {
+  const { byId, press, toggle, listed, trashed } = await withTrash(t, 'delete', MILK, { ...MILK, id: 'c', title: 'Oat milk' });
+  await toggle(json(200, []));
+  byId.search.value = 'milk';
+  byId.search.on.input();
+  assert.deepEqual(listed(), ['Milk', 'Oat milk']);
+
+  const calls = await press(byId.items.children[1].children[3], json(200, [MILK]), json(200, [inTrash({ ...MILK, id: 'c', title: 'Oat milk' })]));
+  assert.deepEqual(calls, ['DELETE /api/items/c', 'GET /api/trash']);
+  assert.deepEqual(listed(), ['Milk']);
+  assert.equal(byId.left.textContent, '1 item left');
+  assert.deepEqual(trashed(), ['Oat milk']);
+  assert.equal(byId.none.hidden, true);
+});
+
+test('a restored item is last in the list as it was, and no longer in the trash', async (t) => {
+  const { byId, asked, press, toggle, listed, trashed } = await withTrash(t, 'restore', MILK);
+  await toggle(json(200, [inTrash(BREAD)]));
+  await press(byId.deleted.children[0].children[2], json(200, [MILK, BREAD]), json(200, []));
+  assert.deepEqual(asked, [
+    { method: 'POST', path: '/api/trash/b/restore', body: undefined },
+    { method: 'GET', path: '/api/trash', body: undefined },
+  ]);
+  assert.deepEqual(listed(), ['Milk', 'Bread']);
+  const [label, due] = byId.items.children[1].children;
+  assert.deepEqual([label.children[0].checked, due.value], [true, '9999-01-01']);
+  assert.equal(byId.left.textContent, '1 item left');
+  assert.deepEqual(trashed(), []);
+  assert.equal(byId.none.hidden, false);
+});
+
+test('the password is asked for when the server wants it for the trash or to restore, and the trash is closed after it', async (t) => {
+  const { byId, press, toggle, enter, locked, trashed, open } = await withTrash(t, 'trash-locked', MILK);
+  await toggle(refused);
+  locked(true);
+  assert.deepEqual(open(), [false, 'false']);
+
+  await enter(json(200, {}), json(200, [MILK]));
+  locked(false);
+  await toggle(json(200, [inTrash(BREAD)]));
+  await press(byId.deleted.children[0].children[2], refused);
+  locked(true);
+  assert.deepEqual(open(), [false, 'false']);
+  assert.deepEqual(trashed(), []);
+});
+
+test('what else goes wrong with the trash is shown, and the page goes on working', async (t) => {
+  const { byId, press, toggle, locked, trashed, listed, open } = await withTrash(t, 'wrong', MILK);
+  byId.login.hidden = true;
+  byId.add.hidden = byId.list.hidden = false;
+  await toggle(json(500, { error: 'Something went wrong.' }));
+  assert.equal(byId.problem.textContent, 'Something went wrong.');
+  assert.deepEqual(open(), [false, 'false']);
+
+  await toggle(json(200, [inTrash(BREAD)]));
+  assert.equal(byId.problem.textContent, '');
+  await press(byId.deleted.children[0].children[2], json(404, { error: 'That item is gone.' }));
+  assert.equal(byId.problem.textContent, 'That item is gone.');
+  locked(false);
+  assert.deepEqual(listed(), ['Milk']);
+  assert.deepEqual(trashed(), ['Bread']);
+
+  await press(byId.deleted.children[0].children[2], json(200, [MILK, BREAD]), json(200, []));
+  assert.equal(byId.problem.textContent, '');
+  assert.deepEqual(listed(), ['Milk', 'Bread']);
+});
+
+test('a trash that is closed before the server answers stays closed and empty', async (t) => {
+  const { byId, answers, trashed, open } = await withTrash(t, 'closed', MILK);
+  answers.push(json(200, [inTrash(BREAD)]));
+  byId.trash.on.click();
+  byId.trash.on.click();
+  await settled();
+  assert.deepEqual(open(), [false, 'false']);
+  assert.deepEqual(trashed(), []);
+});
+
+test('restoring into an empty list shows the item and what is left', async (t) => {
+  const { byId, press, toggle, listed } = await withTrash(t, 'first');
+  assert.deepEqual([byId.left.hidden, byId.empty.hidden], [true, false]);
+  await toggle(json(200, [inTrash(MILK)]));
+  await press(byId.deleted.children[0].children[2], json(200, [MILK]), json(200, []));
+  assert.deepEqual(listed(), ['Milk']);
+  assert.equal(byId.left.textContent, '1 item left');
+  assert.deepEqual([byId.left.hidden, byId.empty.hidden], [false, true]);
+});
+
+test('two items restored right after each other are both in the list, also when the first answer is slow', async (t) => {
+  const { byId, toggle, listed, trashed } = await withTrash(t, 'both');
+  const tea = { id: 'c', title: 'Tea', done: false };
+  await toggle(json(200, [inTrash(MILK), inTrash(tea)]));
+
+  // A server that restores at once, and whose first answer takes long to arrive
+  const slow = Promise.withResolvers();
+  const list = [];
+  let trash = [MILK, tea];
+  t.mock.method(globalThis, 'fetch', async (path, { method }) => {
+    if (method === 'GET') return json(200, trash.map((i) => inTrash(i)))();
+    const item = trash.find((i) => path === `/api/trash/${i.id}/restore`);
+    trash = trash.filter((i) => i !== item);
+    list.push(item);
+    const answer = json(200, [...list])();
+    if (item === MILK) await slow.promise;
+    return answer;
+  });
+  const [first, second] = byId.deleted.children;
+  first.children[2].on.click();
+  second.children[2].on.click();
+  await settled();
+  slow.resolve();
+  await settled();
+  assert.deepEqual(listed(), ['Milk', 'Tea']);
+  assert.equal(byId.left.textContent, '2 items left');
+  assert.deepEqual(trashed(), []);
+  assert.equal(byId.none.hidden, false);
+});
+
+test('an item restored while the list is narrowed to a tag is shown with its tags when it has that tag, and only then', async (t) => {
+  const milk = { ...MILK, tags: ['work'] };
+  const tea = { id: 'c', title: 'Tea', done: false, tags: ['Home', 'Work'] };
+  const { byId, press, toggle, listed, trashed } = await withTrash(t, 'tagged', milk, BREAD);
+  const buttons = () => byId.tags.children.map((b) => [b.textContent, b.attributes['aria-pressed']]);
+  byId.tags.children[0].on.click();
+  assert.deepEqual(listed(), ['Milk']);
+
+  const eggs = { id: 'd', title: 'Eggs', done: false, tags: ['Home'] };
+  await toggle(json(200, [inTrash(tea), inTrash(eggs)]));
+  // The trash has the title, the day and the button, and its tags are not among those to pick
+  assert.deepEqual(byId.deleted.children.map((li) => li.children.length), [3, 3]);
+  assert.deepEqual(buttons(), [['work', 'true']]);
+
+  const restore = () => byId.deleted.children[0].children[2];
+  assert.deepEqual(await press(restore(), json(200, [milk, BREAD, tea]), json(200, [inTrash(eggs)])), ['POST /api/trash/c/restore', 'GET /api/trash']);
+  assert.deepEqual(listed(), ['Milk', 'Tea']);
+  const tags = byId.items.children[1].children[4].children.slice(0, -1);
+  assert.deepEqual(tags.map((one) => one.children[0].textContent), ['Home', 'Work']);
+  assert.deepEqual(buttons(), [['work', 'true'], ['Home', 'false']]);
+
+  await press(restore(), json(200, [milk, BREAD, tea, eggs]), json(200, []));
+  assert.deepEqual(listed(), ['Milk', 'Tea']);
+  assert.equal(byId.left.textContent, '3 items left');
+  assert.deepEqual(trashed(), []);
+});
+
+// What the server answers to a request that is overtaken by a later one
+const overtaken = { list: json(200, []), error: json(500, { error: 'Something went wrong.' }), password: refused };
+
+for (const [kind, old] of Object.entries(overtaken)) {
+  test(`an older answer about the trash does not replace a newer one: ${kind}`, async (t) => {
+    const { byId, answers, press, trashed, open } = await withTrash(t, `trash-${kind}`, MILK);
+    const slow = Promise.withResolvers();
+    answers.push(() => slow.promise);
+    byId.trash.on.click();
+    await press(byId.items.children[0].children[3], json(200, []), json(200, [inTrash(MILK)]));
+    assert.deepEqual(trashed(), ['Milk']);
+
+    slow.resolve(old());
+    await settled();
+    assert.deepEqual(trashed(), ['Milk']);
+    assert.equal(byId.none.hidden, true);
+    assert.deepEqual(open(), [true, 'true']);
+    assert.equal(byId.problem.textContent, '');
+  });
+
+  test(`the first answer with the list does not undo a restore that came before it: ${kind}`, async (t) => {
+    const slow = Promise.withResolvers();
+    const { byId, answers } = await answered(t, `list-${kind}`, () => slow.promise);
+    answers.push(json(200, [inTrash(MILK)]), json(200, [MILK]), json(200, []));
+    byId.trash.on.click();
+    await settled();
+    byId.deleted.children[0].children[2].on.click();
+    await settled();
+
+    slow.resolve(old());
+    await settled();
+    assert.equal(answers.length, 0);
+    assert.equal(byId.items.children.length, 1);
+    assert.equal(byId.left.textContent, '1 item left');
+    assert.deepEqual([byId.left.hidden, byId.empty.hidden, byId.bin.hidden], [false, true, false]);
+    assert.equal(byId.problem.textContent, '');
+  });
+}
+
 let opened = 0;
 /** Opens the page as a fresh copy of the module */
 async function open(t, stored, dark) {
@@ -493,8 +735,8 @@ async function withTags(t, ...items) {
     try {
       if (method === 'POST') items = add(items, sent, { id: sent.title, now: '' });
       if (method === 'PATCH') items = change(items, id, sent, { id: `after ${id}`, now: '' });
-      if (method === 'DELETE') items = remove(items, id);
-      return json(200, items)();
+      if (method === 'DELETE') items = remove(items, id, { now: '2026-12-24T12:00:00.000Z' });
+      return json(200, listed(items))();
     } catch (e) {
       return json(e.status, { error: e.message })();
     }

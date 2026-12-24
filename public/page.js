@@ -39,6 +39,7 @@ function lock(on) {
   at('login').hidden = !on;
   form.hidden = on;
   at('list').hidden = on;
+  if (on) unfold(false);
 }
 
 /** The tags of an item, each with a button that takes it off, and the field that puts on one more */
@@ -57,7 +58,7 @@ function tagsOf(item) {
     off.type = 'button';
     off.textContent = '×';
     off.setAttribute('aria-label', `Take tag ${tag} off ${item.title}`);
-    off.addEventListener('click', () => run('PATCH', `/${item.id}`, { untag: tag }));
+    off.addEventListener('click', () => run('PATCH', `/api/items/${item.id}`, { untag: tag }));
     one.append(text, off);
     all.append(one);
   }
@@ -70,7 +71,7 @@ function tagsOf(item) {
   button.setAttribute('aria-label', `Add tag to ${item.title}`);
   add.addEventListener('submit', (e) => {
     e.preventDefault();
-    run('PATCH', `/${item.id}`, { tag: field.value });
+    run('PATCH', `/api/items/${item.id}`, { tag: field.value });
   });
   add.append(field, button);
   all.append(add);
@@ -90,7 +91,7 @@ function repeatOf(item) {
   field.setAttribute('aria-label', `Repeat ${item.title}`);
   field.addEventListener('change', async () => {
     // A refusal leaves the row as it is, so the field has to go back to what is set
-    if (!(await run('PATCH', `/${item.id}`, { repeat: field.value || null }))) field.value = item.repeat ?? '';
+    if (!(await run('PATCH', `/api/items/${item.id}`, { repeat: field.value || null }))) field.value = item.repeat ?? '';
   });
   return field;
 }
@@ -104,16 +105,16 @@ function row(item) {
   const remove = document.createElement('button');
   box.type = 'checkbox';
   box.checked = item.done;
-  box.addEventListener('change', () => run('PATCH', `/${item.id}`, { done: box.checked, today: today(new Date()) }));
+  box.addEventListener('change', () => run('PATCH', `/api/items/${item.id}`, { done: box.checked, today: today(new Date()) }));
   title.textContent = item.title;
   due.type = 'date';
   due.value = item.due ?? '';
   due.setAttribute('aria-label', `Due date for ${item.title}`);
-  due.addEventListener('change', () => run('PATCH', `/${item.id}`, { due: due.value || null }));
+  due.addEventListener('change', () => run('PATCH', `/api/items/${item.id}`, { due: due.value || null }));
   remove.type = 'button';
   remove.textContent = 'Delete';
   remove.setAttribute('aria-label', `Delete ${item.title}`);
-  remove.addEventListener('click', () => run('DELETE', `/${item.id}`));
+  remove.addEventListener('click', () => move('DELETE', `/api/items/${item.id}`));
   label.append(box, title);
   li.append(label, due, repeatOf(item), remove, tagsOf(item));
   li.classList.toggle('done', item.done);
@@ -124,6 +125,22 @@ function row(item) {
     mark.textContent = 'Overdue';
     label.append(mark);
   }
+  return li;
+}
+
+/** An item in the trash, with the day it goes for good */
+function trashed(item) {
+  const li = document.createElement('li');
+  const title = document.createElement('span');
+  const gone = document.createElement('span');
+  const restore = document.createElement('button');
+  title.textContent = item.title;
+  gone.textContent = `Gone on ${today(new Date(item.gone))}`;
+  restore.type = 'button';
+  restore.textContent = 'Restore';
+  restore.setAttribute('aria-label', `Restore ${item.title}`);
+  restore.addEventListener('click', () => move('POST', `/api/trash/${item.id}/restore`));
+  li.append(title, gone, restore);
   return li;
 }
 
@@ -155,10 +172,36 @@ function show() {
   at('items').replaceChildren(...(at('sorted').checked ? byDue(found) : found).map(row));
 }
 
-/** Shows the list the server answered with, or what went wrong. Asks for the password when the server wants it */
-async function run(method, path = '', body) {
+/** Shows what went wrong, and asks for the password when the server wants it */
+function failed(e) {
+  at('problem').textContent = e.message;
+  if (e.status === 401) {
+    lock(true);
+    at('password').focus();
+  }
+}
+
+/** How many changes the server has accepted */
+let changes = 0;
+/** The last change, done when the server has answered it */
+let last = Promise.resolve();
+
+/** Sends a change after the ones before it are answered, also when they were refused. So the last answer has the newest list */
+function change(...request) {
+  const answer = last.then(() => call(...request));
+  last = answer.catch(() => {});
+  return answer;
+}
+
+/** Shows the list the server answered with, or what went wrong. A list asked for before an accepted change is out of date, so nothing is done with it */
+async function run(method, path = '/api/items', body) {
+  const known = changes;
+  const outdated = () => method === 'GET' && changes !== known;
   try {
-    items = await call(method, `/api/items${path}`, body);
+    const got = await (method === 'GET' ? call : change)(method, path, body);
+    if (outdated()) return true;
+    if (method !== 'GET') changes++;
+    items = got;
     show();
     at('left').textContent = left(items);
     at('left').hidden = items.length === 0;
@@ -166,13 +209,43 @@ async function run(method, path = '', body) {
     at('problem').textContent = '';
     return true;
   } catch (e) {
-    at('problem').textContent = e.message;
-    if (e.status === 401) {
-      lock(true);
-      at('password').focus();
-    }
+    if (outdated()) return true;
+    failed(e);
     return false;
   }
+}
+
+/** Goes up when the trash is asked for, opened or closed, so an answer from before that can be told apart */
+let turn = 0;
+
+/** Opens or closes the trash, with nothing in it until the server has answered */
+function unfold(on) {
+  turn++;
+  at('bin').hidden = !on;
+  at('trash').setAttribute('aria-expanded', String(on));
+  at('deleted').replaceChildren();
+  at('none').hidden = true;
+}
+
+/** Fills the open trash, unless it was closed or asked for again in the meantime. When it goes wrong the trash closes, so it never shows what is no longer true */
+async function fill() {
+  const mine = ++turn;
+  try {
+    const found = await call('GET', '/api/trash');
+    if (mine !== turn) return;
+    at('deleted').replaceChildren(...found.map(trashed));
+    at('none').hidden = found.length > 0;
+    at('problem').textContent = '';
+  } catch (e) {
+    if (mine !== turn) return;
+    unfold(false);
+    failed(e);
+  }
+}
+
+/** Moves an item into the trash or out of it. The trash is only asked for again when it is open */
+async function move(method, path) {
+  if ((await run(method, path)) && !at('bin').hidden) await fill();
 }
 
 at('login').addEventListener('submit', async (e) => {
@@ -200,11 +273,15 @@ function paint() {
 
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
-  if (await run('POST', '', { title: form.title.value })) form.title.value = '';
+  if (await run('POST', '/api/items', { title: form.title.value })) form.title.value = '';
   form.title.focus();
 });
 at('search').addEventListener('input', show);
 at('sorted').addEventListener('change', show);
+at('trash').addEventListener('click', () => {
+  unfold(at('bin').hidden);
+  if (!at('bin').hidden) fill();
+});
 at('theme').addEventListener('click', () => {
   chosen = other(current(chosen, device.matches));
   paint();
