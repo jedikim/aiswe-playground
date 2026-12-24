@@ -46,6 +46,7 @@ test('with Ctrl, Alt or Cmd no key means anything', () => {
 
 test('while an input method is composing no key means anything', () => {
   nothing({ isComposing: true });
+  nothing({ isComposing: true, tag: 'TEXTAREA', type: 'textarea' });
 });
 
 test('while somebody is typing no key means anything', () => {
@@ -68,7 +69,7 @@ test('Escape closes the help only while it is open, and then no other key means 
 });
 
 test('Escape closes the open item from anywhere in it, also from its fields, but the help goes first', () => {
-  for (const focus of [{ tag: 'BUTTON', type: 'button' }, { tag: 'INPUT', type: 'checkbox' }, { tag: 'INPUT', type: 'date' }, { tag: 'INPUT', type: 'text' }, { tag: 'SELECT', type: 'select-one' }]) {
+  for (const focus of [{ tag: 'BUTTON', type: 'button' }, { tag: 'INPUT', type: 'checkbox' }, { tag: 'INPUT', type: 'date' }, { tag: 'INPUT', type: 'text' }, { tag: 'TEXTAREA', type: 'textarea' }, { tag: 'SELECT', type: 'select-one' }]) {
     assert.equal(action({ ...ESCAPE, ...focus, inItem: true }), 'fold', focus.type);
     assert.equal(action({ ...ESCAPE, ...focus, inItem: false }), null, focus.type);
     assert.equal(action({ ...ESCAPE, ...focus, inItem: true, helpOpen: true }), 'close', focus.type);

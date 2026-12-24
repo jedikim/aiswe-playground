@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import { fromCsv, toCsv } from './csv.js';
 import { createGate } from './gate.js';
-import { add, addAll, change, expire, listed, ListError, remove, restore, search, tagged, trash } from './list.js';
+import { add, addAll, change, expire, listed, ListError, LONGEST_NOTE, remove, restore, search, tagged, trash } from './list.js';
 import { open } from './store.js';
 
 const PAGES = {
@@ -16,6 +16,7 @@ const PAGES = {
   '/theme.js': ['theme.js', 'text/javascript; charset=utf-8'],
   '/keys.js': ['keys.js', 'text/javascript; charset=utf-8'],
   '/fit.js': ['fit.js', 'text/javascript; charset=utf-8'],
+  '/links.js': ['links.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
 };
 /** The files that GET /api/export makes of the list */
@@ -23,7 +24,10 @@ const EXPORTS = {
   json: ['application/json; charset=utf-8', (items) => JSON.stringify(items)],
   csv: ['text/csv; charset=utf-8', toCsv],
 };
+/** The largest request, in characters */
 const LARGEST = 10_000;
+/** The largest change of an item. It has room for note and noteWas, where JSON can make 6 characters of each one, such as \u0001 */
+const LARGEST_CHANGE = LARGEST + 2 * 6 * LONGEST_NOTE;
 /** The largest file for POST /api/import: 5 MB, in bytes */
 const LARGEST_FILE = 5 * 1024 * 1024;
 const COOKIE = 'playground';
@@ -36,14 +40,17 @@ function json(text) {
   throw new ListError(400, 'Send JSON.');
 }
 
-async function sent(req) {
+async function sent(req, largest = LARGEST) {
   let text = '';
+  let size = 0;
   // A letter can arrive in two parts. This keeps it whole
   req.setEncoding('utf8');
   for await (const part of req) {
-    text += part;
-    if (text.length > LARGEST) throw new ListError(413, 'That is too much.');
+    size += part.length;
+    // Read to the end, as in sentFile, so that the answer arrives
+    if (size <= largest) text += part;
   }
+  if (size > largest) throw new ListError(413, 'That is too much.');
   return json(text);
 }
 
@@ -75,15 +82,17 @@ const token = (req) => new RegExp(`(?:^|; *)${COOKIE}=([^;]*)`).exec(req.headers
 
 /**
  * GET /api/items, POST /api/items, PATCH and DELETE /api/items/<id>. Each answers with the whole list, only GET with ?q= or ?tag= leaves out what does not match.
- * ?q= looks in the titles. ?tag= can be there more than once, and then an item needs all of these tags.
+ * ?q= looks in the titles and the notes. ?tag= can be there more than once, and then an item needs all of these tags.
  * PATCH with { tag } puts one tag on the item, with { untag } takes one off.
+ * PATCH with { note } writes the note of the item, up to 5,000 characters, kept as they are. One with nothing but spaces and line breaks, or null, takes it off.
+ * With { note, noteWas } it is refused with 409 when the note is no longer noteWas, the one that the person began to edit, '' for none.
  * PATCH with { repeat: 'daily', 'weekly' or 'monthly' } makes an item with a due date repeat, with { repeat: null } no longer.
  * Finishing one that repeats takes { done: true, today: 'YYYY-MM-DD' }, the date where the person is, and adds the next one to the list.
  * DELETE puts the item into the trash for 30 days. GET /api/trash answers with what is there, POST /api/trash/<id>/restore puts one back and answers with the list.
  * GET /api/export?format=json or ?format=csv answers with the whole list as a file, without the trash.
  * POST /api/import takes such a file as its body, up to 5 MB and 5,000 items: CSV with the content-type text/csv, else JSON. It adds the items at the end of the list, or none when one is wrong,
  * and answers with { items, added, skipped }: the whole list, how many are new, and how many were there already.
- * The columns of the CSV are id, title, done, created, due, tags, repeat, repeatDay and repeated. Only title has to be there.
+ * The columns of the CSV are id, title, done, created, due, tags, repeat, repeatDay, repeated and note. Only title has to be there.
  * With a password they need the cookie that POST /api/login gives for { password }
  */
 export function createApp({ file, password }) {
@@ -105,7 +114,7 @@ export function createApp({ file, password }) {
     }
     const id = /^\/api\/items\/([\w-]+)$/.exec(path)?.[1];
     if (id && req.method === 'PATCH') {
-      const input = await sent(req);
+      const input = await sent(req, LARGEST_CHANGE);
       return listed(await update((items, now) => change(items, id, input, { id: randomUUID(), now })));
     }
     if (id && req.method === 'DELETE') return listed(await update((items, now) => remove(items, id, { now })));

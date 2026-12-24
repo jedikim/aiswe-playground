@@ -13,20 +13,21 @@ const TABLE = `CREATE TABLE IF NOT EXISTS items (
   repeat TEXT,
   repeatDay INTEGER,
   repeated INTEGER,
-  deleted TEXT
+  deleted TEXT,
+  note TEXT
 )`;
 
-// SQLite text is UTF-8, which has no place for half of a surrogate pair. A title with one is kept as its UTF-16 bytes
-const kept = (title) => (title.isWellFormed() ? title : Buffer.from(title, 'utf16le'));
+// SQLite text is UTF-8, which has no place for half of a surrogate pair. A title or a note with one is kept as its UTF-16 bytes
+const kept = (value) => (value.isWellFormed() ? value : Buffer.from(value, 'utf16le'));
 // Read as bytes, because node:sqlite in Node 22 ends a text at the first NUL
 const text = (type, bytes) => Buffer.from(bytes).toString(type === 'text' ? 'utf8' : 'utf16le');
 
 // Tags are kept as JSON, which escapes a NUL and half of a surrogate pair, so they need no bytes as a title does
 const all = (db) =>
   db
-    .prepare('SELECT id, typeof(title) AS type, CAST(title AS BLOB) AS bytes, done, created, due, tags, repeat, repeatDay, repeated, deleted FROM items ORDER BY position')
+    .prepare('SELECT id, typeof(title) AS type, CAST(title AS BLOB) AS bytes, done, created, due, tags, repeat, repeatDay, repeated, deleted, typeof(note) AS noteType, CAST(note AS BLOB) AS noteBytes FROM items ORDER BY position')
     .all()
-    .map(({ id, type, bytes, done, created, due, tags, repeat, repeatDay, repeated, deleted }) => ({
+    .map(({ id, type, bytes, done, created, due, tags, repeat, repeatDay, repeated, deleted, noteType, noteBytes }) => ({
       id,
       title: text(type, bytes),
       done: done === 1,
@@ -37,14 +38,15 @@ const all = (db) =>
       ...(repeatDay === null ? {} : { repeatDay }),
       ...(repeated === null ? {} : { repeated: true }),
       ...(deleted === null ? {} : { deleted }),
+      ...(noteBytes === null ? {} : { note: text(noteType, noteBytes) }),
     }));
 
 function write(db, items) {
   db.exec('DELETE FROM items');
-  const insert = db.prepare('INSERT INTO items (position, id, title, done, created, due, tags, repeat, repeatDay, repeated, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  const insert = db.prepare('INSERT INTO items (position, id, title, done, created, due, tags, repeat, repeatDay, repeated, deleted, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
   items.forEach((i, n) => {
     const tags = i.tags?.length ? JSON.stringify(i.tags) : null;
-    insert.run(n, i.id, kept(i.title), i.done ? 1 : 0, i.created, i.due ?? null, tags, i.repeat ?? null, i.repeatDay ?? null, i.repeated ? 1 : null, i.deleted ?? null);
+    insert.run(n, i.id, kept(i.title), i.done ? 1 : 0, i.created, i.due ?? null, tags, i.repeat ?? null, i.repeatDay ?? null, i.repeated ? 1 : null, i.deleted ?? null, i.note ? kept(i.note) : null);
   });
 }
 
@@ -84,10 +86,10 @@ function takeOver(db, file) {
   db.exec('PRAGMA user_version = 1');
 }
 
-/** Gives a table made before there were tags, repeats or a trash a place for them, which CREATE TABLE IF NOT EXISTS does not */
+/** Gives a table made before there were tags, repeats, a trash or notes a place for them, which CREATE TABLE IF NOT EXISTS does not */
 function addColumns(db) {
   const there = db.prepare('PRAGMA table_info(items)').all().map(({ name }) => name);
-  for (const [name, type] of [['tags', 'TEXT'], ['repeat', 'TEXT'], ['repeatDay', 'INTEGER'], ['repeated', 'INTEGER'], ['deleted', 'TEXT']]) {
+  for (const [name, type] of [['tags', 'TEXT'], ['repeat', 'TEXT'], ['repeatDay', 'INTEGER'], ['repeated', 'INTEGER'], ['deleted', 'TEXT'], ['note', 'TEXT']]) {
     if (!there.includes(name)) db.exec(`ALTER TABLE items ADD COLUMN ${name} ${type}`);
   }
 }

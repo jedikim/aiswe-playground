@@ -3,15 +3,17 @@ import { test } from 'node:test';
 import { fromCsv, toCsv } from '../src/csv.js';
 import { ListError } from '../src/list.js';
 
-const HEADER = 'id,title,done,created,due,tags,repeat,repeatDay,repeated';
+const HEADER = 'id,title,done,created,due,tags,repeat,repeatDay,repeated,note';
+// From before there were notes
+const OLD = 'id,title,done,created,due,tags,repeat,repeatDay,repeated';
 const CREATED = '2026-01-02T03:04:05.000Z';
-const FULL = { id: 'a', title: 'Rent', done: true, created: CREATED, due: '2026-02-28', tags: ['home', 'a,b'], repeat: 'monthly', repeatDay: 31, repeated: true };
+const FULL = { id: 'a', title: 'Rent', done: true, created: CREATED, due: '2026-02-28', tags: ['home', 'a,b'], repeat: 'monthly', repeatDay: 31, repeated: true, note: 'Ask first,\n\nthen "pay"' };
 const PLAIN = { id: 'b', title: 'Milk', done: false, created: CREATED };
 
 test('the CSV starts with a BOM and the column names, then has one line for each item in order', () => {
   assert.equal(
     toCsv([FULL, PLAIN]),
-    `\uFEFF${HEADER}\r\na,Rent,true,${CREATED},2026-02-28,"[""home"",""a,b""]",monthly,31,true\r\nb,Milk,false,${CREATED},,,,,\r\n`,
+    `\uFEFF${HEADER}\r\na,Rent,true,${CREATED},2026-02-28,"[""home"",""a,b""]",monthly,31,true,"Ask first,\n\nthen ""pay"""\r\nb,Milk,false,${CREATED},,,,,,\r\n`,
   );
   assert.equal(toCsv([]), `\uFEFF${HEADER}\r\n`);
 });
@@ -33,17 +35,17 @@ test('items that are written and read again are the same, in the same order', ()
   assert.deepEqual(fromCsv(toCsv([{ ...PLAIN, tags: [] }])), [PLAIN]);
 });
 
-test('any text in a title or a tag comes back as it was', () => {
-  const texts = ['a,b', '"', '""', '"all of it"', 'say "hi", twice', 'a\nb', 'a\r\nb', 'ends with\r', '\n', '우유 사기', '👩‍👩‍👧 🥛', '=1+1', ' spaces ', 'true', '7', '["x"]', '\uFEFF'];
-  const items = texts.map((text, n) => ({ ...PLAIN, id: `i${n}`, title: text, tags: [text, 'home'] }));
+test('any text in a title, a tag or a note comes back as it was', () => {
+  const texts = ['one\n\n\ntwo\r\n\r\nthree\n', '\r\n', 'a\0b', '\0', 'a,b', '"', '""', '"all of it"', 'say "hi", twice', 'a\nb', 'a\r\nb', 'ends with\r', '\n', '우유 사기', '👩‍👩‍👧 🥛', '=1+1', ' spaces ', 'true', '7', '["x"]', '\uFEFF'];
+  const items = texts.map((text, n) => ({ ...PLAIN, id: `i${n}`, title: text, tags: [text, 'home'], note: text }));
   assert.deepEqual(fromCsv(toCsv(items)), items);
 });
 
-// What UTF-8 has no place for, and titles that look like the way it is written
+// What UTF-8 has no place for, and texts that look like the way it is written
 const HALVES = ['우유 \ud83d', '\udc00', 'a\ud800b, "c"\n\u2028', '"\ud83d"', '"\\ud83d"', '"우유 \\ud83d"', JSON.stringify('"\\ud83d"'), '"\\ud83d', '"\\ud83d\ud83d"'];
 
-test('a title with half of a surrogate pair is written so that UTF-8 keeps it, and one that looks like that comes back too', () => {
-  const items = HALVES.map((title, n) => ({ ...PLAIN, id: `i${n}`, title, tags: [title] }));
+test('a title or a note with half of a surrogate pair is written so that UTF-8 keeps it, and one that looks like that comes back too', () => {
+  const items = HALVES.map((text, n) => ({ ...PLAIN, id: `i${n}`, title: text, tags: [text], note: text }));
   const text = toCsv(items);
   assert.ok(text.isWellFormed());
   assert.deepEqual(fromCsv(text), items);
@@ -57,15 +59,41 @@ test('a title is written and read as it is when no half of a surrogate pair is i
   }
 });
 
-test('only in a file with just the columns that are written here a title stands for another one', () => {
-  const title = '"우유 \\ud83d"';
+test('only in a file with just the columns that are or were written here a title or a note stands for another one', () => {
+  const text = '"우유 \\ud83d"';
   const cell = '"""우유 \\ud83d"""';
-  assert.deepEqual(fromCsv(`${HEADER}\n,${cell}\n`), [{ title: '우유 \ud83d' }]);
+  assert.deepEqual(fromCsv(`${HEADER}\n,${cell},,,,,,,,${cell}\n`), [{ title: '우유 \ud83d', note: '우유 \ud83d' }]);
   const names = HEADER.split(',');
-  for (const header of [['title'], ['id', 'title'], names.slice(0, -1), [...names, 'notes'], [...names].reverse(), names.map((name) => name.toUpperCase())]) {
-    const row = header.map((name) => (name.toLowerCase() === 'title' ? cell : ''));
-    assert.deepEqual(fromCsv(`${header}\n${row}\n`), [{ title }], String(header));
+  const old = OLD.split(',');
+  const others = [['title'], ['title', 'note'], ['id', 'title'], names.slice(1), old.slice(0, -1), [...old, 'notes'], [...old, 'Note'], [...names, 'notes']];
+  for (const written of [names, old]) others.push([...written].reverse(), written.map((name) => name.toUpperCase()));
+  for (const header of others) {
+    const row = header.map((name) => (/^(title|note)$/i.test(name) ? cell : ''));
+    const item = header.some((name) => /^note$/i.test(name)) ? { title: text, note: text } : { title: text };
+    assert.deepEqual(fromCsv(`${header}\n${row}\n`), [item], String(header));
   }
+});
+
+test('a CSV that was exported before there were notes is read as it was then', () => {
+  const text = [
+    '\uFEFFid,title,done,created,due,tags,repeat,repeatDay,repeated',
+    'a,"Rent, ""home""",true,2026-01-02T03:04:05.000Z,2026-02-28,"[""home"",""a,b""]",monthly,31,true',
+    'b,"""우유 \\ud83d""",false,2026-01-02T03:04:05.000Z,,,,,',
+    'c,"""\\""\\\\ud83d\\""""",false,2026-01-02T03:04:05.000Z,,,,,',
+    'd,"two\r\nlines",false,2026-01-02T03:04:05.000Z,,,,,',
+    '',
+  ].join('\r\n');
+  assert.deepEqual(fromCsv(text), [
+    { id: 'a', title: 'Rent, "home"', done: true, created: CREATED, due: '2026-02-28', tags: ['home', 'a,b'], repeat: 'monthly', repeatDay: 31, repeated: true },
+    { ...PLAIN, title: '우유 \ud83d' },
+    { ...PLAIN, id: 'c', title: '"\\ud83d"' },
+    { ...PLAIN, id: 'd', title: 'two\r\nlines' },
+  ]);
+});
+
+test('an item with an empty cell for its note has no note', () => {
+  for (const end of ['', ',', ',""']) assert.deepEqual(fromCsv(`${HEADER}\nb,Milk,false,${CREATED},,,,,${end}\n`), [PLAIN]);
+  assert.deepEqual(fromCsv('title,note\nMilk,\n'), [{ title: 'Milk' }]);
 });
 
 test('a BOM, the kind of line end and empty lines make no difference', () => {

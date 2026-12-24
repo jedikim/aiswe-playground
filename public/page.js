@@ -2,6 +2,7 @@ import { byDue, late, today, written } from './due.js';
 import { fits } from './fit.js';
 import { action } from './keys.js';
 import { left } from './left.js';
+import { pieces } from './links.js';
 import { search } from './search.js';
 import { tagged, used } from './tags.js';
 import { current, other } from './theme.js';
@@ -14,6 +15,10 @@ let items = [];
 let picked = [];
 /** The id of the item that shows its fields, or null */
 let opened = null;
+/** The note that is being written, or null: the id of its item, which is the open one, the saved note as the person last saw it, the text and the cursor as they were when the rows were last made, and whether it is being saved. `clash` is the number of the save that was refused because somebody else had changed the note, as long as the person has not chosen one of the two, or else 0 */
+let editing = null;
+/** The id of the open item when somebody else changed the note that is being written, or null. It stays in the list also when the search and the picked tags no longer find it, until it is closed, or the person looks for something else while there are no two notes to choose between */
+let kept = null;
 /** What can have the focus in the list, in its order: the element, the id of its item and the name of the part of the item it is */
 let parts = [];
 /** The lines under the titles of closed items: the line, what always stays in it, all the tags, and the mark that counts the ones that do not fit */
@@ -184,7 +189,7 @@ function dueOf(item) {
   let unsaved = false;
   const save = (until) => {
     unsaved = false;
-    run('PATCH', `/api/items/${item.id}`, { due: field.value || null }, until);
+    run('PATCH', `/api/items/${item.id}`, { due: field.value || null }, { until });
   };
   field.type = 'date';
   field.value = item.due ?? '';
@@ -208,8 +213,172 @@ function dueOf(item) {
   return field;
 }
 
-/** The fields and the button that change an item, which only the open one has */
+/** The note of an item as text, with links for the addresses in it */
+function noteOf(item) {
+  const all = document.createElement('div');
+  const hrefs = [];
+  all.className = 'note';
+  for (const { text, href } of pieces(item.note)) {
+    const one = document.createElement(href ? 'a' : 'span');
+    one.textContent = text;
+    if (href) {
+      one.href = href;
+      one.target = '_blank';
+      one.rel = 'noopener';
+      // By its address, so that it is still the same link when the text around it changes. The same address can be in a note more than once
+      part(item, `link ${hrefs.filter((h) => h === href).length} ${href}`, one);
+      hrefs.push(href);
+    }
+    all.append(one);
+  }
+  return all;
+}
+
+/** The button that opens the field for the note of an item */
+function editOf(item) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = item.note ? 'Edit note' : 'Add note';
+  button.setAttribute('aria-label', item.note ? `Edit note for ${item.title}` : `Add note to ${item.title}`);
+  button.addEventListener('click', () => {
+    button.focus();
+    const note = item.note ?? '';
+    editing = { id: item.id, note, text: note, start: note.length, end: note.length, saving: false, clash: 0 };
+    show();
+    partOf(item.id, 'note').element.focus();
+  });
+  part(item, 'edit note', button);
+  return button;
+}
+
+/** Whether the field for a note is open and has another text in it than the saved note as the person last saw it */
+function noteChanged() {
+  if (!editing) return false;
+  const text = partOf(editing.id, 'note')?.element.value ?? editing.text;
+  // The field makes every line break a \n
+  return text !== editing.note.replace(/\r\n?/g, '\n');
+}
+
+/** Whether what is in the field for a note can go. When it would be lost, the person has to say so */
+const discard = () => !noteChanged() || confirm('Discard the changes to this note?');
+
+/** Closes the field for a note. The focus goes to the button that opens it, unless the person has gone somewhere else */
+function leaveNote(id) {
+  const here = ['note', 'saved note', 'save note', 'use saved', 'cancel note'].some((name) => partOf(id, name)?.element === document.activeElement);
+  editing = null;
+  show();
+  if (here) partOf(id, 'edit note').element.focus();
+}
+
+/** The note that somebody else has saved, to choose between that and the one in the field. The page can put the focus on it, the Tab key passes it by */
+function savedOf(item) {
+  const all = document.createElement('div');
+  const name = document.createElement('div');
+  name.textContent = editing.note ? 'Saved note' : 'No saved note';
+  all.className = 'saved';
+  all.tabIndex = -1;
+  all.setAttribute('role', 'group');
+  all.setAttribute('aria-label', `${name.textContent} for ${item.title}`);
+  part(item, 'saved note', all);
+  all.append(name);
+  // Not the note in the list, which can be a newer one that the person has not seen
+  if (editing.note) all.append(noteOf({ ...item, note: editing.note }));
+  return all;
+}
+
+/** The field for the note that is being written, and the buttons that save it or leave it as it was. When somebody else has changed the note, also that one and the button that takes it */
+function writingOf(item) {
+  const field = document.createElement('textarea');
+  const buttons = document.createElement('div');
+  const save = document.createElement('button');
+  const use = document.createElement('button');
+  const cancel = document.createElement('button');
+  const send = async () => {
+    const mine = editing;
+    if (mine.saving) return;
+    mine.saving = true;
+    const note = field.value;
+    const asked = ++sent;
+    const refusal = await attempt(asked, 'PATCH', `/api/items/${item.id}`, { note, noteWas: mine.note });
+    const clash = refusal?.status === 409;
+    // The person can leave the note before an answer comes
+    const wanted = () => editing === mine;
+    let failure = refusal;
+    if (clash && wanted()) {
+      // Before any list with the other note comes, because the search can look for what is no longer in it
+      kept = item.id;
+      // Only the list has the note of somebody else. Asking for it belongs to the save, and is not newer than what the person did since
+      failure = await attempt(asked, 'GET', '/api/items', undefined, { wanted });
+    }
+    mine.saving = false;
+    if (failure !== null) return;
+    // Not what was sent: the server takes nothing but spaces for no note
+    mine.note = items.find((i) => i.id === item.id)?.note ?? '';
+    mine.clash = clash ? asked : 0;
+    // The list that came after it has taken the reason away
+    if (clash) tell(asked, refusal.message);
+    if (!wanted()) return;
+    // What the person wrote after it was sent is not saved yet
+    if (!clash && mine.text === note) {
+      leaveNote(item.id);
+      return;
+    }
+    // The person can have looked for something else before the list came
+    if (clash) kept = item.id;
+    const here = clash && ['save note', 'use saved'].some((name) => partOf(item.id, name)?.element === document.activeElement);
+    show();
+    // Pressing Enter once more would choose before the person has read the saved note
+    if (here) partOf(item.id, 'saved note').element.focus();
+  };
+  // No maxLength: the browser would cut a long text that is pasted without a word, and the server says why it refuses it
+  field.value = editing.text;
+  field.setSelectionRange(editing.start, editing.end);
+  field.setAttribute('aria-label', `Note for ${item.title}`);
+  field.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || !(e.ctrlKey || e.metaKey) || e.isComposing) return;
+    e.preventDefault();
+    // Keys that are held down for too long do not choose between two notes
+    if (!e.repeat) send();
+  });
+  buttons.className = 'row';
+  save.type = 'button';
+  save.textContent = editing.clash ? 'Save mine' : 'Save';
+  save.setAttribute('aria-label', editing.clash ? `Save mine as note for ${item.title}` : `Save note for ${item.title}`);
+  save.addEventListener('click', () => {
+    save.focus();
+    send();
+  });
+  use.type = 'button';
+  use.textContent = 'Use saved';
+  use.setAttribute('aria-label', `Use saved note for ${item.title}`);
+  use.addEventListener('click', () => {
+    use.focus();
+    // The other choice was sent already, and cannot be taken back
+    if (editing.saving) return;
+    tell(editing.clash, '');
+    leaveNote(item.id);
+  });
+  cancel.type = 'button';
+  cancel.textContent = 'Cancel';
+  cancel.setAttribute('aria-label', `Cancel note for ${item.title}`);
+  cancel.addEventListener('click', () => {
+    cancel.focus();
+    if (discard()) leaveNote(item.id);
+    else field.focus();
+  });
+  part(item, 'note', field);
+  const saved = editing.clash ? [savedOf(item)] : [];
+  part(item, 'save note', save);
+  if (editing.clash) part(item, 'use saved', use);
+  part(item, 'cancel note', cancel);
+  buttons.append(save, ...(editing.clash ? [use] : []), cancel);
+  return [field, ...saved, buttons];
+}
+
+/** What only the open item has: its note with the button that changes it, or the field while it is being written, and the other fields and the button that deletes it */
 function fieldsOf(item) {
+  // First, because `parts` has the order of the page
+  const note = editing ? writingOf(item) : [...(item.note ? [noteOf(item)] : []), editOf(item)];
   const due = dueOf(item);
   const remove = document.createElement('button');
   remove.type = 'button';
@@ -220,7 +389,7 @@ function fieldsOf(item) {
     move('DELETE', `/api/items/${item.id}`);
   });
   part(item, 'remove', remove);
-  return [due, repeatOf(item), remove, tagsOf(item)];
+  return [...note, due, repeatOf(item), remove, tagsOf(item)];
 }
 
 function row(item) {
@@ -241,6 +410,11 @@ function row(item) {
   title.setAttribute('aria-expanded', String(open));
   title.addEventListener('click', () => {
     title.focus();
+    if (!discard()) {
+      // Not on the page while the search or a tag hides the item
+      partOf(editing.id, 'note')?.element.focus();
+      return;
+    }
     opened = open ? null : item.id;
     show();
   });
@@ -266,7 +440,7 @@ function row(item) {
         one.textContent = text;
         return one;
       });
-    summary.append(...texts([item.due && written(item.due), item.repeat && REPEATS[item.repeat]]));
+    summary.append(...texts([item.due && written(item.due), item.repeat && REPEATS[item.repeat], item.note && 'Note']));
     const tags = texts(item.tags ?? []);
     const more = document.createElement('span');
     more.className = 'more';
@@ -330,23 +504,36 @@ function filter(tag) {
   button.addEventListener('click', () => {
     button.focus();
     picked = on ? picked.filter((p) => p !== key) : [...picked, key];
-    show();
+    look();
   });
   return button;
 }
 
-/** Shows the items that have the picked tags and match what is in the search field, in the order that the checkbox asks for. The focus stays where it is in the list and on the tags above it */
+/** Shows the list after the person has changed what to look for */
+function look() {
+  // The note can be written again after the choice, and then it is an ordinary one
+  if (!editing?.clash) kept = null;
+  show();
+}
+
+/** Shows the items that have the picked tags and match what is in the search field, and the one that is kept, in the order that the checkbox asks for. The focus stays where it is in the list and on the tags above it */
 function show() {
   const tags = used(items);
   // A tag that no item has any more has no button to let go of it
   picked = picked.filter((p) => tags.some((t) => t.toLowerCase() === p));
   // A deleted item can come back from the trash, and is closed then
   if (!items.some((i) => i.id === opened)) opened = null;
+  if (editing?.id !== opened) editing = null;
+  if (kept !== opened) kept = null;
+  // Not on the page when the button was only just pressed, or while the search or a tag hides the item
+  const writing = editing && partOf(editing.id, 'note')?.element;
+  if (writing) Object.assign(editing, { text: writing.value, start: writing.selectionStart, end: writing.selectionEnd });
   const tag = [...at('tags').children].find((b) => b === document.activeElement)?.textContent.toLowerCase();
   at('tags').replaceChildren(...tags.map(filter));
   at('tags').children[tags.findIndex((t) => t.toLowerCase() === tag)]?.focus();
   at('tags').hidden = tags.length === 0;
-  const found = tagged(search(items, at('search').value), picked);
+  const matching = tagged(search(items, at('search').value), picked);
+  const found = kept === null ? matching : items.filter((i) => i.id === kept || matching.includes(i));
   const old = parts;
   const from = old.find((p) => p.element === document.activeElement);
   // Somebody can be typing a tag when the answer to something else comes
@@ -403,24 +590,36 @@ function accepted(mine) {
   tell(mine, '');
 }
 
-/** Shows the list the server answered with, after `until` when that is given, or what went wrong. A list asked for before an accepted change is out of date, so nothing is done with it */
-async function run(method, path = '/api/items', body, until) {
-  const mine = ++sent;
+/** How many times the list was asked for by itself, and which of these is the newest that was shown */
+let reads = 0;
+let newest = 0;
+
+/** Shows the list the server answered with, after `until` when that is given, or what went wrong. A list asked for before an accepted change, or before another list that was shown, is out of date, so nothing is done with it. Nothing is done with the answer either when `wanted` says that nobody waits for it any more. `mine` is the number of the request, or of the one that it belongs to. Answers with null when the list on the page is up to date, with the error when it went wrong, or with undefined when it was not wanted */
+async function attempt(mine, method, path = '/api/items', body, { until, wanted = () => true } = {}) {
   const known = changes;
-  const outdated = () => method === 'GET' && changes !== known;
+  const read = method === 'GET' ? ++reads : null;
+  const outdated = () => read !== null && (changes !== known || read < newest);
   try {
-    const got = await (method === 'GET' ? call : change)(method, path, body);
-    if (outdated()) return true;
-    if (method !== 'GET') changes++;
+    const got = await (read === null ? change : call)(method, path, body);
+    if (!wanted()) return undefined;
+    if (outdated()) return null;
+    if (read === null) changes++;
+    else newest = read;
     items = got;
     if (until) await until;
     accepted(mine);
-    return true;
+    return null;
   } catch (e) {
-    if (outdated()) return true;
+    if (!wanted()) return undefined;
+    if (outdated()) return null;
     failed(mine, e);
-    return false;
+    return e;
   }
+}
+
+/** Makes a request with a number of its own, and answers whether it went well */
+async function run(...request) {
+  return (await attempt(++sent, ...request)) === null;
 }
 
 /** Adds the items in a file to the list, and shows how many were new, or what went wrong */
@@ -498,7 +697,9 @@ at('login').addEventListener('submit', async (e) => {
   }
   at('password').value = '';
   lock(false);
-  if (await run('GET')) form.title.focus();
+  // Before the answer: a note that was being written is on the page again, and the person can go on with it in the meantime
+  form.title.focus();
+  await run('GET');
 });
 
 /** Puts the chosen theme on the page, or leaves it to the device, and the text size. Each button says what a press switches to */
@@ -512,10 +713,11 @@ function paint() {
 
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
-  if (await run('POST', '/api/items', { title: form.title.value })) form.title.value = '';
+  // Before the answer, so that it does not take the focus from where the person goes in the meantime
   form.title.focus();
+  if (await run('POST', '/api/items', { title: form.title.value })) form.title.value = '';
 });
-at('search').addEventListener('input', show);
+at('search').addEventListener('input', look);
 at('sorted').addEventListener('change', show);
 at('trash').addEventListener('click', () => {
   unfold(at('bin').hidden);
@@ -562,7 +764,8 @@ document.addEventListener('keydown', (e) => {
     at('help').showModal();
   }
   if (does === 'close') at('help').close();
-  if (does === 'fold') {
+  // The focus has not moved yet, so when the person keeps the note it stays where it is, also in a date that is only half typed
+  if (does === 'fold' && discard()) {
     const title = partOf(opened, 'title').element;
     // Before the focus leaves the due date, so that a date that is only half typed is not sent
     opened = null;
@@ -574,5 +777,9 @@ document.addEventListener('keydown', (e) => {
 at('help').addEventListener('close', () => before?.focus());
 device.addEventListener('change', paint);
 window.addEventListener('resize', fit);
+window.addEventListener('beforeunload', (e) => {
+  // The browser asks, in its own words
+  if (noteChanged()) e.preventDefault();
+});
 paint();
 run('GET');
