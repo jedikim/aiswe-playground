@@ -31,6 +31,16 @@ test('the list is the same after opening the file again, in the same order', asy
   assert.deepEqual(await open(file).read(), [bread, eggs]);
 });
 
+test('a title comes back exactly as it was, also with half of a surrogate pair', async () => {
+  const file = join(folder, 'titles.db');
+  const items = ['a\ud800b', '\udc00', '우유 \ud83d', '🥛', 'a\0b'].map((title, n) => ({ ...milk, id: `item-${n}`, title }));
+  await open(file).update(() => items);
+  assert.deepEqual(await open(file).read(), items);
+  // Read and written once more, as every change does with the whole list
+  await open(file).update((all) => [...all, eggs]);
+  assert.deepEqual(await open(file).read(), [...items, eggs]);
+});
+
 test('the file is a SQLite database, in a folder that is made when it is missing', async () => {
   const file = join(folder, 'not', 'there', 'items.db');
   await open(file).update(() => [milk]);
