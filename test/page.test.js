@@ -432,6 +432,28 @@ test('the password is not repeated on the page or in the console when the login 
   assert.deepEqual(logs.flatMap((l) => l.mock.calls), []);
 });
 
+test('the list loads without an error where there is no service worker, and where the browser refuses it', async (t) => {
+  const logs = ['log', 'info', 'warn', 'error', 'debug'].map((name) => t.mock.method(console, name, () => {}));
+  const loads = async (name) => {
+    const { byId } = await answered(t, name, json(200, [MILK]));
+    assert.equal(byId.items.children.length, 1);
+    assert.equal(byId.problem.textContent, '');
+    assert.deepEqual(logs.flatMap((l) => l.mock.calls), []);
+  };
+  assert.equal('serviceWorker' in navigator, false);
+  await loads('no-worker');
+
+  const registered = [];
+  const register = async (path) => {
+    registered.push(path);
+    throw new Error('The operation is insecure.');
+  };
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { register } });
+  t.after(() => delete navigator.serviceWorker);
+  await loads('refused-worker');
+  assert.deepEqual(registered, ['/sw.js']);
+});
+
 const BREAD = { id: 'b', title: 'Bread', done: true, due: '9999-01-01' };
 const inTrash = (item, gone = '2027-01-23T12:00:00.000Z') => ({ ...item, deleted: '2026-12-24T12:00:00.000Z', gone });
 

@@ -94,6 +94,13 @@ test('the module that tells how many tags fit is served', async () => {
   assert.match(await res.text(), /export function fits/);
 });
 
+test('the service worker is served as JavaScript', async () => {
+  const res = await fetch(`${home}/sw.js`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/javascript/);
+  assert.match(await res.text(), /addEventListener\('fetch'/);
+});
+
 test('the search field has a label and comes after the form and before the list, and its module is served', async () => {
   assert.match(await (await fetch(home)).text(), /<\/form>[^]*<label for="search">Search<\/label>[^]*<input id="search" type="search"[^]*<ul id="items">/);
   const res = await fetch(`${home}/search.js`);
@@ -1074,7 +1081,7 @@ test('no password is repeated in an answer or in the log', async (t) => {
 
 test('the page itself opens without the cookie', async (t) => {
   const { ask } = await locked(t);
-  for (const path of ['/', '/page.js', '/left.js', '/search.js', '/keys.js', '/fit.js', '/style.css']) assert.equal((await ask('GET', path)).status, 200, path);
+  for (const path of ['/', '/page.js', '/left.js', '/search.js', '/keys.js', '/fit.js', '/sw.js', '/style.css']) assert.equal((await ask('GET', path)).status, 200, path);
 });
 
 test('with a password no tag is put on or taken off without the cookie', async (t) => {

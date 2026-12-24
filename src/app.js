@@ -6,9 +6,11 @@ import { createGate } from './gate.js';
 import { add, addAll, change, expire, listed, ListError, remove, restore, search, tagged, trash } from './list.js';
 import { open } from './store.js';
 
-const PAGES = {
+/** The files of the page. public/sw.js has the same paths, to keep them on the device */
+export const PAGES = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/page.js': ['page.js', 'text/javascript; charset=utf-8'],
+  '/sw.js': ['sw.js', 'text/javascript; charset=utf-8'],
   '/left.js': ['left.js', 'text/javascript; charset=utf-8'],
   '/due.js': ['due.js', 'text/javascript; charset=utf-8'],
   '/search.js': ['search.js', 'text/javascript; charset=utf-8'],

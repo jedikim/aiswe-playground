@@ -576,3 +576,9 @@ device.addEventListener('change', paint);
 window.addEventListener('resize', fit);
 paint();
 run('GET');
+// Keeps the files of the page on the device. Browsers have this only on https:// and localhost
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {
+    // Then the page opens only with a network, as without a service worker
+  });
+}
