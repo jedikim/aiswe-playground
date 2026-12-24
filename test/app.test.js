@@ -509,6 +509,241 @@ test('deleting an item that repeats adds nothing', async (t) => {
   assert.deepEqual(await call('GET', '/api/items'), { status: 200, body: [] });
 });
 
+const CSV = { 'content-type': 'text/csv' };
+const MB = 1024 * 1024;
+
+/** An app of its own with an empty list, for files that go out and come in */
+async function fresh(t) {
+  const server = createApp({ file: join(await mkdtemp(join(folder, 'files-')), 'items.db') }).listen(0);
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const send = (method, path, body, headers = {}) =>
+    fetch(`http://127.0.0.1:${server.address().port}${path}`, { method, headers, ...(body === undefined ? {} : { body: typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body) }) });
+  const ask = async (...request) => {
+    const res = await send(...request);
+    return { status: res.status, body: await res.json() };
+  };
+  const good = async (...request) => {
+    const { status, body } = await ask(...request);
+    assert.equal(status, 200, JSON.stringify(body).slice(0, 200));
+    return body;
+  };
+  return {
+    server,
+    ask,
+    good,
+    list: () => good('GET', '/api/items'),
+    /** The exported file, as its bytes */
+    file: async (format) => {
+      const res = await send('GET', `/api/export?format=${format}`);
+      assert.equal(res.status, 200);
+      return { headers: res.headers, bytes: Buffer.from(await res.arrayBuffer()) };
+    },
+  };
+}
+
+/** The two kinds of files, each with what says so in the request that brings it */
+const KINDS = [['json', {}], ['csv', CSV]];
+
+/** Items with everything that an item can have, made one minute after the other */
+async function mixed(t, { good }) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-01-31T10:00:00.000Z') });
+  for (const title of ['Rent', 'Milk', 'Water the plants', 'Bread', 'Call home']) {
+    await good('POST', '/api/items', { title });
+    t.mock.timers.tick(60_000);
+  }
+  const [rent, milk, plants, bread] = await good('GET', '/api/items');
+  await good('PATCH', `/api/items/${rent.id}`, { due: '2026-01-31', repeat: 'monthly', tag: 'home' });
+  // Leaves one that is finished and repeated, and the next one: due on February 28, but on the 31st where there is one
+  await good('PATCH', `/api/items/${rent.id}`, { done: true, today: '2026-01-31' });
+  await good('PATCH', `/api/items/${milk.id}`, { done: true, tag: 'Shop' });
+  await good('PATCH', `/api/items/${milk.id}`, { tag: '우리 집' });
+  await good('PATCH', `/api/items/${plants.id}`, { due: '2026-02-01', repeat: 'weekly' });
+  const items = await good('PATCH', `/api/items/${bread.id}`, { due: '2026-12-31' });
+  assert.deepEqual(items.map((i) => [i.done, i.due, i.repeat, i.repeatDay, i.repeated]), [
+    [true, '2026-01-31', 'monthly', 31, true],
+    [true, undefined, undefined, undefined, undefined],
+    [false, '2026-02-01', 'weekly', undefined, undefined],
+    [false, '2026-12-31', undefined, undefined, undefined],
+    [false, undefined, undefined, undefined, undefined],
+    [false, '2026-02-28', 'monthly', 31, undefined],
+  ]);
+  return items;
+}
+
+test('the whole list is exported as a JSON file, in its order, without the trash, whatever is searched for', async (t) => {
+  const app = await fresh(t);
+  const items = await mixed(t, app);
+  const [gone] = items.splice(3, 1);
+  await app.good('DELETE', `/api/items/${gone.id}`);
+  for (const more of ['', '&q=milk', '&tag=home', '&q=none&tag=none']) {
+    const { headers, bytes } = await app.file(`json${more}`);
+    assert.equal(headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.equal(headers.get('content-disposition'), 'attachment; filename="todo.json"');
+    assert.deepEqual(JSON.parse(bytes), items);
+  }
+});
+
+test('the whole list is exported as a CSV file that Excel takes for UTF-8, without the trash, whatever is searched for', async (t) => {
+  const app = await fresh(t);
+  const [milk, bread, eggs] = await app.good('POST', '/api/import', [{ title: '우유' }, { title: 'Bread' }, { title: 'Eggs' }]).then((r) => r.items);
+  await app.good('DELETE', `/api/items/${bread.id}`);
+  for (const more of ['', '&q=bread', '&tag=none']) {
+    const { headers, bytes } = await app.file(`csv${more}`);
+    assert.equal(headers.get('content-type'), 'text/csv; charset=utf-8');
+    assert.equal(headers.get('content-disposition'), 'attachment; filename="todo.csv"');
+    assert.deepEqual([...bytes.subarray(0, 3)], [0xef, 0xbb, 0xbf]);
+    assert.deepEqual(bytes.subarray(3).toString().split('\r\n'), [
+      'id,title,done,created,due,tags,repeat,repeatDay,repeated',
+      `${milk.id},우유,false,${milk.created},,,,,`,
+      `${eggs.id},Eggs,false,${eggs.created},,,,,`,
+      '',
+    ]);
+  }
+});
+
+test('an export in no known format is refused', async (t) => {
+  const { ask } = await fresh(t);
+  for (const query of ['', '?format=', '?format=xml', '?format=constructor']) {
+    assert.deepEqual(await ask('GET', `/api/export${query}`), { status: 400, body: { error: 'Export it as json or csv.' } }, query);
+  }
+});
+
+test('an exported list is the same after it is imported into an empty one', async (t) => {
+  const from = await fresh(t);
+  const items = await mixed(t, from);
+  for (const [format, headers] of KINDS) {
+    const to = await fresh(t);
+    const { bytes } = await from.file(format);
+    assert.deepEqual(await to.good('POST', '/api/import', bytes, headers), { items, added: 6, skipped: 0 });
+    assert.deepEqual(await to.list(), items);
+  }
+});
+
+test('titles and tags with commas, quotes, line breaks, Korean and emoji come back from a CSV file as they were', async (t) => {
+  const texts = ['a, b', '"quoted"', 'two\nlines', 'two\r\nlines', '우유, "빵"', '🥛👨‍👩‍👧', '=1+1', '["a"]'];
+  const [from, to] = [await fresh(t), await fresh(t)];
+  for (const title of texts) {
+    const { id } = (await from.good('POST', '/api/items', { title })).at(-1);
+    for (const tag of texts) await from.good('PATCH', `/api/items/${id}`, { tag });
+  }
+  await to.good('POST', '/api/import', (await from.file('csv')).bytes, { 'content-type': 'Text/CSV; charset=utf-8' });
+  const items = await to.list();
+  assert.deepEqual(items.map((i) => i.title), texts);
+  for (const { tags } of items) assert.deepEqual(tags, texts);
+});
+
+test('imported items come after the list, which stays as it was, and a second time they are skipped', async (t) => {
+  const from = await fresh(t);
+  const items = await mixed(t, from);
+  for (const [format, headers] of KINDS) {
+    const to = await fresh(t);
+    await to.good('POST', '/api/items', { title: 'Eggs' });
+    const [eggs] = await to.good('PATCH', `/api/items/${(await to.list())[0].id}`, { done: true, tag: 'shop' });
+    const { bytes } = await from.file(format);
+    assert.deepEqual(await to.good('POST', '/api/import', bytes, headers), { items: [eggs, ...items], added: 6, skipped: 0 });
+    // What was changed since then is not overwritten either
+    const changed = await to.good('PATCH', `/api/items/${items[1].id}`, { title: 'Oat milk' });
+    assert.deepEqual(await to.good('POST', '/api/import', bytes, headers), { items: changed, added: 0, skipped: 6 });
+    assert.deepEqual(await to.list(), changed);
+  }
+});
+
+test('a file with something wrong adds nothing, and the answer says which item it is and why', async (t) => {
+  const { ask, good, list } = await fresh(t);
+  const kept = await good('POST', '/api/items', { title: 'Milk' });
+  for (const [body, headers, error] of [
+    [[{ title: 'Bread' }, { title: 'Eggs', due: '2026-02-30' }, { title: 'Rice' }], {}, 'Item 2: Pick a real date.'],
+    ['title,due\nBread,\nEggs,\nRice,2026-02-30\n', CSV, 'Item 3: Pick a real date.'],
+    ['title\n"Bread\n', CSV, 'A quote in the CSV is never closed.'],
+    ['name\nBread\n', CSV, 'The first line of the CSV needs a title column.'],
+    ['[{"title":"Bread"}', {}, 'Send JSON.'],
+    ['', {}, 'Send JSON.'],
+    // CSV, but nothing says so
+    ['title\nBread\n', {}, 'Send JSON.'],
+    [{ title: 'Bread' }, {}, 'Send a list of items.'],
+    // "빵" as Excel in Korean writes it when it is not told to use UTF-8
+    [Buffer.from([...Buffer.from('title\n'), 0xbb, 0xa7]), CSV, 'Save the file as UTF-8.'],
+  ]) {
+    assert.deepEqual(await ask('POST', '/api/import', body, headers), { status: 400, body: { error } });
+    assert.deepEqual(await list(), kept);
+  }
+});
+
+test('5,000 items can be imported at once and not one more', async (t) => {
+  const { ask, good, list } = await fresh(t);
+  const items = Array.from({ length: 5001 }, (_, n) => ({ title: `Item ${n}` }));
+  assert.deepEqual(await ask('POST', '/api/import', items), { status: 400, body: { error: 'Keep it to 5000 items at once.' } });
+  assert.deepEqual(await list(), []);
+  const { added, skipped } = await good('POST', '/api/import', items.slice(1));
+  assert.deepEqual([added, skipped, (await list()).length], [5000, 0, 5000]);
+});
+
+test('a file of 5 MB can be imported and not one byte more, and a much larger one still gets the answer', async (t) => {
+  const { ask, list } = await fresh(t);
+  const milk = '[{"title":"Milk"}]';
+  const refused = { status: 413, body: { error: 'Keep the file to 5 MB.' } };
+  assert.deepEqual(await ask('POST', '/api/import', milk.padEnd(5 * MB + 1)), refused);
+  // Too many bytes, though not too many letters
+  assert.deepEqual(await ask('POST', '/api/import', JSON.stringify(['가'.repeat(2 * MB)])), refused);
+  assert.deepEqual(await ask('POST', '/api/import', 'x'.repeat(50 * MB)), refused);
+  assert.deepEqual(await list(), []);
+  assert.equal((await ask('POST', '/api/import', milk.padEnd(5 * MB))).status, 200);
+  assert.deepEqual((await list()).map((i) => i.title), ['Milk']);
+});
+
+test('who sends the whole file before reading the answer, as a browser does, is told that it is too large', { timeout: 20_000 }, async (t) => {
+  const { server } = await fresh(t);
+  const req = http.request({ host: '127.0.0.1', port: server.address().port, method: 'POST', path: '/api/import' });
+  const answer = once(req, 'response');
+  for (let n = 0; n < 50; n++) await new Promise((done, failed) => req.write(Buffer.alloc(MB, 'x'), (e) => (e ? failed(e) : done())));
+  req.end();
+  const [res] = await answer;
+  res.resume();
+  assert.equal(res.statusCode, 413);
+});
+
+test('a letter of an imported file that arrives in two parts stays whole', async (t) => {
+  const { server, list } = await fresh(t);
+  const body = Buffer.from('title\n우유\n');
+  const middle = body.indexOf('우') + 1;
+  const req = http.request({ host: '127.0.0.1', port: server.address().port, method: 'POST', path: '/api/import', headers: CSV });
+  req.write(body.subarray(0, middle));
+  await once(server, 'request');
+  req.end(body.subarray(middle));
+  const [res] = await once(req, 'response');
+  res.resume();
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual((await list()).map((i) => i.title), ['우유']);
+});
+
+test('a CSV file with only titles adds one open item for each line, in its order', async (t) => {
+  const { good } = await fresh(t);
+  const { items, added, skipped } = await good('POST', '/api/import', 'title\r\nMilk\r\n우유\r\n"Bread, eggs"\r\n', CSV);
+  assert.deepEqual(items.map((i) => [i.title, i.done]), [['Milk', false], ['우유', false], ['Bread, eggs', false]]);
+  assert.deepEqual([added, skipped], [3, 0]);
+});
+
+test('an imported item that is in the trash gets an id of its own, once, and both can be in the list', async (t) => {
+  const { good, list, file } = await fresh(t);
+  const [milk] = await good('POST', '/api/items', { title: 'Milk' });
+  const { bytes } = await file('json');
+  await good('DELETE', `/api/items/${milk.id}`);
+  const trash = await good('GET', '/api/trash');
+
+  const { items, added, skipped } = await good('POST', '/api/import', bytes);
+  const [{ id }] = items;
+  assert.notEqual(id, milk.id);
+  assert.deepEqual([items, added, skipped], [[{ ...milk, id }], 1, 0]);
+  assert.deepEqual(await good('GET', '/api/trash'), trash);
+  assert.deepEqual(await good('POST', '/api/import', bytes), { items, added: 0, skipped: 1 });
+
+  assert.deepEqual(await good('POST', `/api/trash/${milk.id}/restore`), [...items, milk]);
+  // The new id is one that the other paths take
+  assert.deepEqual(await good('DELETE', `/api/items/${id}`), [milk]);
+  assert.deepEqual(await list(), [milk]);
+});
+
 const RIGHT = 'made-up horse';
 
 /** An app of its own that asks for a password */
@@ -578,6 +813,47 @@ test('with a password the trash is neither shown nor restored from without the c
   assert.deepEqual(await readFile(file), kept);
   assert.deepEqual((await good(...requests[0])).map((i) => i.id), [item.id]);
   assert.deepEqual(await good(...requests[1]), [item]);
+});
+
+test('with a password nothing is exported or imported without the cookie', async (t) => {
+  const { file, ask, enter } = await locked(t);
+  const cookie = await enter();
+  assert.equal((await ask('POST', '/api/items', { cookie, body: { title: 'Milk' } })).status, 200);
+  const kept = await readFile(file);
+  const requests = [
+    ['GET', '/api/export?format=json'],
+    ['GET', '/api/export?format=csv'],
+    ['POST', '/api/import', [{ title: 'Bread' }]],
+  ];
+  for (const headers of [{}, { cookie: `${cookie.split('=')[0]}=made-up` }]) {
+    for (const [method, path, body] of requests) {
+      const { status, text } = await ask(method, path, { ...headers, body });
+      assert.deepEqual({ status, body: JSON.parse(text) }, { status: 401, body: { error: 'Enter the password first.' } }, `${method} ${path}`);
+    }
+  }
+  assert.deepEqual(await readFile(file), kept);
+  for (const [method, path, body] of requests) {
+    const { status, text } = await ask(method, path, { cookie, body });
+    assert.equal(status, 200);
+    assert.match(text, /Milk/);
+  }
+  assert.deepEqual(JSON.parse((await ask('GET', '/api/items', { cookie })).text).map((i) => i.title), ['Milk', 'Bread']);
+});
+
+test('only a file may be larger than 10,000 characters', async (t) => {
+  const { ask, enter } = await locked(t);
+  const cookie = await enter();
+  const [{ id }] = JSON.parse((await ask('POST', '/api/items', { cookie, body: { title: 'Milk' } })).text);
+  const large = (body) => JSON.stringify(body).padEnd(10_001);
+  for (const [method, path, body] of [
+    ['POST', '/api/items', { title: 'Bread' }],
+    ['PATCH', `/api/items/${id}`, { title: 'Bread' }],
+    ['POST', '/api/login', { password: RIGHT }],
+  ]) {
+    assert.equal((await ask(method, path, { cookie, body: large(body) })).status, 413, `${method} ${path}`);
+    assert.equal((await ask(method, path, { cookie, body: large(body).slice(0, -1) })).status, 200, `${method} ${path}`);
+  }
+  assert.equal((await ask('POST', '/api/import', { cookie, body: large([{ title: 'Eggs' }]) })).status, 200);
 });
 
 test('the cookie from the right password opens the list, also next to other cookies', async (t) => {
