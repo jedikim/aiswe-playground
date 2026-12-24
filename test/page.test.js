@@ -3162,7 +3162,7 @@ test('of three waiting changes the second is refused: the others are made on the
   assert.deepEqual([it.told(), it.rows(), it.says()], [['Complete "Bread" was not made: No.'], [['Milk', true], ['Bread', false], ['Tea', true]], ['1 item left', '', '']]);
 });
 
-test('a notice stays through what works, what is refused, a reload and the password, until its own button is pressed', async (t) => {
+test('a notice stays through what works, what is refused and a reload, until its own button is pressed', async (t) => {
   const it = await withRefused(t, { Milk: 'No.', Bread: 'Not this.' });
   const told = ['Complete "Milk" was not made: No.', 'Complete "Bread" was not made: Not this.'];
   const lines = [...it.byId.rejected.children];
@@ -3396,6 +3396,22 @@ for (const [when, times, begin] of [
     assert.equal(net.asked, times + 1);
   });
 }
+
+test('why a change that cannot wait was not made stays when the server refuses the list after it, and when that comes', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  await it.open();
+  it.net = gone;
+  await pick(due(it.unfold('Milk')), '9999-01-01');
+  it.tick('Milk');
+  assert.deepEqual([it.byId.offline.textContent, it.kept().length], [NOTICE, 1]);
+  // The tick is kept, so there is nothing to say about it. The next one cannot be
+  await it.add('');
+  const net = refusing(it, 2);
+  await it.back(net);
+  assert.deepEqual([net.asked, it.byId.problem.textContent, it.byId.offline.textContent], [2, 'Write something first.', '']);
+  await it.pass(3000);
+  assert.deepEqual([net.asked, it.byId.problem.textContent, it.kept()], [3, 'Write something first.', []]);
+});
 
 test('the list is asked for again and again only while changes wait, and not when the server wants the password', async (t) => {
   const it = onTheWay(t, item('Milk'));
@@ -3743,6 +3759,8 @@ async function tabs(t, count, ...items) {
     const tab = { byId, document: page(byId), window: element(), timers: new Map(), closed: false };
     for (const [name, f] of Object.entries(hands(tab))) tab[name] = (...given) => running.run(tab, f, ...given);
     tab.hear = (key) => running.run(tab, () => tab.window.on.storage({ key }));
+    /** Makes the page ask for the list, whether it is online or not */
+    tab.ask = () => running.run(tab, () => tab.window.on.offline());
     tab.press = (button) => running.run(tab, () => button.on.click());
     tab.enter = () => running.run(tab, () => byId.login.on.submit({ preventDefault() {} }));
     it.tabs.push(tab);
@@ -3886,6 +3904,24 @@ test('a tab that is offline is back as soon as another one has got the list, and
   assert.deepEqual([it.shows(), JSON.parse(it.stored.list)[0].done], [shown, true]);
 });
 
+test('a list that one tab has asked for before another one changes something is not shown when it comes after that', async (t) => {
+  const it = await tabs(t, 2, item('Milk'));
+  const [one, two] = it.tabs;
+  const slow = Promise.withResolvers();
+  it.net = async (path, options) => {
+    const got = await it.server.answer(path, options);
+    if (it.who() === 1) await slow.promise;
+    return got;
+  };
+  two.ask();
+  await it.settle();
+  one.tick('Milk');
+  await it.settle();
+  slow.resolve();
+  await it.settle();
+  assert.deepEqual([it.asked, one.rows(), two.rows(), JSON.parse(it.stored.list)[0].done], [[0, 1, 1], [['Milk', true]], [['Milk', true]], true]);
+});
+
 test('when an older list was the last to be stored, both tabs still end up with the one of the server', async (t) => {
   const it = await tabs(t, 2, item('Milk'));
   const old = it.stored.list;
@@ -3896,8 +3932,12 @@ test('when an older list was the last to be stored, both tabs still end up with 
   it.stored.list = old;
   for (const tab of it.tabs) tab.hear('list');
   assert.deepEqual([one.rows(), two.rows()], twice([['Milk', false]]));
+  // Also when the server refuses it at first
+  it.net = json(500, { error: 'Something went wrong.' });
   await it.pass();
-  assert.deepEqual([one.rows(), two.rows(), JSON.parse(it.stored.list)[0].done], [[['Milk', true]], [['Milk', true]], true]);
+  it.net = null;
+  await it.pass();
+  assert.deepEqual([it.shows(), JSON.parse(it.stored.list)[0].done], [twice([[['Milk', true]], ['All done', '', ''], [], '']), true]);
 });
 
 test('when the server wants the password while two tabs send, no change is lost, and all are sent once and in order after it is entered in one', async (t) => {
