@@ -69,6 +69,17 @@ test('the search field has a label and comes after the form and before the list,
   assert.match(await res.text(), /export function search/);
 });
 
+test('the buttons of the tags have a name, are hidden at first, and come before the list in what the password hides, and their module is served', async () => {
+  assert.match(await (await fetch(home)).text(), /<div id="list">[^]*<div id="tags" role="group" aria-label="Filter by tag" hidden><\/div>[^]*<ul id="items">/);
+  // A display of its own would show them in spite of hidden
+  const css = await (await fetch(`${home}/style.css`)).text();
+  assert.doesNotMatch(css, /#tags(?=[\s,{])[^{}]*\{[^}]*(?<![\w-])display:/);
+  const res = await fetch(`${home}/tags.js`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/javascript/);
+  assert.match(await res.text(), /export function tagged/);
+});
+
 test('the password form has a label and is hidden at first, and what it takes the place of is together', async () => {
   const html = await (await fetch(home)).text();
   assert.match(html, /<\/header>\s*<form id="login" hidden>\s*<label for="password">Password<\/label>\s*<div class="row">\s*<input id="password" type="password" autocomplete="current-password" \/>\s*<button type="submit">Enter<\/button>\s*<\/div>\s*<\/form>/);
