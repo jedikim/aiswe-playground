@@ -46,7 +46,8 @@ function before(file) {
   // The database itself may have this name
   if (basename(file) === 'items.json') return undefined;
   try {
-    return JSON.parse(readFileSync(join(dirname(file), 'items.json'), 'utf8'));
+    // Fatal: reading it as 'utf8' would turn broken bytes into U+FFFD without an error, and the takeover happens only once
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(join(dirname(file), 'items.json'))));
   } catch (e) {
     if (e.code === 'ENOENT') return undefined;
     throw e;

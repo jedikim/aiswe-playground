@@ -111,6 +111,20 @@ test('an items.json that cannot be taken over is an error every time, until it i
   }
 });
 
+test('an items.json with bytes that are not UTF-8 is an error, not a title with other letters', async () => {
+  const items = [bread, { ...milk, title: 'abc' }];
+  const { old, file } = await used(items);
+  const good = await readFile(old);
+  const broken = Buffer.from(good);
+  broken[broken.indexOf('abc') + 1] = 0xff;
+  await writeFile(old, broken);
+  assert.throws(() => open(file), { code: 'ERR_ENCODING_INVALID_ENCODED_DATA' });
+  assert.throws(() => open(file), { code: 'ERR_ENCODING_INVALID_ENCODED_DATA' });
+  assert.deepEqual(await readFile(old), broken);
+  await writeFile(old, good);
+  assert.deepEqual(await open(file).read(), items);
+});
+
 test('items that are already in the database stay, after the old ones', async () => {
   const { old, file } = await used([milk, bread]);
   await rm(old);
