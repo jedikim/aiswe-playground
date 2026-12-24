@@ -15,7 +15,7 @@ let items = [];
 let picked = [];
 /** The id of the item that shows its fields, or null */
 let opened = null;
-/** The note that is being written, or null: the id of its item, which is the open one, the note that the person began with or last saved, the text and the cursor as they were when the rows were last made, and whether it is being saved */
+/** The note that is being written, or null: the id of its item, which is the open one, the saved note as the person last saw it, the text and the cursor as they were when the rows were last made, and whether it is being saved. `clash` is the number of the save that was refused because somebody else had changed the note, as long as the person has not chosen one of the two, or else 0 */
 let editing = null;
 /** What can have the focus in the list, in its order: the element, the id of its item and the name of the part of the item it is */
 let parts = [];
@@ -241,7 +241,7 @@ function editOf(item) {
   button.addEventListener('click', () => {
     button.focus();
     const note = item.note ?? '';
-    editing = { id: item.id, note, text: note, start: note.length, end: note.length, saving: false };
+    editing = { id: item.id, note, text: note, start: note.length, end: note.length, saving: false, clash: 0 };
     show();
     partOf(item.id, 'note').element.focus();
   });
@@ -249,7 +249,7 @@ function editOf(item) {
   return button;
 }
 
-/** Whether the field for a note is open and has another text in it than the note that the person began with or last saved */
+/** Whether the field for a note is open and has another text in it than the saved note as the person last saw it */
 function noteChanged() {
   if (!editing) return false;
   const text = partOf(editing.id, 'note')?.element.value ?? editing.text;
@@ -262,30 +262,62 @@ const discard = () => !noteChanged() || confirm('Discard the changes to this not
 
 /** Closes the field for a note. The focus goes to the button that opens it, unless the person has gone somewhere else */
 function leaveNote(id) {
-  const here = ['note', 'save note', 'cancel note'].some((name) => partOf(id, name)?.element === document.activeElement);
+  const here = ['note', 'saved note', 'save note', 'use saved', 'cancel note'].some((name) => partOf(id, name)?.element === document.activeElement);
   editing = null;
   show();
   if (here) partOf(id, 'edit note').element.focus();
 }
 
-/** The field for the note that is being written, and the buttons that save it or leave it as it was */
+/** The note that somebody else has saved, to choose between that and the one in the field. The page can put the focus on it, the Tab key passes it by */
+function savedOf(item) {
+  const all = document.createElement('div');
+  const name = document.createElement('div');
+  name.textContent = editing.note ? 'Saved note' : 'No saved note';
+  all.className = 'saved';
+  all.tabIndex = -1;
+  all.setAttribute('role', 'group');
+  all.setAttribute('aria-label', `${name.textContent} for ${item.title}`);
+  part(item, 'saved note', all);
+  all.append(name);
+  // Not the note in the list, which can be a newer one that the person has not seen
+  if (editing.note) all.append(noteOf({ ...item, note: editing.note }));
+  return all;
+}
+
+/** The field for the note that is being written, and the buttons that save it or leave it as it was. When somebody else has changed the note, also that one and the button that takes it */
 function writingOf(item) {
   const field = document.createElement('textarea');
   const buttons = document.createElement('div');
   const save = document.createElement('button');
+  const use = document.createElement('button');
   const cancel = document.createElement('button');
   const send = async () => {
     const mine = editing;
     if (mine.saving) return;
     mine.saving = true;
     const note = field.value;
-    const saved = await run('PATCH', `/api/items/${item.id}`, { note });
+    const asked = ++sent;
+    const refusal = await attempt(asked, 'PATCH', `/api/items/${item.id}`, { note, noteWas: mine.note });
+    const clash = refusal?.status === 409;
+    // Only the list has the note of somebody else. Asking for it belongs to the save, and is not newer than what the person did since
+    const failure = clash ? await attempt(asked, 'GET') : refusal;
     mine.saving = false;
-    if (!saved) return;
+    if (failure) return;
     // Not what was sent: the server takes nothing but spaces for no note
     mine.note = items.find((i) => i.id === item.id)?.note ?? '';
+    mine.clash = clash ? asked : 0;
+    // The list that came after it has taken the reason away
+    if (clash) tell(asked, refusal.message);
+    if (editing !== mine) return;
     // What the person wrote after it was sent is not saved yet
-    if (editing === mine && mine.text === note) leaveNote(item.id);
+    if (!clash && mine.text === note) {
+      leaveNote(item.id);
+      return;
+    }
+    const here = clash && ['save note', 'use saved'].some((name) => partOf(item.id, name)?.element === document.activeElement);
+    show();
+    // Pressing Enter once more would choose before the person has read the saved note
+    if (here) partOf(item.id, 'saved note').element.focus();
   };
   // No maxLength: the browser would cut a long text that is pasted without a word, and the server says why it refuses it
   field.value = editing.text;
@@ -294,15 +326,26 @@ function writingOf(item) {
   field.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' || !(e.ctrlKey || e.metaKey) || e.isComposing) return;
     e.preventDefault();
-    send();
+    // Keys that are held down for too long do not choose between two notes
+    if (!e.repeat) send();
   });
   buttons.className = 'row';
   save.type = 'button';
-  save.textContent = 'Save';
-  save.setAttribute('aria-label', `Save note for ${item.title}`);
+  save.textContent = editing.clash ? 'Save mine' : 'Save';
+  save.setAttribute('aria-label', editing.clash ? `Save mine as note for ${item.title}` : `Save note for ${item.title}`);
   save.addEventListener('click', () => {
     save.focus();
     send();
+  });
+  use.type = 'button';
+  use.textContent = 'Use saved';
+  use.setAttribute('aria-label', `Use saved note for ${item.title}`);
+  use.addEventListener('click', () => {
+    use.focus();
+    // The other choice was sent already, and cannot be taken back
+    if (editing.saving) return;
+    tell(editing.clash, '');
+    leaveNote(item.id);
   });
   cancel.type = 'button';
   cancel.textContent = 'Cancel';
@@ -313,10 +356,12 @@ function writingOf(item) {
     else field.focus();
   });
   part(item, 'note', field);
+  const saved = editing.clash ? [savedOf(item)] : [];
   part(item, 'save note', save);
+  if (editing.clash) part(item, 'use saved', use);
   part(item, 'cancel note', cancel);
-  buttons.append(save, cancel);
-  return [field, buttons];
+  buttons.append(save, ...(editing.clash ? [use] : []), cancel);
+  return [field, ...saved, buttons];
 }
 
 /** What only the open item has: its note with the button that changes it, or the field while it is being written, and the other fields and the button that deletes it */
@@ -525,24 +570,28 @@ function accepted(mine) {
   tell(mine, '');
 }
 
-/** Shows the list the server answered with, after `until` when that is given, or what went wrong. A list asked for before an accepted change is out of date, so nothing is done with it */
-async function run(method, path = '/api/items', body, until) {
-  const mine = ++sent;
+/** Shows the list the server answered with, after `until` when that is given, or what went wrong. A list asked for before an accepted change is out of date, so nothing is done with it. `mine` is the number of the request, or of the one that it belongs to. Answers with the error when it went wrong, or null */
+async function attempt(mine, method, path = '/api/items', body, until) {
   const known = changes;
   const outdated = () => method === 'GET' && changes !== known;
   try {
     const got = await (method === 'GET' ? call : change)(method, path, body);
-    if (outdated()) return true;
+    if (outdated()) return null;
     if (method !== 'GET') changes++;
     items = got;
     if (until) await until;
     accepted(mine);
-    return true;
+    return null;
   } catch (e) {
-    if (outdated()) return true;
+    if (outdated()) return null;
     failed(mine, e);
-    return false;
+    return e;
   }
+}
+
+/** Makes a request with a number of its own, and answers whether it went well */
+async function run(...request) {
+  return !(await attempt(++sent, ...request));
 }
 
 /** Adds the items in a file to the list, and shows how many were new, or what went wrong */

@@ -110,6 +110,9 @@ test('the field for a note is as wide as the item and several lines high, and it
   for (const rule of ['flex: 1 1 100%', 'min-height: 10rem', 'resize: none']) assert.ok(field.includes(` ${rule};`), rule);
   const [, buttons] = css.match(/\nli > \.row \{([^}]*)\}/);
   for (const rule of ['flex: 1 1 100%', 'flex-wrap: wrap']) assert.ok(buttons.includes(` ${rule};`), rule);
+  // The note of somebody else has a line of its own between the two, and gets as narrow as the page
+  const [, saved] = css.match(/\n\.saved \{([^}]*)\}/);
+  for (const rule of ['flex: 1 1 100%', 'min-width: 0']) assert.ok(saved.includes(` ${rule};`), rule);
 });
 
 test('the module that finds the addresses in a note is served', async () => {

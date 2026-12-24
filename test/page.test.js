@@ -1612,7 +1612,7 @@ test('the focus stays on the same link of a note when the answer to something el
 
 const noteButton = (li) => li.children.find((e) => /^(Add|Edit) note$/.test(e.textContent));
 const noteField = (li) => li.children.find((e) => e.tagName === 'TEXTAREA');
-/** Save and Cancel, when the note of the item is being written */
+/** Save and Cancel, when the note of the item is being written. When somebody else has changed it, Use saved is between them */
 const noteEnds = (li) => li.children.find((e) => e.className === 'row')?.children ?? [];
 /** Opens the field for the note of an item, puts this text in it when there is one, and gives the field */
 async function writeNote(page, name, text) {
@@ -1647,7 +1647,7 @@ const leave = () => {
 };
 /** The ways on the page to lose what is written in the note of Report */
 const waysOut = (page) => ({
-  Cancel: () => click(noteEnds(page.li('Report'))[1]),
+  Cancel: () => click(noteEnds(page.li('Report')).at(-1)),
   Esc() {
     noteField(page.li('Report')).focus();
     assert.equal(press('Escape'), 1);
@@ -1702,12 +1702,14 @@ test('Save, Ctrl+Enter and Cmd+Enter save the note once, and show it with its li
     ctrl: async () => assert.equal(await enter(noteField(page.li('Report')), { ctrlKey: true }), 1),
     cmd: async () => assert.equal(await enter(noteField(page.li('Report')), { metaKey: true }), 1),
   };
+  let noteWas = '';
   for (const [name, save] of Object.entries(ways)) {
     page.asked.length = 0;
     const note = ` ${name}\n\n"${PAGE_A}" 메모 😀\n`;
     await writeNote(page, 'Report', note);
     await save();
-    assert.deepEqual(page.asked, [patch('Report', { note })], name);
+    assert.deepEqual(page.asked, [patch('Report', { note, noteWas })], name);
+    noteWas = note;
     const li = page.li('Report');
     assert.equal(isOpen(li), true);
     assert.deepEqual([noteField(li), noteEnds(li)], [undefined, []]);
@@ -1738,7 +1740,7 @@ test('saving nothing but spaces takes the note off, and the focus is on the butt
     page.asked.length = 0;
     await writeNote(page, 'Report', note);
     await click(noteEnds(page.li('Report'))[0]);
-    assert.deepEqual(page.asked, [patch('Report', { note })]);
+    assert.deepEqual(page.asked, [patch('Report', { note, noteWas: 'Rye' })]);
     const li = page.li('Report');
     assert.deepEqual([noteIn(li), noteField(li), noteButton(li).textContent], [undefined, undefined, 'Add note']);
     focused(noteButton(li));
@@ -1908,7 +1910,7 @@ test('while a note is being saved it is not sent again, also when the rows were 
   await click(noteEnds(page.li('Report'))[0]);
   await enter(noteField(page.li('Report')), { ctrlKey: true });
   await answer();
-  assert.deepEqual(page.asked, [patch('Report', { note: 'Oat' })]);
+  assert.deepEqual(page.asked, [patch('Report', { note: 'Oat', noteWas: '' })]);
   assert.equal(noteIn(page.li('Report')).children[0].textContent, 'Oat');
   focused(noteButton(page.li('Report')));
 });
@@ -1926,7 +1928,7 @@ test('what is written while the note is being saved stays in the field, and the 
   await enter(noteField(page.li('Report')), { ctrlKey: true });
   page.byId.search.focus();
   await answer();
-  assert.deepEqual(page.asked.map(({ body }) => body), [{ note: 'Oat' }, { note: 'Oat and rye' }]);
+  assert.deepEqual(page.asked.map(({ body }) => body), [{ note: 'Oat', noteWas: '' }, { note: 'Oat and rye', noteWas: 'Oat' }]);
   assert.equal(noteIn(page.li('Report')).children[0].textContent, 'Oat and rye');
   focused(page.byId.search);
 });
@@ -2237,6 +2239,356 @@ test('/, n and ? are typed in the field for a note', async (t) => {
   }
 });
 
+const CHANGED = 'Somebody else changed this note.';
+/** Somebody else changes an item, and the page does not hear of it */
+const elsewhere = (name, body) => fetch(`/api/items/${name}`, { method: 'PATCH', body: JSON.stringify(body) });
+/** The note that the server has for an item, or undefined when there is none */
+const stored = async (name) => (await (await fetch('/api/items', { method: 'GET' })).json()).find((i) => i.id === name).note;
+/** The place next to the field with the note of somebody else, or undefined when there is no such place */
+const savedIn = (li) => li.children.find((e) => e.className === 'saved');
+/** What that place says: its name, and the note when there is one */
+const savedText = (li) => savedIn(li)?.children.map((one) => inside(one).map((e) => e.textContent ?? '').join(''));
+const MINE = ' Mine\n\n"가" 😀\n';
+/** A page where the person wrote MINE as the note of Report, somebody else made `theirs` of it in the meantime, and Save was refused. The cursor is around "ine" */
+async function clashing(t, theirs = 'Rye', note = 'Oat') {
+  const page = await withTags(t, item('Milk', ['home']), withNote('Report', note));
+  const person = answering(t);
+  (await writeNote(page, 'Report', MINE)).setSelectionRange(2, 5);
+  await elsewhere('Report', { note: theirs });
+  await click(noteEnds(page.li('Report'))[0]);
+  assert.equal(page.byId.problem.textContent, CHANGED);
+  page.asked.length = 0;
+  return { page, person };
+}
+
+test('a note that somebody else changed is not written over: the page says so, keeps the text in its field to the letter, and shows the saved note under it', async (t) => {
+  for (const [note, theirs] of [
+    ['Oat', `  Rye\n\n<b>x</b> "${PAGE_A}"\r\n`],
+    ['', 'Rye'],
+    // The field shows both of these as the same
+    ['Oat\r\nTea', 'Oat\nTea'],
+    ['Oat', ''],
+  ]) {
+    for (const way of ['Save', 'keys']) {
+      const message = `${JSON.stringify([note, theirs])} ${way}`;
+      const page = await withTags(t, item('Milk'), withNote('Report', note));
+      const field = await writeNote(page, 'Report', MINE);
+      field.setSelectionRange(2, 5);
+      await elsewhere('Report', { note: theirs });
+      page.asked.length = 0;
+      if (way === 'keys') await enter(field, { ctrlKey: true });
+      else await click(noteEnds(page.li('Report'))[0]);
+
+      assert.deepEqual(page.asked, [patch('Report', { note: MINE, noteWas: note })], message);
+      assert.equal((await stored('Report')) ?? '', theirs, message);
+      assert.equal(page.byId.problem.textContent, CHANGED, message);
+      const li = page.li('Report');
+      assert.deepEqual(textIn(noteField(li)), [MINE, 2, 5], message);
+      const name = theirs ? 'Saved note' : 'No saved note';
+      assert.deepEqual(savedText(li), theirs ? [name, theirs] : [name], message);
+      assert.deepEqual([savedIn(li).attributes.role, savedIn(li).attributes['aria-label']], ['group', `${name} for Report`]);
+      // The place that keeps line breaks and spaces, in the style sheet
+      if (theirs) assert.equal(savedIn(li).children[1].className, 'note');
+      assert.deepEqual(linksIn(li).map((e) => e.href), theirs.includes(PAGE_A) ? [PAGE_A] : []);
+      assert.deepEqual(noteEnds(li).map((e) => [e.type, e.textContent, e.attributes['aria-label']]), [
+        ['button', 'Save mine', 'Save mine as note for Report'],
+        ['button', 'Use saved', 'Use saved note for Report'],
+        ['button', 'Cancel', 'Cancel note for Report'],
+      ]);
+      assert.deepEqual(li.children.slice(1, 4).map((e) => e.className ?? e.tagName), ['TEXTAREA', 'saved', 'row']);
+      // Not on the button that would write over the saved note. Without a tabIndex a browser would not put it there
+      assert.equal(savedIn(li).tabIndex, -1);
+      focused(way === 'keys' ? noteField(li) : savedIn(li), message);
+    }
+  }
+});
+
+test('the note that is sent along is the one that the person began with, also when the list has brought a newer one', async (t) => {
+  const page = await withTags(t, item('Milk'), withNote('Report', 'Oat'));
+  await writeNote(page, 'Report', MINE);
+  await elsewhere('Report', { note: 'Rye' });
+  page.asked.length = 0;
+  box(page.li('Milk')).on.change();
+  await settled();
+  // Nothing is said before the note is saved
+  assert.deepEqual([page.byId.problem.textContent, savedIn(page.li('Report'))], ['', undefined]);
+  await click(noteEnds(page.li('Report'))[0]);
+  assert.deepEqual(page.asked.at(-1), patch('Report', { note: MINE, noteWas: 'Oat' }));
+  assert.equal(page.byId.problem.textContent, CHANGED);
+  assert.deepEqual(savedText(page.li('Report')), ['Saved note', 'Rye']);
+});
+
+test('Save mine saves what is in the field over the note that is shown, and the focus is on the button that edits it', async (t) => {
+  for (const theirs of ['Rye\r\n', '']) {
+    for (const [mine, button] of [[MINE, 'Edit note'], [`${MINE}${theirs}`, 'Edit note'], [' ', 'Add note']]) {
+      for (const way of ['press', 'Safari', 'keys']) {
+        const message = JSON.stringify([theirs, mine, way]);
+        const { page, person } = await clashing(t, theirs);
+        // The person can put the two together by hand first
+        noteField(page.li('Report')).value = mine;
+        const text = noteField(page.li('Report')).value;
+        if (way === 'keys') {
+          noteField(page.li('Report')).focus();
+          await enter(noteField(page.li('Report')), { ctrlKey: true });
+        } else await click(noteEnds(page.li('Report'))[0], way === 'Safari');
+        assert.deepEqual(page.asked, [patch('Report', { note: text, noteWas: theirs })], message);
+        assert.equal(await stored('Report'), text.trim() ? text : undefined, message);
+        const li = page.li('Report');
+        assert.deepEqual([noteField(li), savedIn(li), noteButton(li).textContent], [undefined, undefined, button], message);
+        assert.equal(noteIn(li)?.children[0].textContent, text.trim() ? text : undefined, message);
+        focused(noteButton(li), message);
+        assert.deepEqual([page.byId.problem.textContent, person.asked, leave()], ['', [], 0], message);
+      }
+    }
+  }
+});
+
+test('Use saved closes the field and shows the saved note without a request or a question, and the focus is on the button that edits it', async (t) => {
+  for (const [theirs, button] of [['Rye', 'Edit note'], ['', 'Add note']]) {
+    for (const safari of [false, true]) {
+      const { page, person } = await clashing(t, theirs);
+      const before = globalThis.fetch.mock.callCount();
+      await click(noteEnds(page.li('Report'))[1], safari);
+      assert.equal(globalThis.fetch.mock.callCount(), before);
+      const li = page.li('Report');
+      assert.equal(isOpen(li), true);
+      assert.deepEqual([noteField(li), savedIn(li), noteButton(li).textContent], [undefined, undefined, button]);
+      assert.equal(noteIn(li)?.children[0].textContent, theirs || undefined);
+      focused(noteButton(li));
+      // There is nothing left to choose
+      assert.deepEqual([page.byId.problem.textContent, person.asked, leave()], ['', [], 0]);
+
+      // The next time it is an ordinary note again
+      const field = await writeNote(page, 'Report');
+      assert.equal(field.value, theirs);
+      assert.deepEqual(noteEnds(page.li('Report')).map((e) => e.textContent), ['Save', 'Cancel']);
+      await enter(field, { ctrlKey: true });
+      assert.deepEqual(page.asked, [patch('Report', { note: theirs, noteWas: theirs })]);
+    }
+  }
+});
+
+test('when the note changes once more before Save mine, the newer one is shown and the text is still in the field', async (t) => {
+  const { page } = await clashing(t);
+  let noteWas = 'Rye';
+  for (const theirs of ['Rye and tea', '', 'Tea']) {
+    await elsewhere('Report', { note: theirs });
+    page.asked.length = 0;
+    await click(noteEnds(page.li('Report'))[0]);
+    assert.deepEqual(page.asked, [patch('Report', { note: MINE, noteWas })], theirs);
+    assert.equal((await stored('Report')) ?? '', theirs);
+    assert.equal(page.byId.problem.textContent, CHANGED, theirs);
+    const li = page.li('Report');
+    assert.deepEqual(savedText(li), theirs ? ['Saved note', theirs] : ['No saved note'], theirs);
+    assert.deepEqual(textIn(noteField(li)), [MINE, 2, 5], theirs);
+    focused(savedIn(li), theirs);
+    noteWas = theirs;
+  }
+  await click(noteEnds(page.li('Report'))[0]);
+  assert.equal(await stored('Report'), MINE);
+  assert.equal(noteIn(page.li('Report')).children[0].textContent, MINE);
+});
+
+test('both notes, the cursor and the focus stay when the rows are made again', async (t) => {
+  const { page, person } = await clashing(t, `Rye ${PAGE_A}`);
+  const li = () => page.li('Report');
+  const steps = {
+    async tick() {
+      box(page.li('Milk')).on.change();
+      await settled();
+    },
+    // What is shown is what the person chooses about, so a newer note does not take its place without a word
+    async 'a newer note'() {
+      await elsewhere('Report', { note: 'Tea' });
+      box(page.li('Milk')).on.change();
+      await settled();
+    },
+    search: () => page.type('report'),
+    'search again': () => page.type(''),
+    sort: () => page.sort(true),
+  };
+  const places = {
+    field: () => noteField(li()),
+    'saved note': () => savedIn(li()),
+    link: () => linksIn(li())[0],
+    'Save mine': () => noteEnds(li())[0],
+    'Use saved': () => noteEnds(li())[1],
+    Cancel: () => noteEnds(li())[2],
+    'search box': () => page.byId.search,
+  };
+  for (const [step, go] of Object.entries(steps)) {
+    for (const [place, get] of Object.entries(places)) {
+      const old = noteField(li());
+      get().focus();
+      await go();
+      assert.equal(noteField(li()) === old, false, step);
+      focused(get(), `${step}, ${place}`);
+      assert.deepEqual(textIn(noteField(li())), [MINE, 2, 5], step);
+      assert.deepEqual(savedText(li()), ['Saved note', `Rye ${PAGE_A}`], step);
+    }
+  }
+  assert.deepEqual(person.asked, []);
+
+  // The newer note is not written over either
+  await click(noteEnds(li())[0]);
+  assert.equal(await stored('Report'), 'Tea');
+  assert.deepEqual(savedText(li()), ['Saved note', 'Tea']);
+});
+
+test('a note is saved when somebody else changed only the title, the date or the tags of its item', async (t) => {
+  for (const [change, now] of [[{ title: 'Report 2' }], [{ due: '9999-01-01' }], [{ tag: 'work' }, { tags: ['work'] }]]) {
+    const page = await withTags(t, item('Milk'), withNote('Report', 'Oat'));
+    await writeNote(page, 'Report', MINE);
+    await elsewhere('Report', change);
+    await click(noteEnds(page.li('Report'))[0]);
+    assert.equal(page.byId.problem.textContent, '');
+    const found = (await (await fetch('/api/items', { method: 'GET' })).json())[1];
+    assert.deepEqual(found, { ...withNote('Report', MINE), ...(now ?? change) });
+    const li = page.byId.items.children[1];
+    assert.deepEqual([title(li).textContent, noteIn(li).children[0].textContent], [found.title, MINE]);
+    focused(noteButton(li));
+  }
+});
+
+test('before the person has chosen, every way out asks: no leaves both notes as they are, yes leaves the saved one', async (t) => {
+  for (const way of ['Cancel', 'Esc', 'title', 'another']) {
+    const { page, person } = await clashing(t);
+    assert.equal(leave(), 1, way);
+    await waysOut(page)[way]();
+    assert.equal(person.asked.length, 1, way);
+    const li = page.li('Report');
+    assert.deepEqual(page.byId.items.children.map(isOpen), [false, true], way);
+    assert.deepEqual([textIn(noteField(li)), savedText(li)], [[MINE, 2, 5], ['Saved note', 'Rye']], way);
+    focused(noteField(li), way);
+
+    person.yes = true;
+    await waysOut(page)[way]();
+    assert.equal(person.asked.length, 2, way);
+    assert.equal(savedIn(page.li('Report')), undefined, way);
+    assert.equal(leave(), 0, way);
+    assert.equal(noteIn(page.open('Report')).children[0].textContent, 'Rye', way);
+    assert.deepEqual(page.asked, [], way);
+  }
+});
+
+test('keys that are held down do not write over the note of somebody else', async (t) => {
+  const { page } = await clashing(t);
+  const field = noteField(page.li('Report'));
+  field.focus();
+  for (const more of [{ ctrlKey: true }, { metaKey: true }]) assert.equal(await enter(field, { ...more, repeat: true }), 1);
+  assert.deepEqual(page.asked, []);
+  assert.deepEqual(textIn(noteField(page.li('Report'))), [MINE, 2, 5]);
+  assert.equal(await stored('Report'), 'Rye');
+});
+
+test('while Save mine is awaited nothing else is chosen, and what is written in the meantime stays in an ordinary field', async (t) => {
+  const { page } = await clashing(t);
+  const answer = hold(t, 'note');
+  await click(noteEnds(page.li('Report'))[0]);
+  await click(noteEnds(page.li('Report'))[0]);
+  await click(noteEnds(page.li('Report'))[1]);
+  assert.deepEqual(savedText(page.li('Report')), ['Saved note', 'Rye']);
+  noteField(page.li('Report')).focus();
+  noteField(page.li('Report')).value = `${MINE}more`;
+  await answer();
+  assert.deepEqual(page.asked, [patch('Report', { note: MINE, noteWas: 'Rye' })]);
+  const li = page.li('Report');
+  assert.equal(savedIn(li), undefined);
+  assert.deepEqual(noteEnds(li).map((e) => e.textContent), ['Save', 'Cancel']);
+  assert.equal(noteField(li).value, `${MINE}more`);
+  focused(noteField(li));
+
+  await enter(noteField(li), { ctrlKey: true });
+  assert.deepEqual(page.asked.at(-1), patch('Report', { note: `${MINE}more`, noteWas: MINE }));
+  assert.equal(await stored('Report'), `${MINE}more`);
+});
+
+test('what the person does while the page asks for the note of somebody else is not undone', async (t) => {
+  /** `soon` is done before the note is refused. The answer that the page then waits for is the list */
+  const begin = async (soon) => {
+    const page = await withTags(t, item('Milk'), withNote('Report', 'Oat'));
+    const person = answering(t);
+    await writeNote(page, 'Report', MINE);
+    await elsewhere('Report', { note: 'Rye' });
+    const answer = hold(t);
+    const refuse = hold(t, 'note');
+    await click(noteEnds(page.li('Report'))[0]);
+    await soon?.(page);
+    await refuse();
+    assert.equal(savedIn(page.li('Report')), undefined);
+    return { page, person, answer };
+  };
+  // A later refusal keeps its reason, whether it was asked for before or after the page asked for the list, and also when one of the notes is chosen
+  const wrongTag = (page) => page.put('Report', ' ');
+  let page, person, answer;
+  for (const early of [true, false]) {
+    ({ page, answer } = await (early ? begin(wrongTag) : begin()));
+    if (!early) await wrongTag(page);
+    await answer();
+    assert.deepEqual(savedText(page.li('Report')), ['Saved note', 'Rye']);
+    assert.equal(page.byId.problem.textContent, 'Write something first.', `early: ${early}`);
+    await click(noteEnds(page.li('Report'))[1]);
+    assert.equal(page.byId.problem.textContent, 'Write something first.', `early: ${early}`);
+  }
+
+  // A later change takes the reason away, and makes the list that was asked for out of date
+  ({ page, answer } = await begin());
+  assert.equal(page.byId.problem.textContent, CHANGED);
+  page.byId.search.focus();
+  box(page.li('Milk')).on.change();
+  await settled();
+  await answer();
+  assert.equal(box(page.li('Milk')).checked, false);
+  assert.deepEqual(savedText(page.li('Report')), ['Saved note', 'Rye']);
+  assert.equal(page.byId.problem.textContent, CHANGED);
+  focused(page.byId.search);
+
+  // The field was closed and opened again: it has the note that was in the list then
+  ({ page, person, answer } = await begin());
+  person.yes = true;
+  await waysOut(page).Cancel();
+  await writeNote(page, 'Report', 'Tea');
+  noteEnds(page.li('Report'))[0].focus();
+  await answer();
+  assert.deepEqual([noteField(page.li('Report')).value, savedIn(page.li('Report'))], ['Tea', undefined]);
+  focused(noteEnds(page.li('Report'))[0]);
+  await click(noteEnds(page.li('Report'))[0]);
+  assert.equal(await stored('Report'), 'Rye');
+  assert.deepEqual(savedText(page.li('Report')), ['Saved note', 'Rye']);
+});
+
+test('when the list cannot be asked for after the refusal, the text stays in its field and Save tries again', async (t) => {
+  const page = await withTags(t, item('Milk'), withNote('Report', 'Oat'));
+  (await writeNote(page, 'Report', MINE)).setSelectionRange(2, 5);
+  await elsewhere('Report', { note: 'Rye' });
+  const server = globalThis.fetch;
+  let down = true;
+  t.mock.method(globalThis, 'fetch', (path, options) => (down && options.method === 'GET' ? json(500, { error: 'Something went wrong.' })() : server(path, options)));
+  await click(noteEnds(page.li('Report'))[0]);
+  assert.equal(page.byId.problem.textContent, 'Something went wrong.');
+  assert.deepEqual([textIn(noteField(page.li('Report'))), savedIn(page.li('Report'))], [[MINE, 2, 5], undefined]);
+  focused(noteEnds(page.li('Report'))[0]);
+
+  down = false;
+  await click(noteEnds(page.li('Report'))[0]);
+  assert.equal(await stored('Report'), 'Rye');
+  assert.equal(page.byId.problem.textContent, CHANGED);
+  assert.deepEqual(savedText(page.li('Report')), ['Saved note', 'Rye']);
+});
+
+test('both notes are there when an item comes back that the search no longer found with its new note', async (t) => {
+  const page = await withTags(t, item('Milk'), withNote('Report', 'Oat'));
+  await writeNote(page, 'Report', MINE);
+  page.type('oat');
+  await elsewhere('Report', { note: 'Rye' });
+  await click(noteEnds(page.li('Report'))[0]);
+  assert.deepEqual(page.titles(), []);
+  assert.equal(page.byId.problem.textContent, CHANGED);
+  page.type('');
+  assert.equal(noteField(page.li('Report')).value, MINE);
+  assert.deepEqual(savedText(page.li('Report')), ['Saved note', 'Rye']);
+});
+
 test('the focus stays on the due date when that moves the item to another place',async (t) => {
   const page = await withTags(t, item('Milk', null, '9999-01-02'), item('Report', null, '9999-01-01'));
   page.sort(true);
@@ -2385,7 +2737,7 @@ async function typeAndPress(page, name, value, target) {
   target().focus();
   await settled();
 }
-/** Holds back the answers to requests whose body has this key, and this value when that is given, until the function that it gives is called */
+/** Holds back the answers to requests whose body has this key, and this value when that is given, or without a key those to requests for the list, until the function that it gives is called */
 function hold(t, key, value) {
   const server = globalThis.fetch;
   let answer;
@@ -2393,7 +2745,7 @@ function hold(t, key, value) {
   t.mock.method(globalThis, 'fetch', async (path, options) => {
     const got = await server(path, options);
     const body = JSON.parse(options.body ?? '{}');
-    if (key in body && (value === undefined || body[key] === value)) await held;
+    if (key ? key in body && (value === undefined || body[key] === value) : options.method === 'GET') await held;
     return got;
   });
   return async () => {
