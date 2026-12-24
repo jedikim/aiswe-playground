@@ -414,6 +414,8 @@ test('the password is asked for again when the server stops knowing the browser'
 });
 
 test('the password is not repeated on the page or in the console when the login goes wrong', async (t) => {
+  // Offline the page would ask again after the end of the test
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const logs = ['log', 'info', 'warn', 'error', 'debug'].map((name) => t.mock.method(console, name, () => {}));
   const { byId, enter, locked } = await answered(t,'quiet', refused);
   const broken = [
@@ -896,6 +898,9 @@ async function open(t, stored, dark) {
     return { ok: true, json: async () => [] };
   });
   const device = browser(stored, dark);
+  // The tests that open the page like this compare all that is stored, and are not about the list
+  const { setItem } = localStorage;
+  localStorage.setItem = (key, value) => key !== 'list' && setItem(key, value);
   globalThis.document = page(byId, root);
   t.after(() => delete globalThis.document);
   await import(`../public/page.js?theme${++opened}`);
@@ -2124,6 +2129,7 @@ const UNREACHED = {
   gone,
   silent,
   'a page of a proxy': async () => ({ ok: true, status: 200, json: async () => JSON.parse('<p>Log in</p>') }),
+  'JSON of a proxy': json(200, { message: 'Sign in' }),
   'an error of a proxy': json(502, { error: 'Bad gateway' }),
   'an error without a reason': json(404, { message: 'no route' }),
 };
@@ -2260,6 +2266,8 @@ for (const [kind, answer] of Object.entries(UNREACHED)) {
     await pass(30_000);
     assert.equal(page.byId.offline.textContent, NOTICE);
     assert.ok(net.asked.length >= 3 && net.asked.every((one) => one === 'GET /api/items'), net.asked.join());
+    assert.equal(page.byId.problem.textContent, NOT_MADE);
+    assert.deepEqual([page.titles(), kept().map((i) => i.title)], [['Milk'], ['Milk']]);
 
     // The longest wait: the server is back right after the page has asked
     const before = net.asked.length;
@@ -2329,6 +2337,96 @@ test('a request for the list that ends after a later one was answered does not p
     await pass(100);
     assert.equal(page.byId.offline.textContent, '');
   }
+});
+
+for (const [kind, lose] of Object.entries({
+  'the list': () => window.on.offline(),
+  'a change': (byId) => byId.add.on.submit({ preventDefault() {} }),
+  'the trash': (byId) => byId.trash.on.click(),
+})) {
+  test(`an answer to an older request does not end the offline state that a later one began: ${kind}`, async (t) => {
+    const pass = stopped(t);
+    const page = await withTags(t, item('Milk'));
+    const net = network(t);
+    const slow = Promise.withResolvers();
+    net.is(() => slow.promise);
+    window.on.offline();
+    net.is(gone);
+    lose(page.byId);
+    await settled();
+    assert.equal(page.byId.offline.textContent, NOTICE);
+
+    slow.resolve(json(200, [MILK, TEA])());
+    await settled();
+    assert.deepEqual([page.byId.offline.textContent, page.titles()], [NOTICE, ['Milk']]);
+    net.asked.length = 0;
+    await pass(10_000);
+    assert.ok(net.asked.length >= 2, net.asked.join());
+    assert.equal(page.byId.offline.textContent, NOTICE);
+    net.is(json(200, [MILK, TEA]));
+    await pass(10_000);
+    assert.deepEqual([page.byId.offline.textContent, page.titles()], ['', ['Milk', 'Tea']]);
+  });
+}
+
+test('an import that is answered after the page went offline shows its list, and the page goes on asking', async (t) => {
+  const pass = stopped(t);
+  const { byId, titles } = await withTags(t, item('Milk'));
+  const net = network(t);
+  // Answered while the page waits before it asks again, and while it is asking
+  for (const wait of [1000, 4000]) {
+    const slow = Promise.withResolvers();
+    net.is(() => slow.promise);
+    byId.file.files = [new File(['[]'], 'todo.json')];
+    byId.file.on.change();
+    await settled();
+    net.is(gone);
+    window.on.offline();
+    await settled();
+    net.is(silent);
+    await pass(wait);
+    slow.resolve(json(200, { items: [MILK, TEA], added: 1, skipped: 0 })());
+    await settled();
+    assert.deepEqual([byId.offline.textContent, byId.imported.textContent, titles()], [NOTICE, 'Added 1, skipped 0.', ['Milk', 'Tea']]);
+    assert.equal(byId.file.disabled, true);
+
+    net.is(json(200, [MILK]));
+    await pass(9900);
+    assert.deepEqual([byId.offline.textContent, titles()], ['', ['Milk']], String(wait));
+  }
+});
+
+for (const [name, wrong, act] of [
+  ['the trash', { message: 'Sign in' }, (byId) => byId.trash.on.click()],
+  ['restoring', { message: 'Sign in' }, (byId) => byId.deleted.children[0].children[2].on.click()],
+  ['an import', [], (byId) => {
+    byId.file.files = [new File(['[]'], 'todo.json')];
+    byId.file.on.change();
+  }],
+]) {
+  test(`JSON that is not from the app is no answer, and leaves the list: ${name}`, async (t) => {
+    stopped(t);
+    const { byId, titles } = await withTags(t, item('Milk'));
+    const net = network(t);
+    if (name === 'restoring') {
+      net.is(json(200, [inTrash(BREAD)]));
+      await click(byId.trash);
+    }
+    net.is(json(200, wrong));
+    act(byId);
+    await settled();
+    assert.deepEqual([byId.offline.textContent, byId.problem.textContent], [NOTICE, name === 'the trash' ? '' : NOT_MADE]);
+    assert.deepEqual([titles(), kept().map((i) => i.title), byId.bin.hidden, byId.imported.textContent], [['Milk'], ['Milk'], true, '']);
+  });
+}
+
+test('a list that was last seen empty is stored too, and the page starts with it when the server cannot be reached', async (t) => {
+  stopped(t);
+  const stored = {};
+  await startWith(t, stored, async () => json(200, [])());
+  assert.deepEqual(stored, { list: '[]' });
+  const byId = await startWith(t, stored, gone);
+  assert.deepEqual([byId.offline.textContent, byId.left.hidden, byId.empty.hidden], [NOTICE, true, false]);
 });
 
 test('offline, what needs the server is switched off and points to the text that says why, until the server is back', async (t) => {
@@ -2461,6 +2559,79 @@ test('when the server is back and wants the password the list is hidden, and sta
   await settled();
   assert.equal(byId.list.hidden, false);
   assert.deepEqual([names(byId), byId.offline.textContent, byId.problem.textContent], [['Milk'], NOTICE, '']);
+});
+
+const LOCKED_NOTICE = 'You are offline: the server cannot be reached.';
+
+test('a password that does not reach the server puts the page offline with the list hidden, and opens it when the server is back', async (t) => {
+  const pass = stopped(t);
+  let answer = refused;
+  const asked = [];
+  const byId = await startWith(t, { list: JSON.stringify([MILK]) }, async (path, options) => {
+    asked.push(`${options.method} ${path}`);
+    return answer(path, options);
+  });
+  const locked = (on) => assert.deepEqual([byId.login.hidden, byId.add.hidden, byId.list.hidden], [!on, on, on]);
+  const enter = async () => {
+    byId.password.value = TYPED;
+    byId.login.on.submit({ preventDefault() {} });
+    await settled();
+  };
+  locked(true);
+  assert.equal(byId.offline.textContent, '');
+
+  for (const lost of [
+    async () => {
+      throw new TypeError(`Failed to send ${TYPED}`);
+    },
+    json(200, { message: `Hello ${TYPED}` }),
+    json(502, { error: `No route for ${TYPED}` }),
+  ]) {
+    answer = lost;
+    await enter();
+    locked(true);
+    assert.deepEqual([byId.offline.textContent, byId.problem.textContent], [LOCKED_NOTICE, 'Something went wrong.']);
+    for (const [id, { textContent = '' }] of Object.entries(byId)) assert.equal(textContent.includes(TYPED), false, id);
+    asked.length = 0;
+    await pass(10_000);
+    assert.ok(asked.length >= 2 && asked.every((one) => one === 'GET /api/items'), asked.join());
+    assert.equal(byId.offline.textContent, LOCKED_NOTICE);
+
+    answer = refused;
+    await pass(9900);
+    locked(true);
+    assert.deepEqual([byId.offline.textContent, byId.problem.textContent], ['', 'Enter the password first.']);
+  }
+
+  answer = async (path) => (path === '/api/login' ? json(200, {}) : json(200, [MILK, TEA]))();
+  await enter();
+  locked(false);
+  assert.deepEqual([names(byId), byId.offline.textContent, byId.problem.textContent], [['Milk', 'Tea'], '', '']);
+});
+
+test('while offline a wrong password ends the notice and keeps its reason, and a right one says that the list is the last seen', async (t) => {
+  const pass = stopped(t);
+  let answer = refused;
+  const byId = await startWith(t, { list: JSON.stringify([MILK]) }, async (...request) => answer(...request));
+  const enter = async () => {
+    byId.login.on.submit({ preventDefault() {} });
+    await settled();
+  };
+  answer = gone;
+  await enter();
+  answer = json(401, { error: 'Wrong password.' });
+  await enter();
+  assert.deepEqual([byId.offline.textContent, byId.problem.textContent], ['', 'Wrong password.']);
+  answer = refused;
+  await pass(10_000);
+  assert.equal(byId.problem.textContent, 'Wrong password.');
+
+  answer = gone;
+  await enter();
+  assert.equal(byId.offline.textContent, LOCKED_NOTICE);
+  answer = async (path) => (path === '/api/login' ? json(200, {}) : gone)();
+  await enter();
+  assert.deepEqual([byId.list.hidden, names(byId), byId.offline.textContent], [false, ['Milk'], NOTICE]);
 });
 
 test('the trash that cannot be reached closes, and the page is offline without a second message', async (t) => {

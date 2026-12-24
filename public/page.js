@@ -42,6 +42,12 @@ const LARGEST_FILE = 5 * 1024 * 1024;
 const LIMIT = 5000;
 const AGAIN = 3000;
 
+/** Whether this is what the app answers when it accepts a request: the list or the trash, the list in an object for an import, and an empty object for the password */
+function fromApp(path, got) {
+  if (path === '/api/login') return Object.keys(got).length === 0;
+  return Array.isArray(path === '/api/import' ? got.items : got);
+}
+
 /** What the server answers. A file is sent as it is, anything else as JSON. When the server refuses, the error has its reason and its status. When it cannot be reached, the error is marked as `unreached`, and has a message only for a change: that the page is offline is said elsewhere */
 async function call(method, path, body) {
   const file = body instanceof File;
@@ -54,7 +60,7 @@ async function call(method, path, body) {
   }).catch(() => null);
   const got = await res?.json().catch(() => null);
   // The app gives a reason with every refusal, and no status over 500. Anything else comes from something in between, such as a proxy
-  if (!got || (!res.ok && (!got.error || res.status > 500))) {
+  if (!got || (res.ok ? !fromApp(path, got) : !got.error || res.status > 500)) {
     throw Object.assign(new Error(method === 'GET' ? '' : 'The server cannot be reached, so the change was not made.'), { unreached: true });
   }
   if (!res.ok) throw Object.assign(new Error(got.error), { status: res.status });
@@ -67,8 +73,7 @@ function keep(got) {
   seen = true;
   const text = JSON.stringify(got);
   try {
-    // An empty list is not written where there is none
-    if (text !== (localStorage.getItem('list') ?? '[]')) localStorage.setItem('list', text);
+    if (text !== localStorage.getItem('list')) localStorage.setItem('list', text);
   } catch {
     // Then the page has no list, or an older one, when it is opened without the server
   }
@@ -90,6 +95,7 @@ function lock(on) {
   if (on) unfold(false);
   // What is hidden has no width, so what was measured in the meantime is wrong
   else fit();
+  notice();
 }
 
 /** Remembers an element of a row, so that the focus finds its way back when the row is made again */
@@ -415,13 +421,23 @@ function tell(mine, problem) {
   at('problem').textContent = problem;
 }
 
+/** Says that the page is offline when it is, and which list this is unless that is hidden */
+function notice() {
+  const list = seen ? 'This is the list as last seen.' : 'No items are stored on this device.';
+  at('offline').textContent = offline ? `You are offline: the server cannot be reached.${at('list').hidden ? '' : ` ${list}`}` : '';
+}
+
 /** What asks for the list again while offline */
 let timer;
 
 /** Takes note of whether the server was reached, and answers whether that is new. While it is not, the page says so, has the list as last seen, switches off what needs the server, and asks for the list again and again */
 function reached(on) {
   clearTimeout(timer);
-  if (!on) timer = setTimeout(() => run('GET'), AGAIN);
+  if (!on) {
+    timer = setTimeout(() => run('GET'), AGAIN);
+    // Whatever was sent until now is older than this
+    read = ++sent;
+  }
   if (offline !== on) return false;
   offline = !on;
   if (offline) {
@@ -436,7 +452,7 @@ function reached(on) {
       // Then there is no list to show
     }
   }
-  at('offline').textContent = offline ? `You are offline: the server cannot be reached. ${seen ? 'This is the list as last seen.' : 'No items are stored on this device.'}` : '';
+  notice();
   at('needs').textContent = offline ? 'Due dates, repeats, tags, the trash, downloads and adding from a file need the server.' : '';
   needing(at('trash'), at('file'));
   for (const link of at('export').children) {
@@ -463,7 +479,7 @@ function failed(mine, e) {
 
 /** How many changes the server has accepted */
 let changes = 0;
-/** The last request for the list that was answered with it */
+/** The number of the last request that brought the list, or a later one from when the server could not be reached. What was sent before it says nothing new about either */
 let read = 0;
 /** The last change, done when the server has answered it */
 let last = Promise.resolve();
@@ -483,13 +499,13 @@ function showAll() {
   at('empty').hidden = !seen || items.length > 0;
 }
 
-/** Shows the list after a request that went well */
-function accepted() {
-  reached(true);
+/** Shows the list after a request that went well. When that was sent before the page went offline, the page stays so and asks again */
+function accepted(mine) {
+  reached(!offline || mine >= read);
   showAll();
 }
 
-/** Shows the list the server answered with, after `until` when that is given, or what went wrong. A list asked for before an accepted change, or before a list that is here already, is out of date, so nothing is done with it */
+/** Shows the list the server answered with, after `until` when that is given, or what went wrong. A list asked for before an accepted change, before a list that is here already, or before the page went offline, is out of date, so nothing is done with it */
 async function run(method, path = '/api/items', body, until) {
   const mine = ++sent;
   const known = changes;
@@ -501,7 +517,7 @@ async function run(method, path = '/api/items', body, until) {
     else changes++;
     keep(got);
     if (until) await until;
-    accepted();
+    accepted(mine);
     // The page also asks for the list by itself, and nobody may have read yet why a change was not made
     if (method !== 'GET') tell(mine, '');
     return true;
@@ -529,7 +545,7 @@ async function bring(file) {
     const got = await change('POST', '/api/import', file);
     changes++;
     keep(got.items);
-    accepted();
+    accepted(mine);
     tell(mine, '');
     at('imported').textContent = `Added ${got.added}, skipped ${got.skipped}.`;
   } catch (e) {
@@ -586,6 +602,7 @@ at('login').addEventListener('submit', async (e) => {
   } catch (e) {
     // Without a status it is not the server's own reason, and could quote what was sent
     at('problem').textContent = e.status ? e.message : 'Something went wrong.';
+    if (reached(!e.unreached)) showAll();
     at('password').focus();
     return;
   }

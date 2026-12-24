@@ -123,7 +123,7 @@ test('the buttons of the tags have a name, are hidden at first, and come before 
 test('the password form has a label and is hidden at first, and what it takes the place of is together', async () => {
   const html = await (await fetch(home)).text();
   assert.match(html, /<\/header>\s*<form id="login" hidden>\s*<label for="password">Password<\/label>\s*<div class="row">\s*<input id="password" type="password" autocomplete="current-password" \/>\s*<button type="submit">Enter<\/button>\s*<\/div>\s*<\/form>/);
-  assert.match(html, /<form id="add">[^]*<\/form>\s*<p id="problem" role="alert"><\/p>\s*<div id="list">[^]*id="search"[^]*id="left"[^]*id="items"[^]*id="empty"[^]*<\/div>\s*<dialog id="help"[^]*<\/dialog>\s*<\/main>/);
+  assert.match(html, /<form id="add">[^]*<\/form>\s*<p id="problem" role="alert"><\/p>\s*<p id="offline" role="status"><\/p>\s*<div id="list">[^]*id="search"[^]*id="left"[^]*id="items"[^]*id="empty"[^]*<\/div>\s*<dialog id="help"[^]*<\/dialog>\s*<\/main>/);
 });
 
 test('the trash is closed at first and comes after the list, in the part that the password form takes the place of', async () => {
@@ -138,8 +138,8 @@ test('the links that download the list and the field for a file, with its label,
   assert.match(after, /<label for="file">[^<]+<\/label>\s*<div class="row">\s*<input id="file" type="file" accept="\.json,\.csv" \/>\s*<\/div>\s*<p id="imported" role="status"><\/p>\s*$/);
 });
 
-test('the offline notice is a status next to what went wrong, wraps in the page and covers nothing, and what is switched off looks so', async () => {
-  assert.match(await (await fetch(home)).text(), /<p id="problem" role="alert"><\/p>\s*<div id="list">\s*<p id="offline" role="status"><\/p>\s*<p id="needs"><\/p>/);
+test('the offline notice is a status next to what went wrong, also while the password is asked for, wraps in the page and covers nothing, and what is switched off looks so', async () => {
+  assert.match(await (await fetch(home)).text(), /<p id="problem" role="alert"><\/p>\s*<p id="offline" role="status"><\/p>\s*<div id="list">\s*<p id="needs"><\/p>/);
   const css = await (await fetch(`${home}/style.css`)).text();
   for (const name of ['offline', 'needs']) {
     const rules = [...css.matchAll(new RegExp(`#${name}\\b[^{}]*\\{([^}]*)\\}`, 'g'))].map(([, rule]) => rule).join('');
