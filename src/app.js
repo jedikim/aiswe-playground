@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
-import { add, change, ListError, remove } from './list.js';
+import { add, change, ListError, remove, search } from './list.js';
 import { open } from './store.js';
 
 const PAGES = {
@@ -25,12 +25,12 @@ async function sent(req) {
   throw new ListError(400, 'Send JSON.');
 }
 
-/** GET /api/items, POST /api/items, PATCH and DELETE /api/items/<id>. Each answers with the whole list */
+/** GET /api/items, POST /api/items, PATCH and DELETE /api/items/<id>. Each answers with the whole list, only GET with ?q= leaves out what does not match */
 export function createApp({ file }) {
   const store = open(file);
-  const answer = async (req, path) => {
+  const answer = async (req, path, query) => {
     if (path === '/api/items') {
-      if (req.method === 'GET') return store.read();
+      if (req.method === 'GET') return search(await store.read(), query.get('q'));
       if (req.method === 'POST') {
         const input = await sent(req);
         return store.update((items) => add(items, input, { id: randomUUID(), now: new Date().toISOString() }));
@@ -45,12 +45,13 @@ export function createApp({ file }) {
     throw new ListError(404, 'Nothing here.');
   };
   return http.createServer(async (req, res) => {
-    const path = req.url.split('?')[0];
+    const [path, ...rest] = req.url.split('?');
+    const query = new URLSearchParams(rest.join('?'));
     const page = req.method === 'GET' && Object.hasOwn(PAGES, path) && PAGES[path];
     const reply = (status, type, body) => res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' }).end(body);
     try {
       if (page) return reply(200, page[1], await readFile(new URL(`../public/${page[0]}`, import.meta.url)));
-      reply(200, 'application/json', JSON.stringify(await answer(req, path)));
+      reply(200, 'application/json', JSON.stringify(await answer(req, path, query)));
     } catch (e) {
       const known = e instanceof ListError;
       if (!known) console.error(e);
