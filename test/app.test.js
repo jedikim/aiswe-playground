@@ -75,9 +75,19 @@ test('a title looks like text, goes on to the next line instead of being cut, an
 test('the line under the title is one line that hides what does not fit, unless the page lets it wrap, and nothing in it gets narrower', async () => {
   const css = await (await fetch(`${home}/style.css`)).text();
   const [, line] = css.match(/\n\.summary \{([^}]*)\}/);
-  for (const rule of ['flex-wrap: nowrap', 'white-space: nowrap', 'overflow: hidden', 'min-width: 0', 'font-size: 0.875rem']) assert.ok(line.includes(` ${rule};`), rule);
+  for (const rule of ['flex-wrap: nowrap', 'white-space: nowrap', 'overflow: hidden', 'min-width: 0']) assert.ok(line.includes(` ${rule};`), rule);
   assert.match(css, /\n\.summary\.wraps \{\s*flex-wrap: wrap;\s*\}/);
   assert.match(css, /\n\.summary > \* \{\s*flex: none;\s*\}/);
+});
+
+test('on a phone 375px wide the longest date, a repeat, the mark of a note and the count of ten tags fit in the line under the title', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  const [, line] = css.match(/\n\.summary \{([^}]*)\}/);
+  const pixels = (rule) => 16 * line.match(new RegExp(` ${rule}: ([\\d.]+)rem;`))[1];
+  // How wide Overdue (bold), May 31, 2026, Monthly, Note and +10 are in DejaVu Sans at 14px, and the line itself in Chromium
+  const texts = [66.9, 95.8, 56.1, 33.1, 29.6];
+  const needed = (texts.reduce((sum, width) => sum + width) * pixels('font-size')) / 14 + (texts.length - 1) * pixels('column-gap');
+  assert.ok(needed <= 304.6, `${needed}px`);
 });
 
 test('the tags of an open item and the form for a new one get as narrow as the page, and the form goes below the tags before it gets narrower', async () => {

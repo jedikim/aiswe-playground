@@ -107,16 +107,16 @@ li {
   text-align: left;
   overflow-wrap: anywhere;
 }
-/* One line, unless the page finds that even without tags it is too narrow. The page takes out the tags that do not fit, and measures them at their full width for it. Smaller than the title, so that on a phone 375px wide there is room for an overdue date, a repeat, the mark of a note and the count of the tags */
+/* One line, unless the page finds that even without tags it is too narrow. The page takes out the tags that do not fit, and measures them at their full width for it. Smaller than the title, so that on a phone 375px wide there is room for an overdue date, a repeat, the mark of a note and the count of the tags, also in a wide font such as DejaVu Sans */
 .summary {
   display: flex;
   grid-column: 2;
   flex-wrap: nowrap;
-  column-gap: 0.75rem;
+  column-gap: 0.625rem;
   min-width: 0;
   overflow: hidden;
   color: var(--quiet);
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
   white-space: nowrap;
 }
 .summary.wraps {
