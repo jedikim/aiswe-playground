@@ -115,6 +115,15 @@ test('the field for a note is as wide as the item and several lines high, and it
   for (const rule of ['flex: 1 1 100%', 'min-width: 0']) assert.ok(saved.includes(` ${rule};`), rule);
 });
 
+test('on a phone the buttons to choose between two notes are below each other, and Save and Cancel by themselves are not', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  const [, width, rules] = css.match(/\n@media \(max-width: (\d+)rem\) \{\n\s*\.saved \+ \.row \{([^}]*)\}\n\}/);
+  // The wide phones too, but not a window where they fit next to each other with room to spare
+  assert.ok(width * 16 >= 430 && width * 16 <= 600, `${width}rem`);
+  assert.ok(rules.includes(' flex-direction: column;'));
+  assert.equal(css.match(/flex-direction/g).length, 1);
+});
+
 test('the module that finds the addresses in a note is served', async () => {
   const res = await fetch(`${home}/links.js`);
   assert.equal(res.status, 200);
