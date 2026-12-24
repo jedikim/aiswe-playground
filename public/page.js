@@ -73,7 +73,12 @@ async function call(method, path, body) {
 function keep(got) {
   items = got;
   seen = true;
-  const text = JSON.stringify(got);
+  save();
+}
+
+/** Writes the list to the device, unless the same is there already */
+function save() {
+  const text = JSON.stringify(items);
   try {
     if (text !== localStorage.getItem('list')) localStorage.setItem('list', text);
   } catch {
@@ -434,12 +439,17 @@ function show() {
 /** How many requests were sent, and which of them gave the reason that is on the page, or 0 when there is none */
 let sent = 0;
 let refused = 0;
+/** Whether that reason is why the list did not come */
+let listless = false;
 
-/** Says what went wrong with a request, or '' for nothing. An earlier one can end last, and then the reason of the later one stays */
-function tell(mine, problem) {
+/** Says what went wrong with a request, or '' for nothing. An earlier one can end last, and then the reason of the later one stays. `list` is whether it was a request for the list */
+function tell(mine, problem, list = false) {
   if (mine < refused) return;
+  // The page can ask for the list again and again, and a screen reader would read the same each time
+  const same = list && listless && at('problem').textContent === problem;
   refused = problem ? mine : 0;
-  at('problem').textContent = problem;
+  listless = list;
+  if (!same) at('problem').textContent = problem;
 }
 
 /** Says that the page is offline when it is, and which list this is unless that is hidden */
@@ -449,7 +459,7 @@ function notice() {
   at('offline').textContent = offline ? `You are offline: the server cannot be reached.${at('list').hidden ? '' : ` ${list}`}` : '';
 }
 
-/** What asks for the list again while offline */
+/** What asks for the list again, while offline or while changes wait */
 let timer;
 
 /** Takes note of whether the server was reached with the request that has this number, and answers whether that is new. While it is not, the page says so, has the list as last seen, switches off what needs the server, and asks for the list again and again */
@@ -487,9 +497,9 @@ function reached(on, mine) {
   return true;
 }
 
-/** Shows what went wrong with a request, and asks for the password when the server wants it */
-function failed(mine, e) {
-  if (e.message) tell(mine, e.message);
+/** Shows what went wrong with a request, and asks for the password when the server wants it. `list` is whether it was a request for the list */
+function failed(mine, e, list) {
+  if (e.message) tell(mine, e.message, list);
   const news = reached(!e.unreached, mine);
   if (news) showAll();
   if (e.status === 401) {
@@ -498,6 +508,9 @@ function failed(mine, e) {
   } else if (news && !offline) {
     // The server is back, but this answer did not bring the list
     run('GET');
+  } else if (!offline && unsent().length) {
+    // They are sent when the list comes, and nobody else may ask for it
+    timer = setTimeout(() => run('GET'), AGAIN);
   }
 }
 
@@ -515,15 +528,16 @@ function inLine(job) {
   return done;
 }
 
-/** Sends a change in its turn. `unanswered` is called when there is no answer, before the next change has its turn */
+/** Sends a change in its turn, after what waits from before it. `unanswered` is called when there is no answer, before the next change has its turn, with the key that keeps the place of this one among those that wait */
 function change(method, path, body, unanswered) {
+  // Now and not in its turn: until then a later one can be stored
+  const key = newKey(unsent());
   return inLine(async () => {
     try {
-      // One that waits can be from before this one, which would overtake it
-      if (offline && unsent().length) throw unreached(method);
+      await deliverTo(key);
       return await call(method, path, body);
     } catch (e) {
-      if (e.unreached) unanswered?.();
+      if (e.unreached) unanswered?.(key);
       throw e;
     }
   });
@@ -563,40 +577,51 @@ function hold(mine, key, one) {
 /** Makes a change that can wait: an item that is added, ticked, unticked or deleted. The server gets it at once, unless it cannot be reached or others wait already. Then the change is kept on the device. Answers whether it was made or is kept */
 async function make(one) {
   const before = unsent();
-  // Now and not when it is stored: while this one is on its way to the server, a later one can be stored
-  const key = newKey(before);
-  if (!offline && !before.length) {
-    return run(...request(one), undefined, (mine) => {
+  // The server does not read a title to its end that is far too long, and then its answer can get lost. So the page refuses that itself
+  const tooLong = one.title && refusal(one);
+  if (!offline && !before.length && !tooLong) {
+    return run(...request(one), undefined, (mine, key) => {
       reached(false, mine);
       return hold(mine, key, one);
     });
   }
-  const kept = hold(++sent, key, one);
+  const kept = hold(++sent, newKey(before), one);
   if (!offline) send();
   return kept;
 }
 
-/** Whether the waiting changes are being sent, or have their place in the line */
-let sending = false;
+/** The key of the newest waiting change that has its place in the line, or '' */
+let placed = '';
 
-/** Sends the waiting changes one after another, the oldest first, until there are none or one is not answered. Each is read from the device when its turn comes, so one that is made meanwhile is sent too */
+/** Gives the waiting changes that have none yet their place in the line. One that is made later gets its own, so that it does not overtake what cannot wait and is in the line already */
 function send() {
-  if (sending || !unsent().length) return;
-  sending = true;
+  const key = unsent().at(-1)?.key ?? '';
+  if (key <= placed) return;
+  placed = key;
   inLine(async () => {
-    try {
-      for (let one = unsent()[0]; one; one = unsent()[0]) {
-        if (!(await deliver(one))) break;
-      }
-    } finally {
-      sending = false;
-    }
+    // One before these was not answered, so they go on waiting too
+    if (placed < key) return;
+    await deliverTo(key).catch(() => {});
+    if (placed === key) placed = '';
     // What was deleted is there now. It has the number 0, so that a reason that came meanwhile stays
     if (!at('bin').hidden) fill(0);
   });
 }
 
-/** Sends one waiting change, and takes it off the device when the server has answered. Resolves to whether it has */
+/** Sends the waiting changes up to this key one after another, the oldest first. Each is read from the device when its turn comes. Throws when one is not answered, and sends no more then */
+async function deliverTo(key) {
+  try {
+    for (let one = unsent()[0]; one && one.key <= key; one = unsent()[0]) {
+      if (offline) throw unreached('PATCH');
+      await deliver(one);
+    }
+  } catch (e) {
+    placed = '';
+    throw e;
+  }
+}
+
+/** Sends one waiting change, and takes it off the device when the server has answered. Throws when it has not */
 async function deliver(one) {
   const mine = ++sent;
   try {
@@ -607,18 +632,21 @@ async function deliver(one) {
     // It goes on waiting, also when the server did not look at it because it wants the password
     if (e.unreached || e.status === 401) {
       failed(mine, e.unreached ? { unreached: true } : e);
-      return false;
+      throw e;
     }
-    // Somebody else has deleted it already, and gone is what the person wanted it to be
-    if (one.kind === 'delete' && e.status === 404) keep(applied(items, [one]));
-    else tell(mine, e.message);
+    const gone = e.status === 404;
+    // Somebody else has deleted the item. This can be the last change, and then no newer list comes
+    if (gone && seen) keep(items.filter((i) => i.id !== one.id));
+    // Gone is what the person wanted a deleted one to be
+    if (!gone || one.kind !== 'delete') tell(mine, e.message);
   }
   drop(localStorage, one.key);
+  // On a full device there can be room for the list only now. Where there is room keep() has written it before the drop, so that nothing is lost when the page is closed in between
+  if (seen) save();
   accepted(mine);
-  return true;
 }
 
-/** Shows the list the server answered with, after `until` when that is given, or what went wrong. A list asked for before an accepted change, before a list that is here already, before a request that did not reach the server, or before the password was accepted, is out of date, so nothing is done with it. `unanswered` is for a change that can wait: it gets the number of the request that did not reach the server, and answers whether the change is kept */
+/** Shows the list the server answered with, after `until` when that is given, or what went wrong. A list asked for before an accepted change, before a list that is here already, before a request that did not reach the server, or before the password was accepted, is out of date, so nothing is done with it. `unanswered` is for a change that can wait: it gets the number of the request that did not reach the server and the key for the change, and answers whether the change is kept */
 async function run(method, path = '/api/items', body, until, unanswered) {
   const mine = ++sent;
   const known = changes;
@@ -626,22 +654,22 @@ async function run(method, path = '/api/items', body, until, unanswered) {
   /** What unanswered() has answered */
   let kept;
   try {
-    const got = await (method === 'GET' ? call(method, path) : change(method, path, body, unanswered && (() => (kept = unanswered(mine)))));
+    const got = await (method === 'GET' ? call(method, path) : change(method, path, body, unanswered && ((key) => (kept = unanswered(mine, key)))));
     if (outdated()) return true;
     if (method === 'GET') read = mine;
     else changes++;
     keep(got);
     if (until) await until;
     accepted(mine);
-    // The page also asks for the list by itself, and nobody may have read yet why a change was not made
-    if (method !== 'GET') tell(mine, '');
+    // The page also asks for the list by itself, and nobody may have read yet why a change was not made. Why the list did not come is over now
+    if (method !== 'GET' || listless) tell(mine, '');
     return true;
   } catch (e) {
     if (outdated()) return true;
     if (kept !== undefined) return kept;
     // Going offline makes new rows too
     if (e.unreached) await until;
-    failed(mine, e);
+    failed(mine, e, method === 'GET');
     return false;
   }
 }
@@ -814,6 +842,8 @@ window.addEventListener('resize', fit);
 window.addEventListener('online', () => offline && run('GET'));
 window.addEventListener('offline', () => run('GET'));
 paint();
+// Before the first answer: that can also be a refusal, and then nothing else shows them
+at('waiting').textContent = counted(unsent());
 run('GET');
 // Keeps the files of the page on the device. Browsers have this only on https:// and localhost
 if ('serviceWorker' in navigator) {
