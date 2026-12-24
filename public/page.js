@@ -282,7 +282,8 @@ function writingOf(item) {
     const saved = await run('PATCH', `/api/items/${item.id}`, { note });
     mine.saving = false;
     if (!saved) return;
-    mine.note = note;
+    // Not what was sent: the server takes nothing but spaces for no note
+    mine.note = items.find((i) => i.id === item.id)?.note ?? '';
     // What the person wrote after it was sent is not saved yet
     if (editing === mine && mine.text === note) leaveNote(item.id);
   };

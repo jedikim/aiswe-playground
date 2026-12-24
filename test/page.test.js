@@ -2178,7 +2178,28 @@ test('a note is asked about until the server has accepted it, also after a refus
   assert.deepEqual(person.asked, []);
 });
 
-test('Esc in a changed note only ends the composing, or closes the help, when there is that to do', async (t) => {
+test('nothing is asked about an empty field after nothing but spaces was saved, which leaves no note', async (t) => {
+  for (const note of ['', 'Oat']) {
+    const page = await withTags(t, item('Milk'), withNote('Report', note));
+    const person = answering(t);
+    for (const [way, go] of Object.entries(waysOut(page))) {
+      const message = `${JSON.stringify(note)} ${way}`;
+      const answer = hold(t, 'note', ' ');
+      await enter(await writeNote(page, 'Report', ' '), { ctrlKey: true });
+      // Before the answer, so the field stays open
+      noteField(page.li('Report')).value = '';
+      await answer();
+      assert.equal(noteField(page.li('Report')).value, '', message);
+      assert.equal(leave(), 0, message);
+      await go();
+      assert.deepEqual(person.asked, [], message);
+      assert.equal(noteField(page.li('Report')), undefined, message);
+      assert.equal(noteButton(page.open('Report')).textContent, 'Add note', message);
+    }
+  }
+});
+
+test('Esc in a changed note only ends the composing,or closes the help, when there is that to do', async (t) => {
   const page = await withTags(t, item('Milk'), withNote('Report', 'Oat'));
   const person = answering(t);
   const field = await writeNote(page, 'Report', '메모');
