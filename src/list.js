@@ -2,7 +2,7 @@
 export const LONGEST = 200;
 export const LONGEST_TAG = 30;
 export const MOST_TAGS = 10;
-/** For an id from a file. Node.js refuses a request whose path is too long, and then nobody could change or delete the item */
+/** For an id that is sent or comes from a file. Node.js refuses a request whose path is too long, and then nobody could change or delete the item */
 export const LONGEST_ID = 200;
 /** How many items one file can bring */
 export const MOST_AT_ONCE = 5000;
@@ -94,7 +94,19 @@ function withTag(tags, tag) {
   return [...tags, text];
 }
 
-export const add = (items, { title }, { id, now }) => [...items, { id, title: clean(title), done: false, created: now }];
+/** An id that somebody sent. Only the letters that the path /api/items/<id> takes: with others nobody could change or delete the item */
+function sentId(id) {
+  if (!(typeof id === 'string' && /^[\w-]+$/.test(id))) throw new ListError(400, 'Write the id as text with only A-Z, a-z, 0-9, _ and -.');
+  if (id.length > LONGEST_ID) throw new ListError(400, `Keep the id to ${LONGEST_ID} characters.`);
+  return id;
+}
+
+/** Takes the id that was sent, or else the one in `made`. One that is there already, also in the trash, adds nothing: the same add was sent again */
+export function add(items, { id, title }, made) {
+  const item = { id: made.id, title: clean(title), done: false, created: made.now };
+  if (id !== undefined) item.id = sentId(id);
+  return items.some((i) => i.id === item.id) ? items : [...items, item];
+}
 
 /**
  * `tag` puts one tag on the item and `untag` takes one off. Never all at once: that would undo what somebody else just did.
@@ -152,10 +164,7 @@ function flag(value, name) {
 function read(item, now) {
   const { id, title, done = false, created = now, due, tags = [], repeat, repeatDay, repeated = false } = item ?? {};
   const next = { title: clean(title), done: flag(done, 'done'), created };
-  // The letters that the path /api/items/<id> takes. With others nobody could change or delete the item
-  if (id !== undefined && !(typeof id === 'string' && /^[\w-]+$/.test(id))) throw new ListError(400, 'Write the id as text with only A-Z, a-z, 0-9, _ and -.');
-  if (id?.length > LONGEST_ID) throw new ListError(400, `Keep the id to ${LONGEST_ID} characters.`);
-  if (id !== undefined) next.id = id;
+  if (id !== undefined) next.id = sentId(id);
   if (typeof created !== 'string' || Number.isNaN(Date.parse(created))) throw new ListError(400, 'Write created as a date.');
   if (due !== undefined) next.due = day(due);
   if (!Array.isArray(tags)) throw new ListError(400, 'Write the tags as a list.');

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFile } from 'node:fs/promises';
 import { mock, test } from 'node:test';
 import { setTimeout as later, setImmediate as settled } from 'node:timers/promises';
-import { add, change, listed, remove } from '../src/list.js';
+import { add, change, listed, remove, trash } from '../src/list.js';
 
 /** How wide an element is. Only the tests about the width set it, for the others everything fits */
 let widthOf = () => 0;
@@ -37,12 +38,22 @@ const element = () => ({
     document.activeElement = this;
   },
   append(...children) {
+    for (const child of children) child.parentElement = this;
     this.children.push(...children);
+  },
+  insertBefore(child, next) {
+    child.parentElement = this;
+    this.children.splice(this.children.indexOf(next), 0, child);
   },
   replaceChildren(...children) {
     // What is taken off the page loses the focus, and does not hear of it
     if (this.children.flatMap(inside).includes(document.activeElement)) document.activeElement = document.body;
-    this.children = children;
+    this.children = [];
+    this.append(...children);
+  },
+  removeChild(child) {
+    if (inside(child).includes(document.activeElement)) document.activeElement = document.body;
+    this.children = this.children.filter((one) => one !== child);
   },
   addEventListener(name, f) {
     const first = this.on[name];
@@ -65,7 +76,11 @@ const elements = () => ({
   login: Object.assign(element(), { hidden: true }),
   password: Object.assign(element(), { tagName: 'INPUT', type: 'password', value: '' }),
   add: Object.assign(element(), { title: Object.assign(element(), { tagName: 'INPUT', type: 'text', value: '' }) }),
-  problem: element(),
+  problem: Object.assign(element(), { textContent: '' }),
+  offline: Object.assign(element(), { textContent: '' }),
+  waiting: Object.assign(element(), { textContent: '' }),
+  needs: Object.assign(element(), { textContent: '' }),
+  rejected: element(),
   list: element(),
   search: Object.assign(element(), { tagName: 'INPUT', type: 'search', value: '' }),
   tags: element(),
@@ -77,7 +92,8 @@ const elements = () => ({
   bin: Object.assign(element(), { hidden: true }),
   deleted: element(),
   none: Object.assign(element(), { hidden: true }),
-  file: Object.assign(element(), { tagName: 'INPUT', type: 'file', value: '', files: [] }),
+  export: Object.assign(element(), { children: [element(), element()] }),
+  file:Object.assign(element(), { tagName: 'INPUT', type: 'file', value: '', files: [] }),
   imported: Object.assign(element(), { textContent: '' }),
   theme: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
   text: element(),
@@ -123,10 +139,31 @@ const openRow = (byId, at = 0) => {
 const byId = elements();
 const form = byId.add;
 globalThis.document = page(byId);
+/** As navigator.locks: of those who ask for the same name, the next one has its turn when the one before it is done */
+function lockManager() {
+  const last = {};
+  return {
+    request(name, job) {
+      const done = Promise.resolve(last[name]).then(() => job({ name }));
+      last[name] = done.catch(() => {});
+      return done;
+    },
+  };
+}
 // What the browser remembers and what the device prefers
 const browser = (stored = {}, dark = false) => {
+  // Newer versions of Node.js have locks of their own
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: lockManager() });
   const device = Object.assign(element(), { matches: dark });
-  const localStorage = { getItem: (key) => stored[key] ?? null, setItem: (key, value) => (stored[key] = value) };
+  const localStorage = {
+    get length() {
+      return Object.keys(stored).length;
+    },
+    key: (n) => Object.keys(stored)[n] ?? null,
+    getItem: (key) => stored[key] ?? null,
+    setItem: (key, value) => (stored[key] = value),
+    removeItem: (key) => delete stored[key],
+  };
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, writable: true, value: localStorage });
   globalThis.matchMedia = () => device;
   globalThis.window = element();
@@ -411,6 +448,8 @@ test('the password is asked for again when the server stops knowing the browser'
 });
 
 test('the password is not repeated on the page or in the console when the login goes wrong', async (t) => {
+  // Offline the page would ask again after the end of the test
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const logs = ['log', 'info', 'warn', 'error', 'debug'].map((name) => t.mock.method(console, name, () => {}));
   const { byId, enter, locked } = await answered(t,'quiet', refused);
   const broken = [
@@ -430,6 +469,28 @@ test('the password is not repeated on the page or in the console when the login 
   }
   for (const [id, { textContent = '' }] of Object.entries(byId)) assert.equal(textContent.includes(TYPED), false, id);
   assert.deepEqual(logs.flatMap((l) => l.mock.calls), []);
+});
+
+test('the list loads without an error where there is no service worker, and where the browser refuses it', async (t) => {
+  const logs = ['log', 'info', 'warn', 'error', 'debug'].map((name) => t.mock.method(console, name, () => {}));
+  const loads = async (name) => {
+    const { byId } = await answered(t, name, json(200, [MILK]));
+    assert.equal(byId.items.children.length, 1);
+    assert.equal(byId.problem.textContent, '');
+    assert.deepEqual(logs.flatMap((l) => l.mock.calls), []);
+  };
+  assert.equal('serviceWorker' in navigator, false);
+  await loads('no-worker');
+
+  const registered = [];
+  const register = async (path) => {
+    registered.push(path);
+    throw new Error('The operation is insecure.');
+  };
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { register } });
+  t.after(() => delete navigator.serviceWorker);
+  await loads('refused-worker');
+  assert.deepEqual(registered, ['/sw.js']);
 });
 
 const BREAD = { id: 'b', title: 'Bread', done: true, due: '9999-01-01' };
@@ -871,6 +932,9 @@ async function open(t, stored, dark) {
     return { ok: true, json: async () => [] };
   });
   const device = browser(stored, dark);
+  // The tests that open the page like this compare all that is stored, and are not about the list
+  const { setItem } = localStorage;
+  localStorage.setItem = (key, value) => key !== 'list' && setItem(key, value);
   globalThis.document = page(byId, root);
   t.after(() => delete globalThis.document);
   await import(`../public/page.js?theme${++opened}`);
@@ -949,24 +1013,35 @@ test('a browser that blocks storage still shows the list and switches the text s
   assert.deepEqual(page.showsText(), ['normal', 'Large text']);
 });
 
+/** A server that has these items and keeps the rules of src/list.js. `asked` is every change that it got */
+function serverOf(...items) {
+  const server = {
+    items,
+    asked: [],
+    async answer(path, { method, body }) {
+      const sent = body && JSON.parse(body);
+      const id = path.split('/')[3];
+      if (method !== 'GET') server.asked.push({ method, path, body: sent });
+      try {
+        if (path === '/api/trash') return json(200, trash(server.items))();
+        if (method === 'POST') server.items = add(server.items, sent, { now: '' });
+        if (method === 'PATCH') server.items = change(server.items, id, sent, { id: `after ${id}`, now: '' });
+        if (method === 'DELETE') server.items = remove(server.items, id, { now: '2026-12-24T12:00:00.000Z' });
+        return json(200, listed(server.items))();
+      } catch (e) {
+        return json(e.status, { error: e.message })();
+      }
+    },
+  };
+  return server;
+}
+
 let tagPages = 0;
-/** A page of its own with these items, whose server keeps the rules of src/list.js */
+/** A page of its own with these items */
 async function withTags(t, ...items) {
   const byId = elements();
-  const asked = [];
-  t.mock.method(globalThis, 'fetch', async (path, { method, body }) => {
-    const sent = body && JSON.parse(body);
-    const id = path.split('/')[3];
-    if (method !== 'GET') asked.push({ method, path, body: sent });
-    try {
-      if (method === 'POST') items = add(items, sent, { id: sent.title, now: '' });
-      if (method === 'PATCH') items = change(items, id, sent, { id: `after ${id}`, now: '' });
-      if (method === 'DELETE') items = remove(items, id, { now: '2026-12-24T12:00:00.000Z' });
-      return json(200, listed(items))();
-    } catch (e) {
-      return json(e.status, { error: e.message })();
-    }
-  });
+  const { asked, answer } = serverOf(...items);
+  t.mock.method(globalThis, 'fetch', answer);
   browser();
   globalThis.document = page(byId);
   t.after(() => delete globalThis.document);
@@ -1472,8 +1547,8 @@ test('the focus stays on the field of the open item that was changed', async (t)
     old.focus();
     await pick(old, value);
     assert.equal(field(page.li('Report')).value, value);
-    // Not the element from before, which is no longer on the page
-    assert.equal(field(page.li('Report')) === old, false);
+    // The one for the date stays, since the next date can be half typed in it. The other is not the element from before, which is no longer on the page
+    assert.equal(field(page.li('Report')) === old, field === due);
     focused(field(page.li('Report')), value);
   }
 });
@@ -2087,4 +2162,2236 @@ test('the help panel is a dialog with a name that says what the four keys do', a
   const keys = [...panel.matchAll(/<dt><kbd>([^<]+)<\/kbd><\/dt>\s*<dd>[^<]+<\/dd>/g)].map(([, key]) => key);
   assert.deepEqual(keys, ['/', 'n', '?', 'Esc']);
   assert.match(panel, /<form method="dialog">\s*<button type="submit">Close<\/button>/);
+});
+
+/** What comes instead of an answer of the server when it cannot be reached */
+const gone = async () => {
+  throw new TypeError('Failed to fetch');
+};
+/** Without an answer only the time limit ends the request */
+const silent = (path, { signal }) => new Promise((done, fail) => signal?.addEventListener('abort', () => fail(signal.reason)));
+const UNREACHED = {
+  gone,
+  silent,
+  'a page of a proxy': async () => ({ ok: true, status: 200, json: async () => JSON.parse('<p>Log in</p>') }),
+  'JSON of a proxy': json(200, { message: 'Sign in' }),
+  'an error of a proxy': json(502, { error: 'Bad gateway' }),
+  'an error without a reason': json(404, { message: 'no route' }),
+};
+const NOTICE = 'You are offline: the server cannot be reached. This is the list as last seen.';
+const NOT_STORED_LIST = 'You are offline: the server cannot be reached. The list is not stored on this device.';
+const NOT_MADE = 'The server cannot be reached, so the change was not made.';
+
+/** Stops the clock, also for the time limits of requests, and gives what lets time go by */
+function stopped(t) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(AbortSignal, 'timeout', (ms) => {
+    const limit = new AbortController();
+    setTimeout(() => limit.abort(new Error('signal timed out')), ms);
+    return limit.signal;
+  });
+  return async (ms) => {
+    for (let passed = 0; passed < ms; passed += 100) {
+      t.mock.timers.tick(100);
+      await settled();
+    }
+  };
+}
+
+/** Lets something else answer the page than its server, until it is given nothing */
+function network(t) {
+  const server = globalThis.fetch;
+  const asked = [];
+  let other;
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    asked.push(`${options.method} ${path}`);
+    return (other ?? server)(path, options);
+  });
+  return { asked, is: (answer) => (other = answer) };
+}
+
+let starts = 0;
+/** Opens the page on a device that has this stored, with this answer to every request */
+async function startWith(t, stored, answer) {
+  const byId = elements();
+  t.mock.method(globalThis, 'fetch', answer);
+  browser(stored);
+  globalThis.document = page(byId);
+  t.after(() => delete globalThis.document);
+  await import(`../public/page.js?start${++starts}`);
+  await settled();
+  return byId;
+}
+const kept = () => JSON.parse(localStorage.getItem('list'));
+const names = (byId) => byId.items.children.map((li) => title(li).textContent);
+
+test('after every answer with the list the whole list is on the device, whatever is searched for', async (t) => {
+  const page = await withTags(t, item('Milk'), item('Report', ['work']));
+  const holds = (...titles) => assert.deepEqual(kept().map((i) => i.title), titles);
+  holds('Milk', 'Report');
+  page.type('milk');
+  page.byId.add.title.value = 'Bread';
+  page.byId.add.on.submit({ preventDefault() {} });
+  await settled();
+  holds('Milk', 'Report', 'Bread');
+  await pick(due(page.open('Milk')), '9999-01-01');
+  assert.equal(kept()[0].due, '9999-01-01');
+  await click(removal(page.open('Milk')));
+  holds('Report', 'Bread');
+
+  const net = network(t);
+  net.is(json(200, { items: [MILK, TEA], added: 1, skipped: 0 }));
+  page.byId.file.files = [new File(['[]'], 'todo.json')];
+  page.byId.file.on.change();
+  await settled();
+  assert.deepEqual(kept(), [MILK, TEA]);
+
+  net.is(json(200, []));
+  page.type('');
+  await click(removal(page.open('Milk')));
+  assert.deepEqual(kept(), []);
+});
+
+test('when the server cannot be reached the page starts with the list as last seen, and search, tags and sorting work on it', async (t) => {
+  stopped(t);
+  const list = [item('Milk'), item('Report', ['work'], '9999-02-01'), { ...item('Tea', ['work'], '9999-01-01'), done: true }];
+  const byId = await startWith(t, { list: JSON.stringify(list) }, gone);
+  assert.deepEqual(names(byId), ['Milk', 'Report', 'Tea']);
+  assert.deepEqual([byId.left.textContent, byId.left.hidden, byId.empty.hidden], ['2 items left', false, true]);
+  assert.deepEqual([byId.offline.textContent, byId.problem.textContent], [NOTICE, '']);
+
+  byId.tags.children[0].on.click();
+  assert.deepEqual(names(byId), ['Report', 'Tea']);
+  byId.sorted.checked = true;
+  byId.sorted.on.change();
+  assert.deepEqual(names(byId), ['Tea', 'Report']);
+  byId.search.value = 'rep';
+  byId.search.on.input();
+  assert.deepEqual(names(byId), ['Report']);
+});
+
+test('without a stored list the page starts offline without claiming that there is nothing to do', async (t) => {
+  stopped(t);
+  const blocked = new Proxy({}, { get: () => { throw new Error('blocked'); }, set: () => { throw new Error('blocked'); } });
+  for (const stored of [{}, { list: '[{' }, blocked]) {
+    const byId = await startWith(t, stored, gone);
+    assert.deepEqual(names(byId), []);
+    assert.deepEqual([byId.left.hidden, byId.empty.hidden, byId.problem.textContent], [true, true, '']);
+    assert.equal(byId.offline.textContent, NOT_STORED_LIST);
+  }
+});
+
+test('a browser that blocks storage shows the list and its changes without an error', async (t) => {
+  const blocked = new Proxy({}, { get: () => { throw new Error('blocked'); }, set: () => { throw new Error('blocked'); } });
+  let list = [MILK];
+  const byId = await startWith(t, blocked, async () => json(200, list)());
+  assert.deepEqual([names(byId), byId.problem.textContent, byId.offline.textContent], [['Milk'], '', '']);
+  list = [MILK, TEA];
+  byId.add.on.submit({ preventDefault() {} });
+  await settled();
+  assert.deepEqual([names(byId), byId.problem.textContent, byId.offline.textContent], [['Milk', 'Tea'], '', '']);
+});
+
+for (const [kind, answer] of Object.entries(UNREACHED)) {
+  test(`the page goes offline when it is not the app that answers, and is back within 10 seconds after the server is: ${kind}`, async (t) => {
+    const pass = stopped(t);
+    const page = await withTags(t, item('Milk'));
+    const net = network(t);
+    net.is(answer);
+    await pick(due(page.open('Milk')), '9999-01-01');
+    await pass(5000);
+    assert.equal(page.byId.offline.textContent, NOTICE);
+    assert.equal(page.byId.problem.textContent, NOT_MADE);
+    assert.equal(due(page.li('Milk')).value, '');
+    assert.deepEqual(page.titles(), ['Milk']);
+
+    // It stays offline, and asks again and again
+    net.asked.length = 0;
+    await pass(30_000);
+    assert.equal(page.byId.offline.textContent, NOTICE);
+    assert.ok(net.asked.length >= 3 && net.asked.every((one) => one === 'GET /api/items'), net.asked.join());
+    assert.equal(page.byId.problem.textContent, NOT_MADE);
+    assert.deepEqual([page.titles(), kept().map((i) => i.title)], [['Milk'], ['Milk']]);
+
+    // The longest wait: the server is back right after the page has asked
+    const before = net.asked.length;
+    for (let n = 0; n < 100 && net.asked.length === before; n++) await pass(100);
+    assert.equal(net.asked.length, before + 1);
+    net.is(json(200, [MILK, TEA]));
+    await pass(9900);
+    assert.equal(page.byId.offline.textContent, '');
+    assert.deepEqual(page.titles(), ['Milk', 'Tea']);
+    assert.deepEqual(kept(), [MILK, TEA]);
+    // Nobody has to have read it in this short time
+    assert.equal(page.byId.problem.textContent, NOT_MADE);
+
+    net.asked.length = 0;
+    await pass(30_000);
+    assert.deepEqual(net.asked, []);
+  });
+}
+
+test('an error of the app is a refusal, and the page does not go offline', async (t) => {
+  const page = await withTags(t, item('Milk'));
+  const net = network(t);
+  for (const status of [400, 404, 413, 500]) {
+    net.is(json(status, { error: `Reason ${status}.` }));
+    page.byId.add.on.submit({ preventDefault() {} });
+    await settled();
+    assert.deepEqual([page.byId.problem.textContent, page.byId.offline.textContent], [`Reason ${status}.`, ''], String(status));
+    assert.equal(due(page.open('Milk')).disabled, false);
+  }
+});
+
+test('what the browser says about the network only makes the page ask the server', async (t) => {
+  stopped(t);
+  const page = await withTags(t, item('Milk'));
+  const net = network(t);
+  window.on.offline();
+  await settled();
+  assert.deepEqual([net.asked, page.byId.offline.textContent], [['GET /api/items'], '']);
+
+  net.is(gone);
+  window.on.offline();
+  await settled();
+  assert.equal(page.byId.offline.textContent, NOTICE);
+  window.on.online();
+  await settled();
+  assert.equal(page.byId.offline.textContent, NOTICE);
+  // At once, without the clock
+  net.is();
+  window.on.online();
+  await settled();
+  assert.equal(page.byId.offline.textContent, '');
+});
+
+test('a request for the list that ends after a later one was answered does not put the page offline again', async (t) => {
+  const pass = stopped(t);
+  const page = await withTags(t, item('Milk'));
+  const net = network(t);
+  net.is(gone);
+  window.on.offline();
+  await settled();
+  net.is(silent);
+  await pass(3000);
+  net.is();
+  window.on.online();
+  await settled();
+  assert.equal(page.byId.offline.textContent, '');
+  for (let n = 0; n < 60; n++) {
+    await pass(100);
+    assert.equal(page.byId.offline.textContent, '');
+  }
+});
+
+for (const [kind, lose] of Object.entries({
+  'the list': () => window.on.offline(),
+  'a change': (byId) => byId.add.on.submit({ preventDefault() {} }),
+  'the trash': (byId) => byId.trash.on.click(),
+})) {
+  test(`an answer to an older request does not end the offline state that a later one began: ${kind}`, async (t) => {
+    const pass = stopped(t);
+    const page = await withTags(t, item('Milk'));
+    const net = network(t);
+    const slow = Promise.withResolvers();
+    net.is(() => slow.promise);
+    window.on.offline();
+    net.is(gone);
+    lose(page.byId);
+    await settled();
+    assert.equal(page.byId.offline.textContent, NOTICE);
+
+    slow.resolve(json(200, [MILK, TEA])());
+    await settled();
+    assert.deepEqual([page.byId.offline.textContent, page.titles()], [NOTICE, ['Milk']]);
+    net.asked.length = 0;
+    await pass(10_000);
+    assert.ok(net.asked.length >= 2, net.asked.join());
+    assert.equal(page.byId.offline.textContent, NOTICE);
+    net.is(json(200, [MILK, TEA]));
+    await pass(10_000);
+    assert.deepEqual([page.byId.offline.textContent, page.titles()], ['', ['Milk', 'Tea']]);
+  });
+}
+
+for (const [kind, answer, after] of [
+  ['the list', json(200, [MILK, TEA]), { hidden: false, notice: '', problem: '', stored: [MILK, TEA] }],
+  ['that the password is needed', refused, { hidden: true, notice: '', problem: 'Enter the password first.', stored: [MILK] }],
+]) {
+  test(`a request that fails does not take away the answer to a later one: ${kind}`, async (t) => {
+    const pass = stopped(t);
+    const byId = await startWith(t, {}, async () => json(200, [MILK])());
+    const net = network(t);
+    net.is(gone);
+    window.on.offline();
+    await settled();
+    // The page asks by itself, and then the browser hears of a network
+    const [older, later] = [Promise.withResolvers(), Promise.withResolvers()];
+    net.is(() => older.promise);
+    await pass(3000);
+    net.is(() => later.promise);
+    window.on.online();
+    await settled();
+    assert.equal(net.asked.length, 3);
+
+    older.reject(new TypeError('Failed to fetch'));
+    await settled();
+    assert.deepEqual([byId.offline.textContent, byId.list.hidden ?? false], [NOTICE, false]);
+    later.resolve(answer());
+    await settled();
+    assert.deepEqual([byId.list.hidden ?? false, byId.offline.textContent, byId.problem.textContent, kept()], [after.hidden, after.notice, after.problem, after.stored]);
+    assert.equal(byId.login.hidden, !after.hidden);
+  });
+}
+
+test('an import that is answered after the page went offline shows its list, and the page goes on asking', async (t) => {
+  const pass = stopped(t);
+  const { byId, titles } = await withTags(t, item('Milk'));
+  const net = network(t);
+  // Answered while the page waits before it asks again, and while it is asking
+  for (const wait of [1000, 4000]) {
+    const slow = Promise.withResolvers();
+    net.is(() => slow.promise);
+    byId.file.files = [new File(['[]'], 'todo.json')];
+    byId.file.on.change();
+    await settled();
+    net.is(gone);
+    window.on.offline();
+    await settled();
+    net.is(silent);
+    await pass(wait);
+    slow.resolve(json(200, { items: [MILK, TEA], added: 1, skipped: 0 })());
+    await settled();
+    assert.deepEqual([byId.offline.textContent, byId.imported.textContent, titles()], [NOTICE, 'Added 1, skipped 0.', ['Milk', 'Tea']]);
+    assert.equal(byId.file.disabled, true);
+
+    net.is(json(200, [MILK]));
+    await pass(9900);
+    assert.deepEqual([byId.offline.textContent, titles()], ['', ['Milk']], String(wait));
+  }
+});
+
+for (const [name, wrong, act] of [
+  ['the trash', { message: 'Sign in' }, (byId) => byId.trash.on.click()],
+  ['restoring', { message: 'Sign in' }, (byId) => byId.deleted.children[0].children[2].on.click()],
+  ['an import', [], (byId) => {
+    byId.file.files = [new File(['[]'], 'todo.json')];
+    byId.file.on.change();
+  }],
+]) {
+  test(`JSON that is not from the app is no answer, and leaves the list: ${name}`, async (t) => {
+    stopped(t);
+    const { byId, titles } = await withTags(t, item('Milk'));
+    const net = network(t);
+    if (name === 'restoring') {
+      net.is(json(200, [inTrash(BREAD)]));
+      await click(byId.trash);
+    }
+    net.is(json(200, wrong));
+    act(byId);
+    await settled();
+    assert.deepEqual([byId.offline.textContent, byId.problem.textContent], [NOTICE, name === 'the trash' ? '' : NOT_MADE]);
+    assert.deepEqual([titles(), kept().map((i) => i.title), byId.bin.hidden, byId.imported.textContent], [['Milk'], ['Milk'], true, '']);
+  });
+}
+
+test('a list that was last seen empty is stored too, and the page starts with it when the server cannot be reached', async (t) => {
+  stopped(t);
+  const stored = {};
+  await startWith(t, stored, async () => json(200, [])());
+  assert.deepEqual(stored, { list: '[]' });
+  const byId = await startWith(t, stored, gone);
+  assert.deepEqual([byId.offline.textContent, byId.left.hidden, byId.empty.hidden], [NOTICE, true, false]);
+});
+
+test('offline, what needs the server is switched off and points to the text that says why, until the server is back', async (t) => {
+  const pass = stopped(t);
+  const page = await withTags(t, item('Milk'), item('Report', ['work', 'home'], '9999-01-01'));
+  const { byId } = page;
+  const net = network(t);
+  net.is(json(200, [inTrash(BREAD)]));
+  await click(byId.trash);
+  assert.equal(byId.bin.hidden, false);
+  page.open('Report');
+  const off = () => {
+    const li = page.li('Report');
+    return [due(li), repeat(li), page.off('Report', 'work'), page.off('Report', 'home'), ...page.form('Report').children, byId.trash, byId.file];
+  };
+  /** Whether a click on a link is stopped */
+  const stops = () => {
+    let count = 0;
+    byId.export.on.click({ preventDefault: () => count++ });
+    return count === 1;
+  };
+  assert.deepEqual([off().some((e) => e.disabled), stops(), byId.needs.textContent], [false, false, '']);
+
+  net.is(gone);
+  window.on.offline();
+  await settled();
+  assert.equal(byId.needs.textContent, 'Due dates, repeats, tags, the trash, downloads and adding from a file need the server. Items can be added, completed and deleted, and that is sent when the server is back.');
+  for (const e of off()) assert.deepEqual([e.disabled, e.attributes['aria-describedby']], [true, 'needs']);
+  assert.equal(byId.export.children.length, 2);
+  for (const { attributes } of byId.export.children) assert.deepEqual([attributes['aria-disabled'], attributes['aria-describedby']], ['true', 'needs']);
+  assert.equal(stops(), true);
+  assert.deepEqual([byId.bin.hidden, byId.trash.attributes['aria-expanded'], byId.deleted.children.length], [true, 'false', 0]);
+  // The next one that is opened too
+  assert.equal(due(page.open('Milk')).disabled, true);
+  for (const e of [box(page.li('Milk')), title(page.li('Milk')), removal(page.li('Milk')), byId.search, byId.sorted]) assert.ok(!e.disabled);
+
+  net.is();
+  await pass(10_000);
+  page.open('Report');
+  assert.deepEqual([off().some((e) => e.disabled), stops(), byId.needs.textContent], [false, false, '']);
+  for (const { attributes } of byId.export.children) assert.equal(attributes['aria-disabled'], 'false');
+  await pick(due(page.li('Report')), '9999-01-02');
+  assert.equal(due(page.li('Report')).value, '9999-01-02');
+});
+
+for (const [name, act] of Object.entries({
+  'due date': (page) => pick(due(page.li('Report')), '9999-12-31'),
+  repeat: (page) => pick(repeat(page.li('Report')), 'daily'),
+  'new tag': (page) => page.put('Report', 'home'),
+  'tag taken off': (page) => click(page.off('Report', 'work')),
+})) {
+  test(`a change that does not reach the server is not shown as made: ${name}`, async (t) => {
+    stopped(t);
+    const page = await withTags(t, { ...item('Report', ['work'], '9999-01-01'), repeat: 'weekly' });
+    page.open('Report');
+    const net = network(t);
+    net.is(gone);
+    await act(page);
+    await settled();
+    const li = page.li('Report');
+    assert.deepEqual([page.byId.offline.textContent, page.byId.problem.textContent], [NOTICE, NOT_MADE]);
+    assert.deepEqual([box(li).checked, due(li).value, repeat(li).value, page.tags('Report')], [false, '9999-01-01', 'weekly', ['work']]);
+    assert.deepEqual([page.byId.waiting.textContent, summary(li)], ['', undefined]);
+  });
+}
+
+test('the focus goes to the title when the field that has it is switched off', async (t) => {
+  stopped(t);
+  const page = await withTags(t, item('Milk'), item('Report', ['work']));
+  const net = network(t);
+  net.is(gone);
+  due(page.open('Report')).focus();
+  await pick(due(page.li('Report')), '9999-01-01');
+  focused(title(page.li('Report')));
+});
+
+test('a date that is typed when the page goes offline is not shown as if it were set, and is not sent', async (t) => {
+  stopped(t);
+  const page = await withTags(t, item('Milk'), DATED);
+  const net = network(t);
+  const field = due(page.open('Report'));
+  field.focus();
+  await typeDate(field, '5', '2026-12-05');
+  net.is(gone);
+  window.on.offline();
+  await settled();
+  const now = due(page.li('Report'));
+  assert.deepEqual([now.value, now.disabled, net.asked], ['2026-12-01', true, ['GET /api/items']]);
+  focused(title(page.li('Report')));
+});
+
+test('going offline does not take away the button that is being pressed', async (t) => {
+  const pass = stopped(t);
+  const page = await withTags(t, item('Milk'), DATED);
+  const net = network(t);
+  net.is(gone);
+  const button = removal(page.open('Report'));
+  await typeAndPress(page, 'Report', '2026-12-05', () => button);
+  assert.equal(removal(page.li('Report')) === button, true);
+  document.on.pointerup({ target: button });
+  button.on.click();
+  await pass(100);
+  assert.deepEqual(net.asked, ['PATCH /api/items/Report', 'DELETE /api/items/Report']);
+  assert.equal(page.byId.offline.textContent, NOTICE);
+  // The date was not set, and the press on the button counts
+  assert.deepEqual([page.titles(), page.byId.waiting.textContent], [['Milk'], '1 change waiting']);
+});
+
+test('a refusal while offline shows that the server is back, keeps its reason and brings the list', async (t) => {
+  stopped(t);
+  const { byId, titles, open } = await withTags(t, item('Milk'));
+  const net = network(t);
+  // Sent before the page went offline, and answered after it
+  const slow = Promise.withResolvers();
+  net.is(() => slow.promise);
+  await pick(due(open('Milk')), '9999-01-01');
+  net.is(gone);
+  window.on.offline();
+  await settled();
+  assert.equal(byId.offline.textContent, NOTICE);
+  net.is(json(200, [MILK, TEA]));
+  slow.resolve(json(400, { error: 'Pick a real date.' })());
+  await settled();
+  assert.deepEqual([byId.offline.textContent, byId.problem.textContent], ['', 'Pick a real date.']);
+  assert.deepEqual(titles(), ['Milk', 'Tea']);
+});
+
+test('when the server is back and wants the password the list is hidden, and stays on the device', async (t) => {
+  const pass = stopped(t);
+  const stored = { list: JSON.stringify([MILK]) };
+  let answer = gone;
+  const byId = await startWith(t, stored, async (...request) => answer(...request));
+  assert.deepEqual(names(byId), ['Milk']);
+  answer = refused;
+  await pass(10_000);
+  assert.deepEqual([byId.login.hidden, byId.add.hidden, byId.list.hidden], [false, true, true]);
+  assert.equal(byId.problem.textContent, 'Enter the password first.');
+  assert.deepEqual(kept(), [MILK]);
+
+  // The password is taken, but then the list does not come
+  answer = async (path) => (path === '/api/login' ? json(200, {}) : gone)();
+  byId.login.on.submit({ preventDefault() {} });
+  await settled();
+  assert.equal(byId.list.hidden, false);
+  assert.deepEqual([names(byId), byId.offline.textContent, byId.problem.textContent], [['Milk'], NOTICE, '']);
+});
+
+const LOCKED_NOTICE = 'You are offline: the server cannot be reached.';
+
+test('a password that does not reach the server puts the page offline with the list hidden, and opens it when the server is back', async (t) => {
+  const pass = stopped(t);
+  let answer = refused;
+  const asked = [];
+  const byId = await startWith(t, { list: JSON.stringify([MILK]) }, async (path, options) => {
+    asked.push(`${options.method} ${path}`);
+    return answer(path, options);
+  });
+  const locked = (on) => assert.deepEqual([byId.login.hidden, byId.add.hidden, byId.list.hidden], [!on, on, on]);
+  const enter = async () => {
+    byId.password.value = TYPED;
+    byId.login.on.submit({ preventDefault() {} });
+    await settled();
+  };
+  locked(true);
+  assert.equal(byId.offline.textContent, '');
+
+  for (const lost of [
+    async () => {
+      throw new TypeError(`Failed to send ${TYPED}`);
+    },
+    json(200, { message: `Hello ${TYPED}` }),
+    json(502, { error: `No route for ${TYPED}` }),
+  ]) {
+    answer = lost;
+    await enter();
+    locked(true);
+    assert.deepEqual([byId.offline.textContent, byId.problem.textContent], [LOCKED_NOTICE, 'Something went wrong.']);
+    for (const [id, { textContent = '' }] of Object.entries(byId)) assert.equal(textContent.includes(TYPED), false, id);
+    asked.length = 0;
+    await pass(10_000);
+    assert.ok(asked.length >= 2 && asked.every((one) => one === 'GET /api/items'), asked.join());
+    assert.equal(byId.offline.textContent, LOCKED_NOTICE);
+
+    answer = refused;
+    await pass(9900);
+    locked(true);
+    assert.deepEqual([byId.offline.textContent, byId.problem.textContent], ['', 'Enter the password first.']);
+  }
+
+  answer = async (path) => (path === '/api/login' ? json(200, {}) : json(200, [MILK, TEA]))();
+  await enter();
+  locked(false);
+  assert.deepEqual([names(byId), byId.offline.textContent, byId.problem.textContent], [['Milk', 'Tea'], '', '']);
+});
+
+test('while offline a wrong password ends the notice and keeps its reason, and a right one says that the list is the last seen', async (t) => {
+  const pass = stopped(t);
+  let answer = refused;
+  const byId = await startWith(t, { list: JSON.stringify([MILK]) }, async (...request) => answer(...request));
+  const enter = async () => {
+    byId.login.on.submit({ preventDefault() {} });
+    await settled();
+  };
+  answer = gone;
+  await enter();
+  answer = json(401, { error: 'Wrong password.' });
+  await enter();
+  assert.deepEqual([byId.offline.textContent, byId.problem.textContent], ['', 'Wrong password.']);
+  answer = refused;
+  await pass(10_000);
+  assert.equal(byId.problem.textContent, 'Wrong password.');
+
+  answer = gone;
+  await enter();
+  assert.equal(byId.offline.textContent, LOCKED_NOTICE);
+  answer = async (path) => (path === '/api/login' ? json(200, {}) : gone)();
+  await enter();
+  assert.deepEqual([byId.list.hidden, names(byId), byId.offline.textContent], [false, ['Milk'], NOTICE]);
+});
+
+test('after the password was accepted, an answer from before it neither asks for it again nor puts the page offline', async (t) => {
+  const pass = stopped(t);
+  let answer = refused;
+  const byId = await startWith(t, {}, async (...request) => answer(...request));
+  const enter = async () => {
+    byId.login.on.submit({ preventDefault() {} });
+    await settled();
+  };
+  const open = () => assert.deepEqual([byId.login.hidden, byId.add.hidden, byId.list.hidden, byId.offline.textContent, byId.problem.textContent], [true, false, false, '', '']);
+  answer = gone;
+  await enter();
+  // The page asks by itself, and the answer takes long. So does that to a first try with the password
+  const [old, list] = [Promise.withResolvers(), Promise.withResolvers()];
+  answer = () => old.promise;
+  await pass(3000);
+  answer = silent;
+  await enter();
+  await pass(1000);
+  answer = (path) => (path === '/api/login' ? json(200, {})() : list.promise);
+  await enter();
+  assert.deepEqual([byId.login.hidden, byId.list.hidden, byId.problem.textContent], [true, false, '']);
+
+  old.resolve(refused());
+  await settled();
+  assert.deepEqual([byId.login.hidden, byId.list.hidden, byId.problem.textContent], [true, false, '']);
+  list.resolve(json(200, [MILK])());
+  await settled();
+  open();
+  assert.deepEqual(names(byId), ['Milk']);
+
+  // Now the first try comes to its time limit
+  byId.add.title.focus();
+  await pass(5000);
+  open();
+  focused(byId.add.title);
+});
+
+test('the trash that cannot be reached closes, and the page is offline without a second message', async (t) => {
+  const pass = stopped(t);
+  const { byId } = await withTags(t, item('Milk'));
+  network(t).is(silent);
+  await click(byId.trash);
+  assert.equal(byId.bin.hidden, false);
+  await pass(5000);
+  assert.deepEqual([byId.bin.hidden, byId.trash.disabled, byId.offline.textContent, byId.problem.textContent], [true, true, NOTICE, '']);
+});
+
+test('a file has no time limit, and one that is too large does not say anything about the server', async (t) => {
+  const pass = stopped(t);
+  const { byId } = await withTags(t, item('Milk'));
+  const net = network(t);
+  const bring = async (file) => {
+    byId.file.files = [file];
+    byId.file.on.change();
+    await settled();
+  };
+  const slow = Promise.withResolvers();
+  net.is((path, { signal }) => (signal ? silent(path, { signal }) : slow.promise));
+  await bring(new File(['[]'], 'todo.json'));
+  await pass(60_000);
+  assert.equal(byId.offline.textContent, '');
+
+  await bring(new File([new Uint8Array(5 * 1024 * 1024 + 1)], 'more.csv'));
+  net.is(gone);
+  slow.reject(new TypeError('Failed to fetch'));
+  await settled();
+  assert.deepEqual([byId.offline.textContent, byId.problem.textContent, byId.imported.textContent], [NOTICE, 'Keep the file to 5 MB.', '']);
+  assert.deepEqual(net.asked, ['POST /api/import']);
+});
+
+/** A device and a server with these items, and the network between them. `net` is null, or what answers instead of the server. `sent` is every change that left the page, also when it did not arrive */
+function onTheWay(t, ...items) {
+  const server = serverOf(...items);
+  const pass = stopped(t);
+  const it = {
+    server,
+    pass,
+    stored: {},
+    sent: [],
+    net: null,
+    /** What the clock says, when that matters */
+    now: null,
+    /** Opens the page. One that was open before is closed, and nothing in it goes on */
+    async open() {
+      t.mock.timers.reset();
+      t.mock.timers.enable(it.now ? { apis: ['setTimeout', 'Date'], now: it.now } : { apis: ['setTimeout'] });
+      it.byId = await startWith(t, it.stored, async (path, options) => {
+        if (options.method !== 'GET') it.sent.push({ method: options.method, path, body: options.body && JSON.parse(options.body) });
+        return (it.net ?? server.answer)(path, options);
+      });
+    },
+    /** Loses the network, and the page notices */
+    async lose() {
+      it.net = gone;
+      window.on.offline();
+      await settled();
+      assert.notEqual(it.byId.offline.textContent, '');
+    },
+    /** The network is back, and the page asks by itself */
+    async back(net = null) {
+      it.net = net;
+      await pass(3000);
+    },
+    kept: () => keptIn(it.stored),
+  };
+  return Object.assign(it, hands(it));
+}
+/** The changes that wait on a device, in their order */
+const keptIn = (stored) => Object.keys(stored).filter((key) => key.startsWith('waiting')).sort().map((key) => JSON.parse(stored[key]));
+
+/** What a person does and sees on a page. `on.byId` has its elements */
+const hands = (on) => ({
+  li: (name) => on.byId.items.children.find((li) => title(li).textContent === name),
+  unfold: (name) => openRow(on.byId, names(on.byId).indexOf(name)),
+  add(name) {
+    on.byId.add.title.value = name;
+    return on.byId.add.on.submit({ preventDefault() {} });
+  },
+  tick(name, done = true) {
+    box(on.li(name)).checked = done;
+    return box(on.li(name)).on.change();
+  },
+  remove: (name) => removal(on.unfold(name)).on.click(),
+  /** The rows, each with whether it is done and what the line under its title says */
+  rows: () => on.byId.items.children.map((li) => [title(li).textContent, box(li).checked, ...(summary(li) ?? [])]),
+  says: () => [on.byId.left.textContent, on.byId.waiting.textContent, on.byId.problem.textContent],
+  /** What the notices of refused changes say */
+  told: () => on.byId.rejected.children.map((li) => li.children[0].textContent),
+  /** The button that dismisses the notice at this place */
+  dismissal: (at) => on.byId.rejected.children[at].children[1],
+});
+const MARK = 'Not sent yet';
+const GONE = 'Complete "Milk" was not made: That item is gone.';
+
+test('offline, adding, ticking, unticking and deleting change the list at once, with what is left, the marks and the count', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread', ['home'], '2000-01-01'));
+  await it.open();
+  assert.deepEqual([it.rows(), it.says()], [[['Milk', false], ['Bread', false, 'Overdue', 'Jan 1, 2000', 'home']], ['2 items left', '', '']]);
+  await it.lose();
+  // Something from before does not stay next to a change that works
+  it.byId.problem.textContent = 'Pick a real date.';
+
+  // None of these waits for anything before the list shows it
+  it.add(' Eggs ');
+  assert.deepEqual([it.rows().at(-1), it.says()], [['Eggs', false, MARK], ['3 items left', '1 change waiting', '']]);
+  await settled();
+  assert.equal(it.byId.add.title.value, '');
+  it.tick('Milk');
+  assert.deepEqual([it.rows()[0], it.says()], [['Milk', true, MARK], ['2 items left', '2 changes waiting', '']]);
+  it.tick('Bread');
+  assert.deepEqual([it.rows()[1], it.says()], [['Bread', true, MARK, 'Jan 1, 2000', 'home'], ['1 item left', '3 changes waiting', '']]);
+  it.tick('Bread', false);
+  assert.deepEqual([it.rows()[1], it.says()], [['Bread', false, 'Overdue', MARK, 'Jan 1, 2000', 'home'], ['2 items left', '4 changes waiting', '']]);
+  // An open item has its mark too, and a deleted one is counted without a row
+  assert.deepEqual(summary(it.unfold('Milk')), [MARK]);
+  it.remove('Milk');
+  assert.deepEqual([names(it.byId), it.says()], [['Bread', 'Eggs'], ['2 items left', '5 changes waiting', '']]);
+
+  await settled();
+  assert.deepEqual([it.sent, it.byId.offline.textContent], [[], NOTICE]);
+  // Searching goes on with what is shown, and the list of the server stays as it was
+  it.byId.search.value = 'eggs';
+  it.byId.search.on.input();
+  assert.deepEqual(names(it.byId), ['Eggs']);
+  assert.deepEqual(kept(), it.server.items);
+});
+
+for (const [kind, answer] of Object.entries(UNREACHED)) {
+  test(`an item that is added while the page thinks that it is online, and does not reach the server, waits: ${kind}`, async (t) => {
+    const it = onTheWay(t, item('Milk'));
+    await it.open();
+    it.net = answer;
+    it.add('Bread');
+    // The next one is typed before the time is over
+    it.byId.add.title.value = 'Tea';
+    await settled();
+    await it.pass(5000);
+    assert.deepEqual([it.rows(), it.says(), it.byId.offline.textContent], [[['Milk', false], ['Bread', false, MARK]], ['2 items left', '1 change waiting', ''], NOTICE]);
+    assert.equal(it.byId.add.title.value, 'Tea');
+
+    await it.pass(10_000);
+    assert.equal(it.sent.length, 1);
+    await it.back();
+    await it.pass(6000);
+    assert.deepEqual([it.rows(), it.says(), it.byId.offline.textContent], [[['Milk', false], ['Bread', false]], ['2 items left', '', ''], '']);
+    // The same id and the same body as the first time
+    assert.equal(it.sent.length, 2);
+    assert.deepEqual(it.sent[1], it.sent[0]);
+  });
+}
+
+for (const [name, act, rows] of [
+  ['tick', (it) => it.tick('Milk'), [['Milk', true, MARK], ['Tea', true]]],
+  ['untick', (it) => it.tick('Tea', false), [['Milk', false], ['Tea', false, MARK]]],
+  ['delete', (it) => it.remove('Milk'), [['Tea', true]]],
+]) {
+  test(`a change that does not reach the server waits, and is sent when the server is back: ${name}`, async (t) => {
+    const it = onTheWay(t, item('Milk'), { ...item('Tea'), done: true });
+    await it.open();
+    it.net = gone;
+    act(it);
+    await settled();
+    assert.deepEqual([it.rows(), it.says().slice(1), it.byId.offline.textContent], [rows, ['1 change waiting', ''], NOTICE]);
+
+    await it.back();
+    assert.deepEqual([it.rows(), it.says().slice(1), it.byId.offline.textContent], [rows.map((row) => row.filter((text) => text !== MARK)), ['', ''], '']);
+    assert.deepEqual(it.rows(), listed(it.server.items).map((i) => [i.title, i.done]));
+    assert.deepEqual(it.sent[1], it.sent[0]);
+    assert.deepEqual(it.kept(), []);
+  });
+}
+
+test('a change is on the device before the page shows it', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  await it.open();
+  await it.lose();
+  const { setItem } = localStorage;
+  const shown = [];
+  localStorage.setItem = (key, value) => {
+    shown.push([names(it.byId), it.byId.waiting.textContent]);
+    setItem(key, value);
+  };
+  await it.add('Bread');
+  it.remove('Milk');
+  assert.deepEqual(shown, [[['Milk'], ''], [['Milk', 'Bread'], '1 change waiting']]);
+});
+
+test('after a restart without the server the changes are still there, and at a start with the server they are sent without a press', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread'), item('Tea'));
+  await it.open();
+  await it.lose();
+  await it.add('Eggs');
+  it.tick('Eggs');
+  it.tick('Milk');
+  it.remove('Tea');
+  const before = [it.rows(), it.says()];
+  assert.deepEqual(before, [[['Milk', true, MARK], ['Bread', false], ['Eggs', true, MARK]], ['1 item left', '4 changes waiting', '']]);
+
+  await it.open();
+  assert.deepEqual([it.rows(), it.says(), it.byId.offline.textContent], [...before, NOTICE]);
+  // One more, after those of the page before
+  it.tick('Milk', false);
+  assert.deepEqual(it.sent, []);
+
+  it.net = null;
+  await it.open();
+  assert.deepEqual(it.sent.map(({ method, path, body }) => [method, path.split('/')[3] ?? body.title, body?.done]), [
+    ['POST', 'Eggs', undefined],
+    ['PATCH', it.sent[0].body.id, true],
+    ['PATCH', 'Milk', true],
+    ['DELETE', 'Tea', undefined],
+    ['PATCH', 'Milk', false],
+  ]);
+  assert.deepEqual([it.rows(), it.says()], [[['Milk', false], ['Bread', false], ['Eggs', true]], ['2 items left', '', '']]);
+  assert.deepEqual(it.kept(), []);
+});
+
+test('the changes are sent one after another, each is taken off the device when it is answered, and one that is made meanwhile comes last', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread'));
+  await it.open();
+  await it.lose();
+  it.tick('Milk');
+  it.remove('Bread');
+  /** Answers the oldest change that has no answer yet */
+  const waits = [];
+  const answer = async () => {
+    waits.shift()();
+    await settled();
+  };
+  await it.back(async (path, options) => {
+    if (options.method !== 'GET') await new Promise((done) => waits.push(done));
+    return it.server.answer(path, options);
+  });
+  assert.deepEqual([it.sent.map((s) => s.method), it.kept().length, it.byId.offline.textContent], [['PATCH'], 2, '']);
+  assert.deepEqual([it.rows(), it.byId.waiting.textContent], [[['Milk', true, MARK]], '2 changes waiting']);
+
+  await it.add('Eggs');
+  assert.deepEqual([it.rows().at(-1), it.byId.waiting.textContent, it.sent.length], [['Eggs', false, MARK], '3 changes waiting', 1]);
+  // This one cannot wait, but it has its place in the line
+  await pick(due(it.unfold('Milk')), '9999-01-01');
+  assert.equal(it.sent.length, 1);
+
+  await answer();
+  assert.deepEqual([it.sent.map((s) => s.method), it.kept().map((c) => c.kind)], [['PATCH', 'DELETE'], ['delete', 'add']]);
+  assert.deepEqual([names(it.byId), it.byId.waiting.textContent], [['Milk', 'Eggs'], '2 changes waiting']);
+  await answer();
+  assert.deepEqual([it.sent.map((s) => s.method), it.kept().map((c) => c.kind)], [['PATCH', 'DELETE', 'POST'], ['add']]);
+  await answer();
+  assert.deepEqual([it.sent.map((s) => s.method), it.kept()], [['PATCH', 'DELETE', 'POST', 'PATCH'], []]);
+  await answer();
+  assert.deepEqual([it.rows(), it.says()], [[['Milk', true], ['Eggs', false]], ['1 item left', '', '']]);
+  assert.equal(due(it.unfold('Milk')).value, '9999-01-01');
+});
+
+test('a new item is sent with an id that the page made, also online', async (t) => {
+  const it = onTheWay(t);
+  await it.open();
+  await it.add('Milk');
+  await it.add('Milk');
+  const [first, second] = it.sent.map(({ body }) => body);
+  assert.deepEqual([Object.keys(first), first.title], [['id', 'title'], 'Milk']);
+  assert.match(first.id, /^[\w-]{1,200}$/);
+  assert.notEqual(first.id, second.id);
+  assert.deepEqual(it.server.items.map((i) => i.id), [first.id, second.id]);
+});
+
+test('an item that is added offline and then completed or deleted ends up the same way on the server', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  await it.open();
+  await it.lose();
+  for (const name of ['Bread', 'Tea']) await it.add(name);
+  it.tick('Bread');
+  it.remove('Tea');
+  await it.back();
+  assert.deepEqual(listed(it.server.items).map((i) => [i.title, i.done]), [['Milk', false], ['Bread', true]]);
+  assert.deepEqual(trash(it.server.items).map((i) => i.title), ['Tea']);
+  assert.deepEqual([it.rows(), it.says()], [[['Milk', false], ['Bread', true]], ['1 item left', '', '']]);
+});
+
+test('when the answers get lost each change is sent again as it was, the ones after it wait, and nothing is made twice', async (t) => {
+  const it = onTheWay(t, { ...item('Report', null, '2026-12-28'), repeat: 'daily' });
+  it.now = new Date(2026, 11, 30, 12).getTime();
+  await it.open();
+  await it.lose();
+  await it.add('Milk');
+  it.tick('Report');
+  it.tick('Milk');
+  // The server makes all of them, but these answers do not come back: twice that to the add, then one for each of the others
+  const lost = [1, 2, 4, 6];
+  const net = async (path, options) => {
+    const got = await it.server.answer(path, options);
+    if (options.method !== 'GET' && lost.includes(it.sent.length)) throw new TypeError('Failed to fetch');
+    return got;
+  };
+  for (const [count, waits] of [[1, '3 changes waiting'], [2, '3 changes waiting'], [4, '2 changes waiting'], [6, '1 change waiting']]) {
+    await it.back(net);
+    assert.deepEqual([it.sent.length, it.byId.waiting.textContent], [count, waits]);
+    assert.deepEqual([it.byId.offline.textContent, it.byId.problem.textContent], [NOTICE, '']);
+  }
+  await it.back(net);
+  const [first, , , report, , milk] = it.sent;
+  assert.deepEqual(it.sent, [first, first, first, report, report, milk, milk]);
+  assert.deepEqual([first.body.title, report.path, milk.path], ['Milk', '/api/items/Report', `/api/items/${first.body.id}`]);
+  assert.deepEqual(it.rows(), [['Report', true, 'Dec 28, 2026', 'Daily'], ['Milk', true], ['Report', false, 'Dec 31, 2026', 'Daily']]);
+  assert.deepEqual([it.says(), it.kept()], [['1 item left', '', ''], []]);
+});
+
+test('a repeating item is sent with the day on which it was ticked, also on a later day', async (t) => {
+  const it = onTheWay(t, { ...item('Report', null, '2026-12-28'), repeat: 'daily' });
+  it.now = new Date(2026, 11, 30, 23, 59).getTime();
+  await it.open();
+  await it.lose();
+  it.tick('Report');
+  // The next one comes from the server
+  assert.deepEqual(it.rows(), [['Report', true, MARK, 'Dec 28, 2026', 'Daily']]);
+  it.now = new Date(2027, 0, 5, 12).getTime();
+  it.net = null;
+  await it.open();
+  assert.deepEqual(it.sent, [{ method: 'PATCH', path: '/api/items/Report', body: { done: true, today: '2026-12-30' } }]);
+  assert.deepEqual(listed(it.server.items).map((i) => i.due), ['2026-12-28', '2026-12-31']);
+});
+
+test('only what the person did is sent, and what somebody else changed meanwhile is on the page', async (t) => {
+  const it = onTheWay(t, item('Milk', ['home']), item('Bread'));
+  await it.open();
+  await it.lose();
+  it.tick('Milk');
+  it.server.items = change(it.server.items, 'Milk', { title: 'Oat milk', due: '9999-01-01', untag: 'home' });
+  it.server.items = add(it.server.items, { id: 'tea', title: 'Tea' }, { now: '' });
+  await it.back();
+  const [{ body, ...rest }] = it.sent;
+  assert.deepEqual([rest, Object.keys(body), body.done], [{ method: 'PATCH', path: '/api/items/Milk' }, ['done', 'today'], true]);
+  assert.deepEqual(it.rows(), [['Oat milk', true, 'Jan 1, 9999'], ['Bread', false], ['Tea', false]]);
+});
+
+test('a waiting delete of an item that somebody else has deleted counts as made', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread'));
+  await it.open();
+  await it.lose();
+  it.remove('Milk');
+  it.tick('Bread');
+  // Deleted after the page has read the list, and before the change arrives
+  await it.back((path, options) => {
+    if (options.method === 'DELETE') it.server.items = remove(it.server.items, 'Milk', { now: '' });
+    return it.server.answer(path, options);
+  });
+  assert.deepEqual([it.rows(), it.says()], [[['Bread', true]], ['All done', '', '']]);
+  assert.deepEqual([it.sent.map((s) => s.method), it.kept(), kept().map((i) => i.title)], [['DELETE', 'PATCH'], [], ['Bread']]);
+
+  // Also as the last one, when no list comes after it
+  await it.lose();
+  it.remove('Bread');
+  await it.back((path, options) => {
+    if (options.method === 'DELETE') it.server.items = [];
+    return it.server.answer(path, options);
+  });
+  assert.deepEqual([it.rows(), it.says(), it.kept(), kept()], [[], ['', '', ''], [], []]);
+  assert.deepEqual(it.told(), []);
+});
+
+test('a waiting change that the server refuses is taken off the device with a notice, and the ones after it are sent', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread'), item('Tea'));
+  await it.open();
+  const told = [];
+  for (const [status, error] of [[404, 'That item is gone.'], [400, 'Pick a real date.'], [500, 'Something went wrong.']]) {
+    await it.lose();
+    it.sent.length = 0;
+    const done = !box(it.li('Tea')).checked;
+    it.tick('Bread', done);
+    it.tick('Milk');
+    it.tick('Tea', done);
+    await it.back((path, options) => (path.endsWith('/Milk') ? json(status, { error })() : it.server.answer(path, options)));
+    assert.deepEqual(it.sent.map((s) => s.path), ['Bread', 'Milk', 'Tea'].map((id) => `/api/items/${id}`), error);
+    // What was not made is not shown as made
+    assert.deepEqual([it.rows(), it.kept()], [[['Milk', false], ['Bread', done], ['Tea', done]], []], error);
+    // One notice more, and nothing where the next success would wipe it
+    told.push(`Complete "Milk" was not made: ${error}`);
+    assert.deepEqual([it.told(), it.says().slice(1), it.byId.offline.textContent], [told, ['', ''], ''], error);
+  }
+});
+
+for (const [kind, act, name] of [
+  ['add', (it) => it.add('Buy milk'), 'Add "Buy milk" was not made'],
+  ['tick', (it) => it.tick('Milk'), 'Complete "Milk" was not made'],
+  ['untick', (it) => it.tick('Tea', false), 'Reopen "Tea" was not made'],
+  ['delete', (it) => it.remove('Milk'), 'Delete "Milk" was not made'],
+]) {
+  test(`the notice of a refused change names what was not made, the item and the reason, and its button says which one it dismisses: ${kind}`, async (t) => {
+    const it = onTheWay(t, item('Milk'), { ...item('Tea'), done: true });
+    await it.open();
+    await it.lose();
+    const before = it.rows();
+    act(it);
+    await it.back((path, options) => (options.method === 'GET' ? it.server.answer(path, options) : json(500, { error: '<b>No</b>.' })()));
+    assert.deepEqual([it.told(), it.kept(), it.rows()], [[`${name}: <b>No</b>.`], [], before]);
+    const button = it.dismissal(0);
+    assert.deepEqual([button.type, button.textContent, button.attributes['aria-label']], ['button', 'Dismiss', `Dismiss: ${name}`]);
+  });
+}
+
+/** Three ticks were made offline, and the server has refused these, each with this reason */
+async function withRefused(t, refused) {
+  const it = onTheWay(t, item('Milk'), item('Bread'), item('Tea'));
+  await it.open();
+  await it.lose();
+  for (const name of ['Milk', 'Bread', 'Tea']) it.tick(name);
+  await it.back((path, options) => {
+    const error = options.method === 'PATCH' && refused[path.split('/')[3]];
+    return error ? json(500, { error })() : it.server.answer(path, options);
+  });
+  it.net = null;
+  return it;
+}
+
+test('of three waiting changes the second is refused: the others are made on the server, and one notice is shown', async (t) => {
+  const it = await withRefused(t, { Bread: 'No.' });
+  assert.deepEqual(it.sent.map((s) => s.path), ['Milk', 'Bread', 'Tea'].map((id) => `/api/items/${id}`));
+  assert.deepEqual(it.server.items.map((i) => i.done), [true, false, true]);
+  assert.deepEqual([it.told(), it.rows(), it.says()], [['Complete "Bread" was not made: No.'], [['Milk', true], ['Bread', false], ['Tea', true]], ['1 item left', '', '']]);
+});
+
+test('a notice stays through what works, what is refused and a reload, until its own button is pressed', async (t) => {
+  const it = await withRefused(t, { Milk: 'No.', Bread: 'Not this.' });
+  const told = ['Complete "Milk" was not made: No.', 'Complete "Bread" was not made: Not this.'];
+  const lines = [...it.byId.rejected.children];
+  const { append } = it.byId.rejected;
+  const read = [];
+  it.byId.rejected.append = function (...added) {
+    read.push(...added.map((li) => li.children[0].textContent));
+    append.apply(this, added);
+  };
+  const stay = (message) => {
+    assert.deepEqual(it.told(), told, message);
+    // What is put in again would be read again
+    assert.deepEqual([it.byId.rejected.children.slice(0, 2).every((li, n) => li === lines[n]), read], [true, told.slice(2)], message);
+  };
+  stay('at first');
+  await it.add('Eggs');
+  await it.tick('Milk');
+  stay('after changes that work');
+  it.net = json(400, { error: 'Not now.' });
+  await it.tick('Milk', false);
+  assert.equal(it.byId.problem.textContent, 'Not now.');
+  stay('after a refused change');
+  await it.lose();
+  it.tick('Tea', false);
+  await it.back();
+  stay('after a waiting change that works');
+  await it.lose();
+  it.remove('Tea');
+  await it.back((path, options) => (options.method === 'DELETE' ? json(500, { error: 'No.' })() : it.server.answer(path, options)));
+  told.push('Delete "Tea" was not made: No.');
+  stay('after one more that is refused');
+
+  // With the server, without it, and when it refuses the list
+  for (const [name, net] of [['online', null], ['offline', gone], ['refused', json(500, { error: 'Something went wrong.' })]]) {
+    it.net = net;
+    await it.open();
+    assert.deepEqual(it.told(), told, name);
+  }
+
+  it.net = null;
+  await it.open();
+  it.dismissal(1).on.click();
+  told.splice(1, 1);
+  assert.deepEqual(it.told(), told);
+  await it.open();
+  assert.deepEqual(it.told(), told);
+  it.dismissal(0).on.click();
+  it.dismissal(0).on.click();
+  assert.deepEqual([it.told(), Object.keys(it.stored)], [[], ['list']]);
+  await it.open();
+  assert.deepEqual(it.told(), []);
+});
+
+test('the notices name items, so they are not on the page before the server has said that no password is wanted', async (t) => {
+  const it = await withRefused(t, { Milk: 'No.' });
+  const slow = Promise.withResolvers();
+  it.net = () => slow.promise;
+  await it.open();
+  assert.deepEqual(it.told(), []);
+  slow.resolve(refused());
+  await settled();
+  // With the list, which has them in it
+  assert.deepEqual([it.byId.login.hidden, it.byId.list.hidden], [false, true]);
+  it.net = async (path, options) => (path === '/api/login' ? json(200, {})() : it.server.answer(path, options));
+  it.byId.login.on.submit({ preventDefault() {} });
+  await settled();
+  assert.deepEqual([it.byId.list.hidden, it.told()], [false, ['Complete "Milk" was not made: No.']]);
+});
+
+test('the focus goes from a dismissed notice to the next one, else to the one before, else to the box for a new item', async (t) => {
+  const it = await withRefused(t, { Milk: 'No.', Bread: 'No.', Tea: 'No.' });
+  const [milk, bread, tea] = [0, 1, 2].map(it.dismissal);
+  // Safari does not move the focus to a button that is clicked
+  await click(bread, true);
+  focused(tea);
+  await click(tea, true);
+  focused(milk);
+  await click(milk, true);
+  focused(it.byId.add.title);
+});
+
+/** Leaves this much room on a device, next to what is on it now */
+function leaveRoom(stored, room) {
+  const size = () => Object.entries(stored).reduce((sum, [key, value]) => sum + key.length + value.length, 0);
+  const limit = size() + room;
+  const { setItem } = localStorage;
+  localStorage.setItem = (key, value) => {
+    const old = key in stored ? key.length + stored[key].length : 0;
+    if (size() - old + key.length + value.length > limit) throw new Error('QuotaExceededError');
+    setItem(key, value);
+  };
+}
+
+for (const [name, act, status, error] of [
+  // The ids are short, so the reason needs more room than the change gives back
+  ['delete', (it) => it.remove('Milk'), 500, 'Something went wrong.'],
+  ['tick', (it) => it.tick('Milk'), 404, 'That item is gone.'],
+]) {
+  test(`on a full device the notice of a refused ${name} is stored, and so is the list as soon as it fits again`, async (t) => {
+    const it = onTheWay(t, item('Milk'), item('Tea'));
+    await it.open();
+    await it.lose();
+    act(it);
+    it.tick('Tea');
+    leaveRoom(it.stored, 0);
+    await it.back((path, options) => (path.endsWith('/Milk') && options.method !== 'GET' ? json(status, { error })() : it.server.answer(path, options)));
+    const told = [`${name === 'tick' ? 'Complete' : 'Delete'} "Milk" was not made: ${error}`];
+    assert.deepEqual([it.told(), it.byId.problem.textContent, it.kept(), it.sent.length], [told, '', [], 2]);
+    assert.deepEqual([it.rows(), kept()], [[['Milk', false], ['Tea', true]], it.server.items]);
+    it.net = null;
+    await it.tick('Tea', false);
+    assert.deepEqual(it.told(), told);
+    it.net = gone;
+    await it.open();
+    assert.deepEqual([it.told(), it.rows()], [told, [['Milk', false], ['Tea', false]]]);
+  });
+}
+
+test('on a full device the copy of the list gives way to the notice of a refused change when nothing else is sent after it, and comes back when that is dismissed', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Tea'));
+  await it.open();
+  await it.lose();
+  it.remove('Milk');
+  leaveRoom(it.stored, 0);
+  await it.back((path, options) => (options.method === 'DELETE' ? json(500, { error: 'Something went wrong.' })() : it.server.answer(path, options)));
+  const told = ['Delete "Milk" was not made: Something went wrong.'];
+  assert.deepEqual([it.told(), Object.keys(it.stored).map((key) => key.split(' ')[0]), it.rows()], [told, ['rejected'], [['Milk', false], ['Tea', false]]]);
+  // As after a reload, on a device that is still as full
+  const stored = { ...it.stored };
+  it.dismissal(0).on.click();
+  assert.deepEqual([it.told(), Object.keys(it.stored), kept()], [[], ['list'], it.server.items]);
+  it.stored = stored;
+  await it.open();
+  assert.deepEqual([it.told(), it.rows()], [told, [['Milk', false], ['Tea', false]]]);
+});
+
+test('a notice that has no room on the device whatever is taken off stays on the page, and is stored when there is some', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread'));
+  await it.open();
+  await it.lose();
+  it.tick('Milk');
+  it.tick('Bread');
+  const { setItem } = localStorage;
+  localStorage.setItem = () => {
+    throw new Error('QuotaExceededError');
+  };
+  await it.back((path, options) => (path.endsWith('/Milk') ? json(404, { error: 'That item is gone.' })() : it.server.answer(path, options)));
+  assert.deepEqual([it.told(), it.kept(), Object.keys(it.stored)], [[GONE], [], []]);
+  it.net = null;
+  await it.tick('Milk');
+  await it.lose();
+  // Also what cannot be kept now leaves it alone
+  it.tick('Bread', false);
+  assert.deepEqual([it.told(), it.byId.problem.textContent, it.rows()], [[GONE], NO_ROOM, [['Milk', true], ['Bread', true]]]);
+
+  localStorage.setItem = setItem;
+  it.tick('Bread', false);
+  await it.back();
+  assert.deepEqual([it.told(), it.kept(), kept()], [[GONE], [], it.server.items]);
+  await it.open();
+  assert.deepEqual(it.told(), [GONE]);
+
+  // Dismissed while it has no room
+  await it.lose();
+  it.tick('Bread');
+  localStorage.setItem = () => {
+    throw new Error('QuotaExceededError');
+  };
+  await it.back(json(500, { error: 'No.' }));
+  await it.pass(6000);
+  it.net = (path, options) => (options.method === 'GET' ? it.server.answer(path, options) : json(500, { error: 'No.' })());
+  await it.pass(3000);
+  assert.deepEqual(it.told(), [GONE, 'Complete "Bread" was not made: No.']);
+  localStorage.setItem = setItem;
+  it.dismissal(1).on.click();
+  it.dismissal(0).on.click();
+  assert.deepEqual([it.told(), Object.keys(it.stored)], [[], ['list']]);
+});
+
+test('a title that the server would refuse is refused offline with the same reason, and is not kept', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  await it.open();
+  for (const [title, reason] of [['', 'Write something first.'], ['   ', 'Write something first.'], ['x'.repeat(201), 'Keep it to 200 characters.']]) {
+    // Online
+    await it.back();
+    await it.add(title);
+    assert.deepEqual([it.byId.problem.textContent, it.byId.add.title.value], [reason, title]);
+    // Not known to be offline yet, and then known
+    it.byId.problem.textContent = '';
+    it.net = gone;
+    await it.add(title);
+    assert.equal(it.byId.problem.textContent, reason);
+    await it.lose();
+    it.byId.problem.textContent = '';
+    it.sent.length = 0;
+    it.add(title);
+    assert.equal(it.byId.problem.textContent, reason);
+    await settled();
+    assert.deepEqual([it.sent, it.kept(), it.byId.waiting.textContent, names(it.byId), it.byId.add.title.value], [[], [], '', ['Milk'], title]);
+  }
+  await it.add('x'.repeat(200));
+  assert.deepEqual([it.byId.problem.textContent, it.kept().length], ['', 1]);
+});
+
+test('a pasted text that is far too long for a title does not put the page offline when the server cuts the connection', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  await it.open();
+  it.net = async (path, { body }) => (body.length > 10_000 ? gone() : assert.fail('something else was sent'));
+  await it.add('x'.repeat(1_000_000));
+  assert.deepEqual([it.byId.problem.textContent, it.byId.offline.textContent, it.byId.add.title.value.length], ['Keep it to 200 characters.', '', 1_000_000]);
+});
+
+/** An offline add is being sent, and the person first sets the item not to repeat, and then ticks it. Ends the add as told */
+async function repeatOffThenTick(t, end) {
+  const it = onTheWay(t, { ...item('Report', null, '2000-01-01'), repeat: 'daily' });
+  await it.open();
+  await it.lose();
+  await it.add('Milk');
+  const slow = Promise.withResolvers();
+  await it.back(async (path, options) => {
+    if (options.method === 'POST') await slow.promise;
+    return it.server.answer(path, options);
+  });
+  await pick(repeat(it.unfold('Report')), '');
+  it.tick('Report');
+  assert.deepEqual([it.sent.length, it.byId.waiting.textContent], [1, '2 changes waiting']);
+  end(slow);
+  await settled();
+  return { it, order: () => it.sent.map(({ method, body }) => `${method} ${body.title ?? Object.keys(body)[0]}`) };
+}
+
+test('a tick that is made while others are sent does not overtake a change that is in the line already', async (t) => {
+  const { it, order } = await repeatOffThenTick(t, (slow) => slow.resolve());
+  assert.deepEqual(order(), ['POST Milk', 'PATCH repeat', 'PATCH done']);
+  // Ticked first, it would have got a next one
+  assert.deepEqual(listed(it.server.items).map((i) => [i.title, i.done, i.repeat]), [['Report', true, undefined], ['Milk', false, undefined]]);
+  assert.deepEqual([it.rows(), it.says(), it.kept()], [[['Report', true], ['Milk', false]], ['1 item left', '', ''], []]);
+});
+
+test('nothing in the line is sent after a waiting change that is not answered, and what cannot wait was not made', async (t) => {
+  const { it, order } = await repeatOffThenTick(t, (slow) => slow.reject(new TypeError('Failed to fetch')));
+  assert.deepEqual([order(), it.says().slice(1), repeat(it.li('Report')).value], [['POST Milk'], ['2 changes waiting', NOT_MADE], 'daily']);
+  await it.back();
+  assert.deepEqual([order(), it.byId.waiting.textContent], [['POST Milk', 'POST Milk', 'PATCH done'], '']);
+});
+
+for (const done of [true, false]) {
+  test(`an item that somebody else has deleted is gone when its waiting ${done ? 'tick' : 'untick'} was the last change, and a notice says why`, async (t) => {
+    const it = onTheWay(t, { ...item('Milk'), done: !done }, item('Bread'));
+    await it.open();
+    await it.lose();
+    it.tick('Milk', done);
+    // Deleted after the page has read the list, and before the change arrives
+    await it.back((path, options) => {
+      if (options.method === 'PATCH') it.server.items = remove(it.server.items, 'Milk', { now: '' });
+      return it.server.answer(path, options);
+    });
+    assert.deepEqual([it.rows(), it.says()], [[['Bread', false]], ['1 item left', '', '']]);
+    assert.deepEqual(it.told(), [`${done ? 'Complete' : 'Reopen'} "Milk" was not made: That item is gone.`]);
+    assert.deepEqual([it.kept(), kept().map((i) => i.title)], [[], ['Bread']]);
+  });
+}
+
+/** Counts what a request for the list is answered with, and refuses it this many times before the server gets it */
+function refusing(it, times, status = 500, error = 'Something went wrong.') {
+  const net = (path, options) => {
+    if (options.method === 'GET' && ++net.asked <= times) return json(status, { error })();
+    return it.server.answer(path, options);
+  };
+  net.asked = 0;
+  return net;
+}
+
+for (const [when, times, begin] of [
+  ['at the start', 3, (it, net) => {
+    it.net = net;
+    return it.open();
+  }],
+  ['when the server is back', 4, (it, net) => it.back(net)],
+]) {
+  test(`when the server refuses the list ${when}, the count of the waiting changes stays, and they are sent as soon as the list comes`, async (t) => {
+    const it = onTheWay(t, item('Milk'));
+    await it.open();
+    await it.lose();
+    it.tick('Milk');
+    await it.add('Bread');
+    const net = refusing(it, times);
+    await begin(it, net);
+    assert.deepEqual([it.says().slice(1), it.byId.offline.textContent, it.sent], [['2 changes waiting', 'Something went wrong.'], '', []]);
+
+    // The page asks by itself, and says the same only once
+    const told = [];
+    let text = it.byId.problem.textContent;
+    Object.defineProperty(it.byId.problem, 'textContent', { get: () => text, set: (value) => told.push((text = value)) });
+    while (net.asked < times) {
+      const before = net.asked;
+      await it.pass(3000);
+      assert.deepEqual([net.asked, it.sent, it.byId.waiting.textContent], [before + 1, [], '2 changes waiting']);
+    }
+    assert.deepEqual(told, []);
+    await it.pass(3000);
+    assert.deepEqual([it.sent.map((s) => s.method), it.kept(), it.byId.offline.textContent], [['PATCH', 'POST'], [], '']);
+    // What was wrong with the list is over
+    assert.deepEqual([it.rows(), it.says()], [[['Milk', true], ['Bread', false]], ['1 item left', '', '']]);
+    await it.pass(30_000);
+    assert.equal(net.asked, times + 1);
+  });
+}
+
+test('why a change that cannot wait was not made stays when the server refuses the list after it, and when that comes', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  await it.open();
+  it.net = gone;
+  await pick(due(it.unfold('Milk')), '9999-01-01');
+  it.tick('Milk');
+  assert.deepEqual([it.byId.offline.textContent, it.kept().length], [NOTICE, 1]);
+  // The tick is kept, so there is nothing to say about it. The next one cannot be
+  await it.add('');
+  const net = refusing(it, 2);
+  await it.back(net);
+  assert.deepEqual([net.asked, it.byId.problem.textContent, it.byId.offline.textContent], [2, 'Write something first.', '']);
+  await it.pass(3000);
+  assert.deepEqual([net.asked, it.byId.problem.textContent, it.kept()], [3, 'Write something first.', []]);
+});
+
+test('the list is asked for again and again only while changes wait, and not when the server wants the password', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  it.net = refusing(it, 99);
+  await it.open();
+  await it.pass(30_000);
+  assert.deepEqual([it.net.asked, it.byId.problem.textContent, it.byId.waiting.textContent], [1, 'Something went wrong.', '']);
+
+  it.net = null;
+  await it.open();
+  await it.lose();
+  it.tick('Milk');
+  it.net = refusing(it, 99, 401, 'Enter the password first.');
+  await it.open();
+  await it.pass(30_000);
+  assert.deepEqual([it.net.asked, it.byId.login.hidden, it.byId.waiting.textContent, it.sent], [1, false, '1 change waiting', []]);
+});
+
+test('while the server refuses the list, a change that cannot wait is sent after those that do', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  await it.open();
+  await it.lose();
+  it.tick('Milk');
+  await it.back(refusing(it, 99));
+  assert.deepEqual(it.sent, []);
+  await pick(due(it.unfold('Milk')), '9999-01-01');
+  assert.deepEqual(it.sent.map(({ body }) => Object.keys(body)[0]), ['done', 'due']);
+  assert.deepEqual([listed(it.server.items).map((i) => [i.done, i.due]), it.kept(), it.byId.waiting.textContent], [[[true, '9999-01-01']], [], '']);
+});
+
+test('while the page has not got the list, an item that a waiting change finds deleted goes from the one on the device, and nothing else does', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread'));
+  await it.open();
+  await it.lose();
+  it.tick('Milk');
+  it.net = (path, options) => (options.method === 'PATCH' ? json(404, { error: 'That item is gone.' }) : json(500, { error: 'Something went wrong.' }))();
+  await it.open();
+  await it.add('Tea');
+  await settled();
+  assert.deepEqual([it.sent.map((s) => s.method), it.kept(), kept().map((i) => i.title), it.byId.empty.hidden], [['PATCH', 'POST'], [], ['Bread'], true]);
+  await it.lose();
+  assert.deepEqual([it.rows(), it.byId.offline.textContent], [[['Bread', false]], NOTICE]);
+});
+
+/** Lets the server answer these requests for the list, one after the other, and every later one: at once, only when `next` is called ('later'), or with an error, at once ('no') or then ('no, later'). The list is the one from when it was asked for */
+function listing(it, ...answers) {
+  const held = [];
+  const net = async (path, options) => {
+    if (options.method !== 'GET') return it.server.answer(path, options);
+    net.asked++;
+    const how = answers.shift() ?? '';
+    const got = how.startsWith('no') ? json(500, { error: 'Something went wrong.' })() : await it.server.answer(path, options);
+    if (how.endsWith('later')) await new Promise((done) => held.push(done));
+    return got;
+  };
+  net.asked = 0;
+  net.next = async () => {
+    held.shift()();
+    await settled();
+  };
+  return net;
+}
+
+for (const [name, act, told] of [
+  ['delete', (it) => it.remove('Milk'), []],
+  ['tick', (it) => it.tick('Milk'), [GONE]],
+]) {
+  test(`an item that a waiting ${name} finds deleted does not come back with a list that was asked for before`, async (t) => {
+    const it = onTheWay(t, item('Milk'), item('Bread'));
+    await it.open();
+    await it.lose();
+    act(it);
+    // The page asks by itself, and the browser hears of a network. Then somebody else deletes the item
+    const net = listing(it, 'later', 'later');
+    await it.back(net);
+    window.on.online();
+    await settled();
+    assert.equal(net.asked, 2);
+    it.server.items = remove(it.server.items, 'Milk', { now: '' });
+    const shows = () => assert.deepEqual([it.rows(), it.says(), it.told(), it.kept(), kept().map((i) => i.title)], [[['Bread', false]], ['1 item left', '', ''], told, [], ['Bread']]);
+    await net.next();
+    assert.equal(it.sent.length, 1);
+    shows();
+    await net.next();
+    shows();
+
+    // Somebody puts it back, and the page asks after that
+    it.server.items = [item('Milk'), item('Bread')];
+    window.on.offline();
+    await settled();
+    assert.deepEqual(names(it.byId), ['Milk', 'Bread']);
+  });
+}
+
+for (const [kind, answers, asked] of [
+  ['is on its way', ['no', 'later'], 2],
+  ['is on its way and is refused', ['no', 'no, later'], 3],
+  ['was refused again', ['no', 'no'], 3],
+  ['was refused again, and is once more after them', ['no', 'no', 'no'], 4],
+]) {
+  test(`the list of the server still comes when the last waiting changes find their item deleted while the request for it ${kind}`, async (t) => {
+    const it = onTheWay(t, item('Milk'), item('Bread'));
+    await it.open();
+    await it.lose();
+    it.tick('Milk');
+    it.server.items = add(remove(it.server.items, 'Milk', { now: '' }), { id: 'tea', title: 'Tea' }, { now: '' });
+    // The page has only what is on the device
+    await it.open();
+    const net = listing(it, ...answers);
+    await it.back(net);
+    assert.deepEqual([net.asked, it.sent, it.says().slice(1), it.byId.offline.textContent], [2, [], ['1 change waiting', 'Something went wrong.'], '']);
+    // The person makes one more, and that is why they are sent
+    it.tick('Milk', false);
+    await settled();
+    const told = [GONE, 'Reopen "Milk" was not made: That item is gone.'];
+    assert.deepEqual([it.sent.length, it.rows(), it.says().slice(1), it.told()], [2, [['Bread', false]], ['', ''], told]);
+    if (kind.includes('on its way')) await net.next();
+    await it.pass(6000);
+    assert.deepEqual([it.rows(), it.byId.offline.textContent, kept().map((i) => i.title)], [[['Bread', false], ['Tea', false]], '', ['Bread', 'Tea']]);
+    assert.deepEqual([it.says(), it.told()], [['2 items left', '', ''], told]);
+    await it.pass(30_000);
+    assert.equal(net.asked, asked);
+  });
+}
+
+for (const [kind, room, steps] of [
+  ['a full device, as soon as that has made room', 0, ['no room', 'drop', 'list']],
+  ['a device with room, before that is taken off', 1000, ['list', 'drop']],
+]) {
+  test(`the list with a change that was sent is stored on ${kind}`, async (t) => {
+    const it = onTheWay(t, item('Milk'));
+    await it.open();
+    await it.lose();
+    await it.add('Bread');
+    const size = () => Object.entries(it.stored).reduce((sum, [key, value]) => sum + key.length + value.length, 0);
+    const limit = size() + room;
+    const { setItem, removeItem } = localStorage;
+    const done = [];
+    localStorage.setItem = (key, value) => {
+      const old = key in it.stored ? key.length + it.stored[key].length : 0;
+      const fits = size() - old + key.length + value.length <= limit;
+      done.push(fits ? key : 'no room');
+      if (!fits) throw new Error('QuotaExceededError');
+      setItem(key, value);
+    };
+    localStorage.removeItem = (key) => {
+      done.push('drop');
+      removeItem(key);
+    };
+    await it.back();
+    assert.deepEqual(done, steps);
+    const shown = [[['Milk', false], ['Bread', false]], ['2 items left', '', '']];
+    assert.deepEqual([it.rows(), it.says()], shown);
+
+    it.net = gone;
+    await it.open();
+    assert.deepEqual([it.rows(), it.says(), it.byId.offline.textContent], [...shown, NOTICE]);
+  });
+}
+
+const NO_ROOM = 'The change could not be stored on this device, so it was not made.';
+
+for (const [kind, blocked] of [['full', false], ['blocked', true]]) {
+  test(`a change that the device cannot store is not made, and the page says so at once: ${kind}`, async (t) => {
+    const it = onTheWay(t, item('Milk'), item('Bread'));
+    await it.open();
+    const fails = () => {
+      throw new Error('no room');
+    };
+    localStorage.setItem = fails;
+    if (blocked) Object.defineProperty(globalThis, 'localStorage', { configurable: true, get: fails });
+    it.net = gone;
+    // The first of them is sent, since the page does not know yet
+    for (const time of [1, 2]) {
+      await it.add('Eggs');
+      assert.deepEqual([it.rows(), it.says()], [[['Milk', false], ['Bread', false]], ['2 items left', '', NO_ROOM]], String(time));
+      assert.deepEqual([it.byId.add.title.value, it.byId.offline.textContent], ['Eggs', NOTICE]);
+    }
+    for (const act of [() => it.tick('Milk'), () => it.remove('Milk')]) {
+      it.byId.problem.textContent = '';
+      act();
+      assert.deepEqual([it.rows(), it.says()], [[['Milk', false], ['Bread', false]], ['2 items left', '', NO_ROOM]]);
+    }
+    assert.deepEqual([it.sent.length, it.kept()], [1, []]);
+  });
+}
+
+test('changes are sent in the order in which they were made, also when an earlier one fails after a later one was stored', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  await it.open();
+  const slow = Promise.withResolvers();
+  it.net = () => slow.promise;
+  it.tick('Milk');
+  await settled();
+  await it.lose();
+  it.tick('Milk', false);
+  assert.deepEqual(it.kept().map((c) => c.done), [false]);
+  slow.reject(new TypeError('Failed to fetch'));
+  await settled();
+  assert.deepEqual([it.kept().map((c) => c.done), it.rows()], [[true, false], [['Milk', false, MARK]]]);
+  await it.back();
+  assert.deepEqual(it.sent.map(({ body }) => body.done), [true, true, false]);
+  assert.deepEqual([it.server.items[0].done, it.rows()], [false, [['Milk', false]]]);
+});
+
+test('a change does not overtake one from before it that did not reach the server', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread'));
+  await it.open();
+  const slow = Promise.withResolvers();
+  it.net = () => slow.promise;
+  it.tick('Milk');
+  // Both are in the line behind it
+  it.remove('Bread');
+  due(it.unfold('Milk')).value = '9999-01-01';
+  due(it.li('Milk')).on.change();
+  await settled();
+  it.net = null;
+  slow.reject(new TypeError('Failed to fetch'));
+  await settled();
+  assert.deepEqual([it.sent.length, it.kept().map((c) => c.kind)], [1, ['done', 'delete']]);
+  assert.deepEqual([due(it.li('Milk')).value, it.says()], ['', ['All done', '2 changes waiting', NOT_MADE]]);
+  await it.back();
+  assert.deepEqual([it.sent.map((s) => s.method), it.rows(), it.byId.waiting.textContent], [['PATCH', 'PATCH', 'DELETE'], [['Milk', true]], '']);
+});
+
+test('an answer that comes late while the page is offline does not take away what was done after it, and the page goes on to send that', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  await it.open();
+  const slow = Promise.withResolvers();
+  it.net = async (path, options) => {
+    await slow.promise;
+    return it.server.answer(path, options);
+  };
+  it.tick('Milk');
+  await settled();
+  await it.lose();
+  await it.add('Bread');
+  slow.resolve();
+  await settled();
+  assert.deepEqual([it.rows(), it.byId.waiting.textContent, it.byId.offline.textContent], [[['Milk', true], ['Bread', false, MARK]], '1 change waiting', NOTICE]);
+  await it.back();
+  assert.deepEqual([it.rows(), it.byId.waiting.textContent, it.byId.offline.textContent], [[['Milk', true], ['Bread', false]], '', '']);
+});
+
+test('no waiting change is lost when the server wants the password', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  await it.open();
+  await it.lose();
+  await it.add('Bread');
+  it.tick('Milk');
+  // The server answers with the list, and forgets the browser right after it
+  await it.back(async (path, options) => (options.method === 'GET' ? it.server.answer(path, options) : refused()));
+  assert.deepEqual([it.byId.login.hidden, it.byId.list.hidden, it.byId.problem.textContent], [false, true, 'Enter the password first.']);
+  assert.deepEqual([it.sent.length, it.kept().map((c) => c.kind)], [1, ['add', 'done']]);
+
+  it.net = (path, options) => (path === '/api/login' ? json(200, {})() : it.server.answer(path, options));
+  it.byId.login.on.submit({ preventDefault() {} });
+  await settled();
+  assert.deepEqual([it.rows(), it.says(), it.kept()], [[['Milk', true], ['Bread', false]], ['1 item left', '', ''], []]);
+});
+
+for (const [kind, lost] of [['the network stayed', false], ['the network was gone in between', true]]) {
+  for (const [how, listing] of [
+    ['does not come', () => new Promise(() => {})],
+    ['is refused', json(500, { error: 'Something went wrong.' })],
+  ]) {
+    test(`after the password was accepted the waiting changes are sent in order, also when the list ${how} and ${kind}`, async (t) => {
+      const it = onTheWay(t, item('Milk'));
+      await it.open();
+      await it.lose();
+      await it.add('Bread');
+      it.tick('Milk');
+      await it.back((path, options) => (options.method === 'GET' ? it.server.answer(path, options) : refused()));
+      const enter = async () => {
+        it.byId.login.on.submit({ preventDefault() {} });
+        await settled();
+      };
+      if (lost) {
+        it.net = gone;
+        await enter();
+        assert.equal(it.byId.offline.textContent, LOCKED_NOTICE);
+      }
+      assert.deepEqual([it.byId.login.hidden, it.kept().length], [false, 2]);
+
+      it.sent.length = 0;
+      it.net = (path, options) => {
+        if (path === '/api/login') return json(200, {})();
+        return (options.method === 'GET' ? listing : it.server.answer)(path, options);
+      };
+      await enter();
+      await settled();
+      assert.deepEqual(it.sent.filter(({ path }) => path !== '/api/login').map(({ method, body }) => [method, body.title ?? body.done]), [['POST', 'Bread'], ['PATCH', true]]);
+      assert.deepEqual([it.rows(), it.byId.waiting.textContent, it.kept(), it.byId.offline.textContent], [[['Milk', true], ['Bread', false]], '', [], '']);
+      assert.equal(due(it.unfold('Milk')).disabled, false);
+    });
+  }
+}
+
+test('when the password was accepted after the network was gone, the page asks for the list until it comes', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread'));
+  await it.open();
+  it.net = refused;
+  window.on.offline();
+  await settled();
+  const enter = async () => {
+    it.byId.login.on.submit({ preventDefault() {} });
+    await settled();
+  };
+  it.net = gone;
+  await enter();
+  it.server.items = remove(it.server.items, 'Bread', { now: '' });
+  const net = refusing(it, 3);
+  it.net = (path, options) => (path === '/api/login' ? json(200, {}) : net)(path, options);
+  await enter();
+  assert.deepEqual([it.byId.offline.textContent, it.byId.list.hidden, names(it.byId)], ['', false, ['Milk', 'Bread']]);
+  await it.pass(9000);
+  assert.deepEqual([net.asked, names(it.byId), it.byId.problem.textContent], [4, ['Milk'], '']);
+  await it.pass(30_000);
+  assert.equal(net.asked, 4);
+});
+
+test('a change that is made while others are sent is not sent either when the server wants the password for those', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  await it.open();
+  await it.lose();
+  await it.add('Bread');
+  const slow = Promise.withResolvers();
+  await it.back(async (path, options) => {
+    if (options.method === 'GET') return it.server.answer(path, options);
+    await slow.promise;
+    return refused();
+  });
+  it.tick('Milk');
+  slow.resolve();
+  await settled();
+  assert.deepEqual([it.sent.length, it.kept().map((c) => c.kind), it.byId.login.hidden], [1, ['add', 'done'], false]);
+
+  it.net = (path, options) => (path === '/api/login' ? json(200, {})() : it.server.answer(path, options));
+  it.byId.login.on.submit({ preventDefault() {} });
+  await settled();
+  assert.deepEqual([it.rows(), it.says(), it.kept()], [[['Milk', true], ['Bread', false]], ['1 item left', '', ''], []]);
+});
+
+/** Tabs of one browser: loads of the page that are open at the same time, each with a document and a window of its own, with one storage, one server and the network between them. Whatever a tab does, also after an answer or when it gets a lock, finds its own document. `sent` is every change that left a tab, with the number of the tab */
+async function tabs(t, count, ...items) {
+  const server = serverOf(...items);
+  const running = new AsyncLocalStorage();
+  const it = { server, stored: {}, sent: [], asked: [], net: null, tabs: [], kept: () => keptIn(it.stored) };
+  /** The number of the tab that is doing something */
+  it.who = () => it.tabs.indexOf(running.getStore());
+  browser(it.stored);
+  // What one tab writes, the others hear of a little later
+  const { setItem, removeItem } = localStorage;
+  const tell = (key) => {
+    for (const tab of it.opened()) if (tab !== running.getStore()) setImmediate(tab.hear, key);
+  };
+  localStorage.setItem = (key, value) => {
+    setItem(key, value);
+    tell(key);
+  };
+  localStorage.removeItem = (key) => {
+    removeItem(key);
+    tell(key);
+  };
+  for (const name of ['document', 'window']) {
+    Object.defineProperty(globalThis, name, { configurable: true, get: () => running.getStore()[name] });
+    t.after(() => delete globalThis[name]);
+  }
+  // Time only goes by when the test says so
+  let now = new Date(2026, 11, 24, 12).getTime();
+  /** How far the clock of the device was set forward, or back when it is less than 0. Nothing else that measures time hears of it */
+  it.set = 0;
+  t.mock.method(Date, 'now', () => now + it.set);
+  // This one begins with each tab
+  t.mock.method(performance, 'now', () => now - (running.getStore()?.born ?? 0));
+  let made = 0;
+  t.mock.method(globalThis, 'setTimeout', (f, ms) => {
+    running.getStore().timers.set(++made, { f, at: now + ms });
+    return made;
+  });
+  t.mock.method(globalThis, 'clearTimeout', (id) => running.getStore().timers.delete(id));
+  t.mock.method(AbortSignal, 'timeout', (ms) => {
+    const limit = new AbortController();
+    setTimeout(() => limit.abort(new Error('signal timed out')), ms);
+    return limit.signal;
+  });
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    const body = options.body && JSON.parse(options.body);
+    if (options.method === 'GET') it.asked.push(it.who());
+    else if (path !== '/api/login') it.sent.push([it.who(), options.method, path.split('/')[3] ?? body.title, body?.done]);
+    const over = new Promise((done, fail) => options.signal.addEventListener('abort', () => fail(options.signal.reason)));
+    const got = await Promise.race([(it.net ?? server.answer)(path, options), over]);
+    // The answer takes a while too
+    await settled();
+    return got;
+  });
+  it.settle = async () => {
+    for (let n = 0; n < 100; n++) await settled();
+  };
+  /** Lets this much time go by, or as much as a page waits before it asks again. A tab that is asleep does not notice, as one that the browser has stopped in the background */
+  it.pass = async (ms = 3000) => {
+    for (const end = now + ms; now < end; ) {
+      now += 100;
+      for (const tab of it.opened()) {
+        for (const [id, { f, at }] of tab.asleep ? [] : tab.timers) {
+          if (at > now) continue;
+          tab.timers.delete(id);
+          running.run(tab, f);
+        }
+      }
+      await it.settle();
+    }
+  };
+  /** The network is there or gone, and the browser tells every tab */
+  it.network = async (net) => {
+    it.net = net;
+    for (const tab of it.opened()) running.run(tab, () => tab.window.on[net === gone ? 'offline' : 'online']());
+    await it.settle();
+  };
+  it.open = async () => {
+    const byId = elements();
+    const tab = { byId, document: page(byId), window: element(), timers: new Map(), born: now, closed: false, asleep: false };
+    now += 700;
+    /** Does something in this tab */
+    tab.do = (f, ...given) => running.run(tab, f, ...given);
+    for (const [name, f] of Object.entries(hands(tab))) tab[name] = (...given) => tab.do(f, ...given);
+    tab.hear = (key) => tab.do(() => tab.window.on.storage({ key }));
+    /** Makes the page ask for the list, whether it is online or not */
+    tab.ask = () => tab.do(() => tab.window.on.offline());
+    tab.press = (button) => tab.do(() => button.on.click());
+    tab.enter = () => tab.do(() => byId.login.on.submit({ preventDefault() {} }));
+    it.tabs.push(tab);
+    await running.run(tab, () => import(`../public/page.js?start${++starts}`));
+    await it.settle();
+    return tab;
+  };
+  /** The tabs that nobody has closed. A closed one hears of nothing and does nothing more */
+  it.opened = () => it.tabs.filter((tab) => !tab.closed);
+  /** What every open tab shows: the rows, what it says, its notices and whether it is offline */
+  it.shows = () => it.opened().map((tab) => [tab.rows(), tab.says(), tab.told(), tab.byId.offline.textContent]);
+  for (let n = 0; n < count; n++) await it.open();
+  return it;
+}
+
+/** Offline, one tab ticks Milk, the other adds Tea, the first deletes Bread, and the other reopens Milk */
+async function takingTurns(it) {
+  const [one, two] = it.tabs;
+  await it.network(gone);
+  for (const act of [() => one.tick('Milk'), () => two.add('Tea'), () => one.remove('Bread'), () => two.tick('Milk', false)]) {
+    act();
+    await it.settle();
+  }
+  assert.equal(it.kept().length, 4);
+}
+const IN_TURNS = [
+  ['PATCH', 'Milk', true],
+  ['POST', 'Tea', undefined],
+  ['DELETE', 'Bread', undefined],
+  ['PATCH', 'Milk', false],
+];
+const twice = (one) => [one, one];
+
+test('two tabs send each waiting change once and in order when the server is back, and none is left', async (t) => {
+  const it = await tabs(t, 2, item('Milk'), item('Bread'));
+  await takingTurns(it);
+  await it.network(null);
+  assert.deepEqual(it.sent.map(([, ...what]) => what), IN_TURNS);
+  assert.deepEqual([it.kept(), listed(it.server.items).map((i) => [i.title, i.done])], [[], [['Milk', false], ['Tea', false]]]);
+  assert.deepEqual(it.shows(), twice([[['Milk', false], ['Tea', false]], ['2 items left', '', ''], [], '']));
+});
+
+for (const count of [1, 2]) {
+  test(`where the browser has no locks the waiting changes are still sent and none is lost, with ${count} of the tabs open`, async (t) => {
+    const it = await tabs(t, 2, item('Milk'), item('Bread'));
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: undefined });
+    await takingTurns(it);
+    it.tabs[1].closed = count === 1;
+    await it.network(null);
+    await it.pass(1000);
+    // Each once here too, since the tabs take turns
+    assert.deepEqual(it.sent.map(([, ...what]) => what), IN_TURNS);
+    assert.deepEqual([it.kept(), listed(it.server.items).map((i) => [i.title, i.done])], [[], [['Milk', false], ['Tea', false]]]);
+    for (const shown of it.shows()) assert.deepEqual(shown, [[['Milk', false], ['Tea', false]], ['2 items left', '', ''], [], '']);
+    // The note about the turn is gone
+    assert.deepEqual(Object.keys(it.stored), ['list']);
+  });
+}
+
+/** Two tabs without locks, in which these changes were made offline. Then the server is back, and the second tab asks it first and has its turn first */
+async function secondFirst(t, net, ...acts) {
+  const it = await tabs(t, 2, item('Milk'), item('Bread'));
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: undefined });
+  await it.network(gone);
+  for (const act of acts) {
+    act(it.tabs[0]);
+    await it.settle();
+  }
+  it.net = (path, options) => net(it, path, options);
+  for (const tab of it.tabs.toReversed()) tab.ask();
+  await it.settle();
+  return it;
+}
+
+for (const last of [0, 1]) {
+  test(`where the browser has no locks, a request that arrives late does not undo a later change of the same item, when tab ${last + 1} is slow`, async (t) => {
+    // Its first change is held on the way until the other tab has sent both, or as long as that lasts before the page gives up
+    const slow = Promise.withResolvers();
+    let first = true;
+    const it = await secondFirst(t, async (it, path, options) => {
+      if (options.method === 'PATCH' && it.who() === last && first) {
+        first = false;
+        await slow.promise;
+      }
+      return it.server.answer(path, options);
+    }, (tab) => tab.tick('Milk'), (tab) => tab.tick('Milk', false));
+    for (let n = 0; n < 40 && it.sent.filter(([who]) => who !== last).length < 2; n++) await it.pass(100);
+    slow.resolve();
+    await it.pass(6000);
+    assert.deepEqual([it.server.items[0].done, it.kept()], [false, []]);
+    assert.deepEqual(it.sent.map(([, , , done]) => done), [true, false]);
+    assert.deepEqual(it.tabs.map((tab) => tab.rows()), twice([['Milk', false], ['Bread', false]]));
+  });
+}
+
+for (const [clock, set] of [['is right', 0], ['is set back', -60_000], ['is set forward', 60_000]]) {
+  test(`where the browser has no locks, a request that arrives late does not undo a later change of the same item, when the clock ${clock} in between`, async (t) => {
+    const slow = Promise.withResolvers();
+    let first = true;
+    const it = await secondFirst(t, async (it, path, options) => {
+      if (options.method === 'PATCH' && first) {
+        first = false;
+        await slow.promise;
+      }
+      return it.server.answer(path, options);
+    }, (tab) => tab.tick('Milk'), (tab) => tab.tick('Milk', false));
+    await it.pass(500);
+    assert.deepEqual(it.sent, [[1, 'PATCH', 'Milk', true]]);
+    it.set = set;
+    await it.pass(700);
+    assert.equal(it.sent.length, 1);
+    slow.resolve();
+    await it.pass(6000);
+    assert.deepEqual([it.server.items[0].done, it.kept(), it.sent.map(([, , , done]) => done)], [false, [], [true, false]]);
+    assert.deepEqual(it.tabs.map((tab) => tab.rows()), twice([['Milk', false], ['Bread', false]]));
+  });
+
+  test(`where the browser has no locks and the tab that sends is closed, the other one sends when its turn is over, and not before, when the clock ${clock} in between`, async (t) => {
+    const it = await secondFirst(t, (it, path, options) => (options.method === 'PATCH' && it.who() === 1 ? new Promise(() => {}) : it.server.answer(path, options)), (tab) => tab.tick('Milk'), (tab) => tab.tick('Bread'));
+    await it.pass(1000);
+    assert.deepEqual(it.sent, [[1, 'PATCH', 'Milk', true]]);
+    it.tabs[1].closed = true;
+    it.set = set;
+    await it.pass(8000);
+    assert.equal(it.sent.length, 1);
+    await it.pass(3000);
+    assert.deepEqual([it.sent.slice(1), it.kept()], [[[0, 'PATCH', 'Milk', true], [0, 'PATCH', 'Bread', true]], []]);
+    assert.deepEqual(it.shows(), [[[['Milk', true], ['Bread', true]], ['All done', '', ''], [], '']]);
+  });
+}
+
+test('where the browser has no locks, a refusal that comes late does not bring back a notice that was dismissed', async (t) => {
+  const slow = Promise.withResolvers();
+  const it = await secondFirst(t, async (it, path, options) => {
+    const got = await it.server.answer(path, options);
+    if (options.method === 'PATCH' && it.who() === 1) await slow.promise;
+    return got;
+  }, (tab) => tab.tick('Milk'));
+  // Somebody else deletes it before the change is sent
+  it.server.items = remove(it.server.items, 'Milk', { now: '' });
+  await it.pass(1000);
+  // The browser stops the tab in the background, so not even the time limit of its request ends that
+  it.tabs[1].asleep = true;
+  await it.pass(12_000);
+  assert.deepEqual([it.sent.map(([who]) => who), it.tabs.map((tab) => tab.told())], [[1, 0], twice([GONE])]);
+  it.tabs[0].press(it.tabs[0].dismissal(0));
+  await it.settle();
+  assert.deepEqual(it.tabs.map((tab) => tab.told()), twice([]));
+  slow.resolve();
+  await it.settle();
+  assert.deepEqual([it.tabs.map((tab) => tab.told()), Object.keys(it.stored)], [twice([]), ['list']]);
+  assert.deepEqual((await it.open()).told(), []);
+});
+
+for (const [kind, room] of [['only without the copy of the list', 0], ['not even without that', -Infinity]]) {
+  test(`where the browser has no locks and a full device has room for the note about the turn ${kind}, the changes are sent, and the list is stored again`, async (t) => {
+    const it = await tabs(t, 1, item('Milk'), item('Bread'));
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: undefined });
+    await it.network(gone);
+    it.tabs[0].tick('Milk');
+    it.tabs[0].tick('Bread');
+    leaveRoom(it.stored, room);
+    // The first try is not answered
+    let lost = true;
+    await it.network((path, options) => {
+      if (options.method === 'GET' || !lost) return it.server.answer(path, options);
+      lost = false;
+      return gone();
+    });
+    await it.pass(1000);
+    assert.deepEqual([it.sent.length, it.kept().length, it.tabs[0].byId.offline.textContent], [1, 2, NOTICE]);
+    if (room === 0) assert.deepEqual([JSON.parse(it.stored.list).length, 'sending' in it.stored], [2, false]);
+    await it.pass(4000);
+    assert.deepEqual([it.sent.length, it.kept(), listed(it.server.items).map((i) => i.done)], [3, [], [true, true]]);
+    if (room === 0) assert.deepEqual(JSON.parse(it.stored.list), it.server.items);
+  });
+}
+
+test('what one tab changes offline shows in the list, the marks and the count of the other at once, and so does a notice until one of them dismisses it', async (t) => {
+  const it = await tabs(t, 2, item('Milk'), item('Bread'));
+  const [one, two] = it.tabs;
+  await it.network(gone);
+  for (const [act, rows, says] of [
+    [() => one.add('Tea'), [['Milk', false], ['Bread', false], ['Tea', false, MARK]], ['3 items left', '1 change waiting', '']],
+    [() => two.tick('Milk'), [['Milk', true, MARK], ['Bread', false], ['Tea', false, MARK]], ['2 items left', '2 changes waiting', '']],
+    [() => one.tick('Tea'), [['Milk', true, MARK], ['Bread', false], ['Tea', true, MARK]], ['1 item left', '3 changes waiting', '']],
+    [() => one.remove('Bread'), [['Milk', true, MARK], ['Tea', true, MARK]], ['All done', '4 changes waiting', '']],
+  ]) {
+    act();
+    await it.settle();
+    assert.deepEqual(it.shows(), twice([rows, says, [], NOTICE]));
+  }
+
+  await it.network((path, options) => (options.method === 'PATCH' ? json(500, { error: 'No.' })() : it.server.answer(path, options)));
+  const told = ['Complete "Milk" was not made: No.', 'Complete "Tea" was not made: No.'];
+  assert.deepEqual(it.shows(), twice([[['Milk', false], ['Tea', false]], ['2 items left', '', ''], told, '']));
+  one.press(one.dismissal(0));
+  await it.settle();
+  assert.deepEqual(it.tabs.map((tab) => tab.told()), twice([told[1]]));
+  two.press(two.dismissal(0));
+  await it.settle();
+  assert.deepEqual(it.tabs.map((tab) => tab.told()), twice([]));
+});
+
+test('what one tab changes online shows in the other one, which asks the server only once after it', async (t) => {
+  const it = await tabs(t, 2, item('Milk'));
+  const [one, two] = it.tabs;
+  for (const act of [() => one.add('Tea'), () => one.tick('Milk')]) {
+    act();
+    await it.settle();
+    assert.deepEqual(two.rows(), one.rows());
+  }
+  assert.deepEqual(two.rows(), [['Milk', true], ['Tea', false]]);
+  assert.deepEqual(it.asked, [0, 1]);
+  await it.pass();
+  await it.pass();
+  assert.deepEqual(it.asked, [0, 1, 1]);
+  // How one tab looks is not for the other, and whose turn it is to send changes nothing in the list
+  one.press(one.byId.theme);
+  one.press(one.byId.text);
+  two.hear('sending');
+  await it.settle();
+  await it.pass();
+  assert.deepEqual(it.asked, [0, 1, 1]);
+});
+
+test('a tab that is left alone sends what another one has left when it was closed', async (t) => {
+  const it = await tabs(t, 2, item('Milk'));
+  const [one, two] = it.tabs;
+  // Only the first one notices that the network was gone
+  it.net = gone;
+  one.tick('Milk');
+  await it.settle();
+  assert.deepEqual([one.byId.offline.textContent, two.byId.offline.textContent, two.rows()], [NOTICE, '', [['Milk', true, MARK]]]);
+  it.net = null;
+  one.closed = true;
+  await it.pass();
+  assert.deepEqual([it.sent.map(([tab]) => tab), it.kept(), two.rows(), two.says()], [[0, 1], [], [['Milk', true]], ['All done', '', '']]);
+});
+
+test('a tab that is offline is back as soon as another one has got the list, and a list that was asked for before that is not shown', async (t) => {
+  const it = await tabs(t, 2, item('Milk'));
+  const [one, two] = it.tabs;
+  await it.network(gone);
+  one.tick('Milk');
+  await it.settle();
+  // The other tab gets the list from before the change, and only after it
+  const slow = Promise.withResolvers();
+  let first = true;
+  await it.network(async (path, options) => {
+    const got = await it.server.answer(path, options);
+    if (it.who() === 1 && first) {
+      first = false;
+      await slow.promise;
+    }
+    return got;
+  });
+  const shown = twice([[['Milk', true]], ['All done', '', ''], [], '']);
+  assert.deepEqual([it.shows(), it.sent.length], [shown, 1]);
+  slow.resolve();
+  await it.settle();
+  assert.deepEqual([it.shows(), JSON.parse(it.stored.list)[0].done], [shown, true]);
+});
+
+test('a list that one tab has asked for before another one changes something is not shown when it comes after that', async (t) => {
+  const it = await tabs(t, 2, item('Milk'));
+  const [one, two] = it.tabs;
+  const slow = Promise.withResolvers();
+  it.net = async (path, options) => {
+    const got = await it.server.answer(path, options);
+    if (it.who() === 1) await slow.promise;
+    return got;
+  };
+  two.ask();
+  await it.settle();
+  one.tick('Milk');
+  await it.settle();
+  slow.resolve();
+  await it.settle();
+  assert.deepEqual([it.asked, one.rows(), two.rows(), JSON.parse(it.stored.list)[0].done], [[0, 1, 1], [['Milk', true]], [['Milk', true]], true]);
+});
+
+test('a tab asks for the password when the server wants it, also when a list of another tab came before that answer', async (t) => {
+  const it = await tabs(t, 1, item('Milk'));
+  const [one] = it.tabs;
+  // The server has made the change, but its answer is on the way while the server forgets the browser
+  const [added, listing] = [Promise.withResolvers(), Promise.withResolvers()];
+  it.net = async (path, options) => {
+    if (options.method === 'GET') {
+      await listing.promise;
+      return refused();
+    }
+    const got = await it.server.answer(path, options);
+    await added.promise;
+    return got;
+  };
+  one.add('Tea');
+  await it.settle();
+  const two = await it.open();
+  added.resolve();
+  await it.settle();
+  assert.deepEqual([two.rows(), two.byId.login.hidden], [[['Milk', false], ['Tea', false]], true]);
+  listing.resolve();
+  await it.settle();
+  assert.deepEqual([two.byId.login.hidden, two.byId.list.hidden, two.byId.problem.textContent], [false, true, 'Enter the password first.']);
+});
+
+test('a date that is typed and not sent yet stays when another tab changes the list, also when this one asks for it later, and is sent once', async (t) => {
+  const it = await tabs(t, 2, item('Bread'), item('Milk'), item('Report', null, '2026-12-01'));
+  const [one, two] = it.tabs;
+  one.byId.sorted.checked = true;
+  one.do(() => one.byId.sorted.on.change());
+  const field = due(one.unfold('Report'));
+  const still = (value, ...titles) => {
+    assert.deepEqual(names(one.byId), titles);
+    const li = one.li('Report');
+    assert.deepEqual([due(li) === field, field.value, one.document.activeElement === field, li.children.length], [true, value, true, 5]);
+  };
+  one.do(() => field.focus());
+  still('2026-12-01', 'Report', 'Bread', 'Milk');
+  // Nothing is typed yet, so it goes along with what the other tab does
+  await two.do(() => pick(due(two.unfold('Report')), '2026-12-02'));
+  await it.settle();
+  still('2026-12-02', 'Report', 'Bread', 'Milk');
+
+  await one.do(() => typeDate(field, '5', '2026-12-05'));
+  // The person goes to the other tab, and the field is still the active element of this one
+  one.do(() => field.on.blur());
+  // One item comes before this one and one after it, and the item itself is ticked and gets another date
+  await two.do(() => pick(due(two.unfold('Milk')), '2026-11-01'));
+  two.add('Tea');
+  two.tick('Report');
+  await it.settle();
+  await two.do(() => pick(due(two.unfold('Report')), '2026-12-03'));
+  await it.settle();
+  still('2026-12-05', 'Milk', 'Report', 'Bread', 'Tea');
+  assert.deepEqual([one.li('Report').classList.names, box(one.li('Report')).checked], [['done'], true]);
+  it.asked.length = 0;
+  await it.pass();
+  assert.equal(it.asked.includes(0), true);
+  still('2026-12-05', 'Milk', 'Report', 'Bread', 'Tea');
+
+  it.sent.length = 0;
+  for (const key of ['Enter', 'Enter']) one.do(() => field.on.keydown({ key, altKey: false }));
+  await it.settle();
+  assert.deepEqual([it.sent, it.server.items.find((i) => i.id === 'Report').due], [[[0, 'PATCH', 'Report', undefined]], '2026-12-05']);
+  still('2026-12-05', 'Milk', 'Report', 'Bread', 'Tea');
+});
+
+test('when an older list was the last to be stored, both tabs still end up with the one of the server', async (t) => {
+  const it = await tabs(t, 2, item('Milk'));
+  const old = it.stored.list;
+  const [one, two] = it.tabs;
+  one.tick('Milk');
+  await it.settle();
+  // As when the other tab stores it before it hears of the new one
+  it.stored.list = old;
+  for (const tab of it.tabs) tab.hear('list');
+  assert.deepEqual([one.rows(), two.rows()], twice([['Milk', false]]));
+  // Also when the server refuses it at first
+  it.net = json(500, { error: 'Something went wrong.' });
+  await it.pass();
+  it.net = null;
+  await it.pass();
+  assert.deepEqual([it.shows(), JSON.parse(it.stored.list)[0].done], [twice([[['Milk', true]], ['All done', '', ''], [], '']), true]);
+});
+
+test('when the server wants the password while two tabs send, no change is lost, and all are sent once and in order after it is entered in one', async (t) => {
+  const it = await tabs(t, 2, item('Milk'), item('Bread'));
+  await takingTurns(it);
+  let known = false;
+  await it.network((path, options) => {
+    if (path === '/api/login') known = true;
+    if (path === '/api/login') return json(200, {})();
+    return known || options.method === 'GET' ? it.server.answer(path, options) : refused();
+  });
+  const [one, two] = it.tabs;
+  assert.deepEqual([it.kept().length, it.tabs.map((tab) => [tab.byId.login.hidden, tab.byId.list.hidden, tab.byId.waiting.textContent])], [4, twice([false, true, '4 changes waiting'])]);
+  it.asked.length = 0;
+  await it.pass();
+  assert.deepEqual(it.asked, []);
+
+  it.sent.length = 0;
+  one.enter();
+  await it.settle();
+  assert.deepEqual(it.sent, IN_TURNS.map((what) => [0, ...what]));
+  assert.deepEqual([it.kept(), one.rows(), one.says()], [[], [['Milk', false], ['Tea', false]], ['2 items left', '', '']]);
+  // The other one goes on asking for the password, and has nothing to send
+  await it.pass();
+  assert.deepEqual([two.byId.list.hidden, two.byId.waiting.textContent, it.asked.includes(1)], [true, '', false]);
+});
+
+test('a browser that blocks storage and refuses the lock with it still makes a change', async (t) => {
+  const blocked = new Proxy({}, { get: () => { throw new Error('blocked'); }, set: () => { throw new Error('blocked'); } });
+  const server = serverOf(item('Milk'));
+  const byId = await startWith(t, blocked, server.answer);
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: async () => { throw new Error('denied'); } } });
+  hands({ byId }).add('Bread');
+  await settled();
+  assert.deepEqual([names(byId), byId.problem.textContent], [['Milk', 'Bread'], '']);
+});
+
+test('an open trash has what was deleted offline when that is sent, and leaves the reason of a refusal', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread'));
+  await it.open();
+  await it.lose();
+  it.tick('Bread');
+  it.remove('Milk');
+  const slow = Promise.withResolvers();
+  await it.back(async (path, options) => {
+    if (options.method === 'PATCH') await slow.promise;
+    return options.method === 'PATCH' ? json(404, { error: 'That item is gone.' })() : it.server.answer(path, options);
+  });
+  await click(it.byId.trash);
+  assert.deepEqual([it.byId.bin.hidden, it.byId.deleted.children.length], [false, 0]);
+  await it.add('');
+  slow.resolve();
+  await settled();
+  assert.deepEqual(it.byId.deleted.children.map((li) => li.children[0].textContent), ['Milk']);
+  assert.deepEqual([it.byId.problem.textContent, it.told()], ['Write something first.', ['Complete "Bread" was not made: That item is gone.']]);
+});
+
+test('without a stored list an item can still be added offline, and the page does not say that nothing is stored', async (t) => {
+  const it = onTheWay(t, item('Milk'));
+  it.net = gone;
+  await it.open();
+  assert.deepEqual([it.rows(), it.byId.empty.hidden, it.byId.offline.textContent], [[], true, NOT_STORED_LIST]);
+  await it.add('Bread');
+  assert.deepEqual([it.rows(), it.says()], [[['Bread', false, MARK]], ['1 item left', '1 change waiting', '']]);
+  await it.back();
+  assert.deepEqual([it.rows(), it.says()], [[['Milk', false], ['Bread', false]], ['2 items left', '', '']]);
+});
+
+test('the mark stays in the line of a closed item when that gets narrow, and the line goes on below when there is no room', async (t) => {
+  const resize = lay(t, 420);
+  const it = onTheWay(t, LONG);
+  await it.open();
+  await it.lose();
+  it.tick('Report');
+  const line = () => [summary(it.li('Report')), it.li('Report').children[0].children[2].classList.names.includes('wraps')];
+  // The mark takes 130 with what is between, the date and the repeat 210, a tag 50 and the count 30
+  assert.deepEqual(line(), [[MARK, ...SET, 'tag0', '+9'], false]);
+  resize(370);
+  assert.deepEqual(line(), [[MARK, ...SET, '+10'], false]);
+  resize(369);
+  assert.deepEqual(line(), [[MARK, ...SET, '+10'], true]);
+});
+
+test('the focus stays in the list when the open item is deleted offline', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Bread'));
+  await it.open();
+  await it.lose();
+  box(it.li('Milk')).focus();
+  it.tick('Milk');
+  focused(box(it.li('Milk')));
+  it.remove('Milk');
+  focused(title(it.li('Bread')));
 });

@@ -94,6 +94,13 @@ test('the module that tells how many tags fit is served', async () => {
   assert.match(await res.text(), /export function fits/);
 });
 
+test('the service worker is served as JavaScript', async () => {
+  const res = await fetch(`${home}/sw.js`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/javascript/);
+  assert.match(await res.text(), /addEventListener\('fetch'/);
+});
+
 test('the search field has a label and comes after the form and before the list, and its module is served', async () => {
   assert.match(await (await fetch(home)).text(), /<\/form>[^]*<label for="search">Search<\/label>[^]*<input id="search" type="search"[^]*<ul id="items">/);
   const res = await fetch(`${home}/search.js`);
@@ -113,10 +120,15 @@ test('the buttons of the tags have a name, are hidden at first, and come before 
   assert.match(await res.text(), /export function tagged/);
 });
 
+test('the field for a new item does not cut a long title, so that the person is told', async () => {
+  const [field] = (await (await fetch(home)).text()).match(/<input id="title"[^>]*>/);
+  assert.doesNotMatch(field, /maxlength/i);
+});
+
 test('the password form has a label and is hidden at first, and what it takes the place of is together', async () => {
   const html = await (await fetch(home)).text();
   assert.match(html, /<\/header>\s*<form id="login" hidden>\s*<label for="password">Password<\/label>\s*<div class="row">\s*<input id="password" type="password" autocomplete="current-password" \/>\s*<button type="submit">Enter<\/button>\s*<\/div>\s*<\/form>/);
-  assert.match(html, /<form id="add">[^]*<\/form>\s*<p id="problem" role="alert"><\/p>\s*<div id="list">[^]*id="search"[^]*id="left"[^]*id="items"[^]*id="empty"[^]*<\/div>\s*<dialog id="help"[^]*<\/dialog>\s*<\/main>/);
+  assert.match(html, /<form id="add">[^]*<\/form>\s*<p id="problem" role="alert"><\/p>\s*<p id="offline" role="status"><\/p>\s*<p id="waiting" role="status"><\/p>\s*<div id="list">[^]*id="search"[^]*id="left"[^]*id="items"[^]*id="empty"[^]*<\/div>\s*<dialog id="help"[^]*<\/dialog>\s*<\/main>/);
 });
 
 test('the trash is closed at first and comes after the list, in the part that the password form takes the place of', async () => {
@@ -129,6 +141,38 @@ test('the links that download the list and the field for a file, with its label,
   const after = html.match(/<div id="list">[^]*<ul id="items"><\/ul>([^]*)<\/div>\s*<dialog id="help"/)[1];
   for (const format of ['json', 'csv']) assert.match(after, new RegExp(`<a href="/api/export\\?format=${format}" download>[^<]*${format}[^<]*</a>`, 'i'));
   assert.match(after, /<label for="file">[^<]+<\/label>\s*<div class="row">\s*<input id="file" type="file" accept="\.json,\.csv" \/>\s*<\/div>\s*<p id="imported" role="status"><\/p>\s*$/);
+});
+
+test('the offline notice and the count of the waiting changes are a status next to what went wrong, also while the password is asked for, they and the mark of an item wrap in the page and cover nothing, and what is switched off looks so', async () => {
+  // Not hidden: what is not on the page yet cannot be heard to change
+  assert.match(await (await fetch(home)).text(), /<p id="problem" role="alert"><\/p>\s*<p id="offline" role="status"><\/p>\s*<p id="waiting" role="status"><\/p>\s*<div id="list">\s*<p id="needs"><\/p>/);
+  const css = await (await fetch(`${home}/style.css`)).text();
+  for (const name of ['#offline', '#waiting', '#needs', '\\.unsent', '#rejected']) {
+    const rules = [...css.matchAll(new RegExp(`${name}\\b[^{}]*\\{([^}]*)\\}`, 'g'))].map(([, rule]) => rule).join('');
+    assert.notEqual(rules, '', name);
+    // As wide as the page, as high as its text, and in its own place
+    assert.doesNotMatch(rules, /(?<![\w-])(position|inset|top|left|right|bottom|float|transform|(min-|max-)?(width|height)|white-space|overflow|display|flex)\s*:|[: ]-[\d.]/, name);
+  }
+  assert.match(css, /\n:disabled,\n\[aria-disabled='true'\] \{/);
+  // The mark is in the line under the title. That has a row of its own, in the column of the title, which gets as narrow as the page
+  assert.match(css, /\n\.head \{[^}]*grid-template-columns: auto minmax\(0, 1fr\);/);
+  assert.match(css, /\n\.summary \{[^}]*grid-column: 2;/);
+});
+
+test('the notices of refused changes are in a status that reads only what is new, in the part that the password form takes the place of, and wrap in the page with their buttons', async () => {
+  // They name items. Empty and not hidden, as the count of the waiting changes
+  assert.match(await (await fetch(home)).text(), /<div id="list">\s*<p id="needs"><\/p>\s*<div role="status" aria-atomic="false">\s*<ul id="rejected"><\/ul>\s*<\/div>\s*<label for="search">/);
+  const css = await (await fetch(`${home}/style.css`)).text();
+  // A button without room next to the text goes below it, and a long word in a title is broken. That is in the rules for all lines, and none for these alone changes it (see the test above)
+  assert.match(css, /\nli \{\s*display: flex;\s*flex-wrap: wrap;/);
+  assert.match(css, /\nli span \{\s*overflow-wrap: anywhere;\s*\}/);
+});
+
+test('the module of the waiting changes is served', async () => {
+  const res = await fetch(`${home}/waiting.js`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/javascript/);
+  assert.match(await res.text(), /export function waiting/);
 });
 
 test('the buttons that switch the text size and the theme are next to the heading, and the module of the theme is served', async () => {
@@ -161,6 +205,41 @@ test('an item is added, ticked and deleted', async () => {
   assert.equal(item.title, 'Milk');
   assert.equal((await call('PATCH', `/api/items/${item.id}`, { done: true })).body[0].done, true);
   assert.deepEqual((await call('DELETE', `/api/items/${item.id}`)).body, []);
+});
+
+test('an item is added with the id that was sent, and only once when it is sent again', async (t) => {
+  const [bread] = await listed(t, 'Bread');
+  const milk = { id: 'Milk_1-a', title: 'Milk' };
+  t.after(() => call('DELETE', `/api/items/${milk.id}`));
+  const once = await call('POST', '/api/items', milk);
+  assert.equal(once.status, 200);
+  assert.deepEqual(once.body, [bread, { ...milk, done: false, created: once.body[1].created }]);
+  assert.deepEqual(await call('POST', '/api/items', milk), once);
+  assert.deepEqual(await call('GET', '/api/items'), once);
+});
+
+test('an item that was deleted in the meantime stays in the trash when its add is sent again', async (t) => {
+  const [bread] = await listed(t, 'Bread');
+  const eggs = { id: 'eggs-1', title: 'Eggs' };
+  await call('POST', '/api/items', eggs);
+  await call('DELETE', `/api/items/${eggs.id}`);
+  const trash = await call('GET', '/api/trash');
+  assert.equal(trash.body[0].id, eggs.id);
+  assert.deepEqual(await call('POST', '/api/items', eggs), { status: 200, body: [bread] });
+  assert.deepEqual(await call('GET', '/api/items'), { status: 200, body: [bread] });
+  assert.deepEqual(await call('GET', '/api/trash'), trash);
+});
+
+test('an item with a wrong id is refused with the reason that an import gives, and nothing is added', async (t) => {
+  const items = await listed(t, 'Bread');
+  for (const id of ['a/b', '우유', '', 7, null, 'x'.repeat(201)]) {
+    const refused = await call('POST', '/api/items', { id, title: 'Milk' });
+    assert.equal(refused.status, 400);
+    const { error } = (await call('POST', '/api/import', [{ id, title: 'Milk' }])).body;
+    assert.equal(`Item 1: ${refused.body.error}`, error);
+    assert.match(error, /\bid\b/);
+    assert.deepEqual((await call('GET', '/api/items')).body, items);
+  }
 });
 
 test('a due date is set, kept, refused when wrong, and taken away', async () => {
@@ -532,6 +611,17 @@ test('an item finished many times at the same moment has one next one', async (t
   const answers = await Promise.all(Array.from({ length: 10 }, () => call('PATCH', path, { done: true, today: '2026-02-03' })));
   for (const { status, body } of answers) assert.deepEqual([status, body.map((i) => i.due)], [200, ['2026-01-31', '2026-02-04']]);
   assert.equal((await call('GET', '/api/items')).body.length, 2);
+});
+
+test('finishing sent twice adds one next item, due after the day that was sent and not after the day of the server', async (t) => {
+  // For the server it is March 2
+  const { good, items: [{ id }] } = await dated(t, 'Rent');
+  const path = `/api/items/${id}`;
+  await good('PATCH', path, { due: '2026-01-31', repeat: 'daily' });
+  const once = await good('PATCH', path, { done: true, today: '2026-02-03' });
+  assert.deepEqual(once.map((i) => [i.done, i.due]), [[true, '2026-01-31'], [false, '2026-02-04']]);
+  assert.deepEqual(await good('PATCH', path, { done: true, today: '2026-02-03' }), once);
+  assert.deepEqual(await good('GET', '/api/items'), once);
 });
 
 test('an item that repeats is not finished without today, and nothing changes', async (t) => {
@@ -1028,7 +1118,7 @@ test('no password is repeated in an answer or in the log', async (t) => {
 
 test('the page itself opens without the cookie', async (t) => {
   const { ask } = await locked(t);
-  for (const path of ['/', '/page.js', '/left.js', '/search.js', '/keys.js', '/fit.js', '/style.css']) assert.equal((await ask('GET', path)).status, 200, path);
+  for (const path of ['/', '/page.js', '/left.js', '/search.js', '/keys.js', '/fit.js', '/waiting.js', '/sw.js', '/style.css']) assert.equal((await ask('GET', path)).status, 200, path);
 });
 
 test('with a password no tag is put on or taken off without the cookie', async (t) => {

@@ -6,9 +6,11 @@ import { createGate } from './gate.js';
 import { add, addAll, change, expire, listed, ListError, remove, restore, search, tagged, trash } from './list.js';
 import { open } from './store.js';
 
-const PAGES = {
+/** The files of the page. public/sw.js has the same paths, to keep them on the device */
+export const PAGES = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/page.js': ['page.js', 'text/javascript; charset=utf-8'],
+  '/sw.js': ['sw.js', 'text/javascript; charset=utf-8'],
   '/left.js': ['left.js', 'text/javascript; charset=utf-8'],
   '/due.js': ['due.js', 'text/javascript; charset=utf-8'],
   '/search.js': ['search.js', 'text/javascript; charset=utf-8'],
@@ -16,6 +18,7 @@ const PAGES = {
   '/theme.js': ['theme.js', 'text/javascript; charset=utf-8'],
   '/keys.js': ['keys.js', 'text/javascript; charset=utf-8'],
   '/fit.js': ['fit.js', 'text/javascript; charset=utf-8'],
+  '/waiting.js': ['waiting.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
 };
 /** The files that GET /api/export makes of the list */
@@ -76,6 +79,7 @@ const token = (req) => new RegExp(`(?:^|; *)${COOKIE}=([^;]*)`).exec(req.headers
 /**
  * GET /api/items, POST /api/items, PATCH and DELETE /api/items/<id>. Each answers with the whole list, only GET with ?q= or ?tag= leaves out what does not match.
  * ?q= looks in the titles. ?tag= can be there more than once, and then an item needs all of these tags.
+ * POST takes { title } and, if the sender wants to choose it, an { id }: up to 200 of A-Z, a-z, 0-9, _ and -. One that is in the list or in the trash already adds nothing, so the same add can be sent again.
  * PATCH with { tag } puts one tag on the item, with { untag } takes one off.
  * PATCH with { repeat: 'daily', 'weekly' or 'monthly' } makes an item with a due date repeat, with { repeat: null } no longer.
  * Finishing one that repeats takes { done: true, today: 'YYYY-MM-DD' }, the date where the person is, and adds the next one to the list.

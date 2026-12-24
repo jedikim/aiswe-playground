@@ -17,6 +17,27 @@ test('an empty or too long title is refused', () => {
   assert.equal(add([], { title: 'x'.repeat(LONGEST) }, made('a')).length, 1);
 });
 
+test('a new item takes the id that was sent, or else the one made for it', () => {
+  for (const id of ['Milk_1-a', 'x'.repeat(LONGEST_ID)]) {
+    assert.deepEqual(add(two, { id, title: 'Eggs' }, made('c')), [...two, { id, title: 'Eggs', done: false, created: made('c').now }]);
+  }
+  assert.equal(add(two, { title: 'Eggs' }, made('c')).at(-1).id, 'c');
+});
+
+test('an item whose id is in the list or in the trash is not added again, and what is there stays as it is', () => {
+  const items = remove(change(two, 'b', { title: 'Rye', done: true }), 'a', { now: DELETED });
+  const before = structuredClone(items);
+  for (const id of ['a', 'b']) assert.deepEqual(add(items, { id, title: 'Milk' }, made('c')), before);
+});
+
+test('a new item with an id that no path takes is refused', () => {
+  const letters = 'Write the id as text with only A-Z, a-z, 0-9, _ and -.';
+  for (const id of ['', ' ', 'a/b', 'a b', '우유', 'c\n', 7, null, false, ['c'], {}]) {
+    assert.throws(() => add(two, { id, title: 'Eggs' }, made('c')), { constructor: ListError, status: 400, message: letters }, String(id));
+  }
+  assert.throws(() => add(two, { id: 'x'.repeat(LONGEST_ID + 1), title: 'Eggs' }, made('c')), { constructor: ListError, status: 400, message: 'Keep the id to 200 characters.' });
+});
+
 test('one item can be ticked or renamed', () => {
   assert.deepEqual(change(two, 'b', { done: true }).map((i) => i.done), [false, true]);
   assert.deepEqual(change(two, 'a', { title: 'Oat milk' }).map((i) => i.title), ['Oat milk', 'Bread']);

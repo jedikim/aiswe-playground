@@ -77,6 +77,40 @@ button {
   margin: 0.5rem 0;
   color: var(--wrong);
 }
+/* In the flow of the page, and as wide as it. With a network both are empty and take no room */
+#offline:not(:empty) {
+  margin: 0;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--quiet);
+  border-radius: 6px;
+}
+#needs:not(:empty) {
+  margin: 0.5rem 0 1rem;
+  color: var(--quiet);
+}
+#waiting:not(:empty) {
+  margin: 0.5rem 0;
+  color: var(--quiet);
+}
+/* Each a line of the list below, where the button goes under a text that leaves no room next to it */
+#rejected:not(:empty) {
+  margin: 0.5rem 0 1rem;
+  color: var(--wrong);
+}
+#rejected li {
+  padding: 0.5rem 0;
+}
+/* Empty and not hidden: a screen reader only hears of a change in what was on the page before */
+#offline:empty,
+#needs:empty,
+#waiting:empty {
+  margin: 0;
+}
+:disabled,
+[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
 ul {
   margin: 0;
   padding: 0;
@@ -124,6 +158,9 @@ li {
 }
 .summary > * {
   flex: none;
+}
+.unsent {
+  color: var(--ink);
 }
 /* Every digit as wide as the others, so that no count is wider than the one that was measured */
 .more {

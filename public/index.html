@@ -27,12 +27,18 @@
       <form id="add">
         <label for="title">New item</label>
         <div class="row">
-          <input id="title" name="title" maxlength="200" autocomplete="off" />
+          <input id="title" name="title" autocomplete="off" />
           <button type="submit">Add</button>
         </div>
       </form>
       <p id="problem" role="alert"></p>
+      <p id="offline" role="status"></p>
+      <p id="waiting" role="status"></p>
       <div id="list">
+        <p id="needs"></p>
+        <div role="status" aria-atomic="false">
+          <ul id="rejected"></ul>
+        </div>
         <label for="search">Search</label>
         <div class="row">
           <input id="search" type="search" autocomplete="off" />
