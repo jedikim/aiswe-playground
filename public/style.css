@@ -102,6 +102,9 @@ li button {
   color: var(--quiet);
   text-decoration: line-through;
 }
+.late label {
+  color: var(--wrong);
+}
 #left,
 #empty {
   color: var(--quiet);

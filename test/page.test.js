@@ -7,7 +7,13 @@ const element = () => ({
   children: [],
   attributes: {},
   on: {},
-  classList: { toggle() {} },
+  classList: {
+    names: [],
+    toggle(name, on) {
+      this.names = this.names.filter((n) => n !== name);
+      if (on) this.names.push(name);
+    },
+  },
   setAttribute(name, value) {
     this.attributes[name] = value;
   },
@@ -98,4 +104,26 @@ test('the due date of an item is shown, set, cleared and refused', async () => {
   answer = { error: 'Pick a real date.' };
   await pick('2026-12-31');
   assert.equal(byId.problem.textContent, 'Pick a real date.');
+});
+
+test('an item past its due date is marked and says so, unless it is done', async () => {
+  ok = true;
+  answer = [
+    { id: 'a', title: 'Past', done: false, due: '2000-01-01' },
+    { id: 'b', title: 'Past and done', done: true, due: '2000-01-01' },
+    { id: 'c', title: 'Future', done: false, due: '9999-12-31' },
+    { id: 'd', title: 'No date', done: false },
+  ];
+  form.on.submit({ preventDefault() {} });
+  await settled();
+  const shown = byId.items.children.map((li) => ({
+    classes: li.classList.names,
+    texts: li.children[0].children.slice(1).map((e) => e.textContent),
+  }));
+  assert.deepEqual(shown, [
+    { classes: ['late'], texts: ['Past', 'Overdue'] },
+    { classes: ['done'], texts: ['Past and done'] },
+    { classes: [], texts: ['Future'] },
+    { classes: [], texts: ['No date'] },
+  ]);
 });

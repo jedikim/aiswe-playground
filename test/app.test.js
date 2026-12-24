@@ -41,6 +41,13 @@ test('the line with what is left comes before the list, and its module is served
   assert.match(await res.text(), /export function left/);
 });
 
+test('the module that tells what is late is served', async () => {
+  const res = await fetch(`${home}/due.js`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/javascript/);
+  assert.match(await res.text(), /export function late/);
+});
+
 test('an item is added, ticked and deleted', async () => {
   assert.deepEqual(await call('GET', '/api/items'), { status: 200, body: [] });
   const [item] = (await call('POST', '/api/items', { title: 'Milk' })).body;

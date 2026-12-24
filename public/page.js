@@ -1,3 +1,4 @@
+import { late, today } from './due.js';
 import { left } from './left.js';
 
 const at = (id) => document.getElementById(id);
@@ -35,6 +36,13 @@ function row(item) {
   label.append(box, title);
   li.append(label, due, remove);
   li.classList.toggle('done', item.done);
+  const overdue = late(item, today(new Date()));
+  li.classList.toggle('late', overdue);
+  if (overdue) {
+    const mark = document.createElement('strong');
+    mark.textContent = 'Overdue';
+    label.append(mark);
+  }
   return li;
 }
 
