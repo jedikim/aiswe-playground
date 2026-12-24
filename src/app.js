@@ -1,8 +1,9 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
+import { fromCsv, toCsv } from './csv.js';
 import { createGate } from './gate.js';
-import { add, change, ListError, remove, search } from './list.js';
+import { add, addAll, change, expire, listed, ListError, remove, restore, search, tagged, trash } from './list.js';
 import { open } from './store.js';
 
 const PAGES = {
@@ -11,11 +12,29 @@ const PAGES = {
   '/left.js': ['left.js', 'text/javascript; charset=utf-8'],
   '/due.js': ['due.js', 'text/javascript; charset=utf-8'],
   '/search.js': ['search.js', 'text/javascript; charset=utf-8'],
+  '/tags.js': ['tags.js', 'text/javascript; charset=utf-8'],
   '/theme.js': ['theme.js', 'text/javascript; charset=utf-8'],
+  '/keys.js': ['keys.js', 'text/javascript; charset=utf-8'],
+  '/fit.js': ['fit.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
 };
+/** The files that GET /api/export makes of the list */
+const EXPORTS = {
+  json: ['application/json; charset=utf-8', (items) => JSON.stringify(items)],
+  csv: ['text/csv; charset=utf-8', toCsv],
+};
 const LARGEST = 10_000;
+/** The largest file for POST /api/import: 5 MB, in bytes */
+const LARGEST_FILE = 5 * 1024 * 1024;
 const COOKIE = 'playground';
+
+function json(text) {
+  try {
+    const value = JSON.parse(text);
+    if (value && typeof value === 'object') return value;
+  } catch {}
+  throw new ListError(400, 'Send JSON.');
+}
 
 async function sent(req) {
   let text = '';
@@ -25,39 +44,86 @@ async function sent(req) {
     text += part;
     if (text.length > LARGEST) throw new ListError(413, 'That is too much.');
   }
-  try {
-    const value = JSON.parse(text);
-    if (value && typeof value === 'object') return value;
-  } catch {}
-  throw new ListError(400, 'Send JSON.');
+  return json(text);
 }
+
+/** The items in the file that this request brings, not checked yet */
+async function sentFile(req) {
+  const parts = [];
+  let size = 0;
+  for await (const part of req) {
+    size += part.length;
+    // What is too much is still read, but not kept: the answer does not reach who is in the middle of sending
+    if (size <= LARGEST_FILE) parts.push(part);
+  }
+  if (size > LARGEST_FILE) throw new ListError(413, 'Keep the file to 5 MB.');
+  let text;
+  try {
+    // Fatal: a CSV that Excel saved in another encoding would else come in with broken letters
+    text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(parts));
+  } catch {
+    throw new ListError(400, 'Save the file as UTF-8.');
+  }
+  return /^text\/csv[ \t]*(;|$)/i.test(req.headers['content-type']) ? fromCsv(text) : json(text);
+}
+
+/** The id for an item whose own is in the trash. Made from that one, so that the same file brings the item only once */
+const otherId = (id) => createHash('sha256').update(id).digest('base64url');
 
 /** The token in the cookie of this request, if it has one */
 const token = (req) => new RegExp(`(?:^|; *)${COOKIE}=([^;]*)`).exec(req.headers.cookie ?? '')?.[1];
 
 /**
- * GET /api/items, POST /api/items, PATCH and DELETE /api/items/<id>. Each answers with the whole list, only GET with ?q= leaves out what does not match.
+ * GET /api/items, POST /api/items, PATCH and DELETE /api/items/<id>. Each answers with the whole list, only GET with ?q= or ?tag= leaves out what does not match.
+ * ?q= looks in the titles. ?tag= can be there more than once, and then an item needs all of these tags.
+ * PATCH with { tag } puts one tag on the item, with { untag } takes one off.
+ * PATCH with { repeat: 'daily', 'weekly' or 'monthly' } makes an item with a due date repeat, with { repeat: null } no longer.
+ * Finishing one that repeats takes { done: true, today: 'YYYY-MM-DD' }, the date where the person is, and adds the next one to the list.
+ * DELETE puts the item into the trash for 30 days. GET /api/trash answers with what is there, POST /api/trash/<id>/restore puts one back and answers with the list.
+ * GET /api/export?format=json or ?format=csv answers with the whole list as a file, without the trash.
+ * POST /api/import takes such a file as its body, up to 5 MB and 5,000 items: CSV with the content-type text/csv, else JSON. It adds the items at the end of the list, or none when one is wrong,
+ * and answers with { items, added, skipped }: the whole list, how many are new, and how many were there already.
+ * The columns of the CSV are id, title, done, created, due, tags, repeat, repeatDay and repeated. Only title has to be there.
  * With a password they need the cookie that POST /api/login gives for { password }.
  * Only with a password there is /api/share, for who has the cookie: POST makes a new share token, GET tells the one that works now, DELETE ends it, each as { share }, null when there is none.
- * GET /api/items?share=<token> needs no cookie
+ * GET /api/items?share=<token> needs no cookie. The token opens nothing else
  */
 export function createApp({ file, password }) {
   const store = open(file);
   const gate = password ? createGate(password) : null;
+  /** Applies a rule after dropping what was in the trash too long. Resolves to everything that is kept, with the trash */
+  const update = (rule) =>
+    store.update((items) => {
+      const now = new Date().toISOString();
+      return rule(expire(items, { now }), now);
+    });
   const answer = async (req, path, query) => {
     if (path === '/api/items') {
-      if (req.method === 'GET') return search(await store.read(), query.get('q'));
+      if (req.method === 'GET') return tagged(search(listed(await store.read()), query.get('q')), query.getAll('tag'));
       if (req.method === 'POST') {
         const input = await sent(req);
-        return store.update((items) => add(items, input, { id: randomUUID(), now: new Date().toISOString() }));
+        return listed(await update((items, now) => add(items, input, { id: randomUUID(), now })));
       }
     }
     const id = /^\/api\/items\/([\w-]+)$/.exec(path)?.[1];
     if (id && req.method === 'PATCH') {
       const input = await sent(req);
-      return store.update((items) => change(items, id, input));
+      return listed(await update((items, now) => change(items, id, input, { id: randomUUID(), now })));
     }
-    if (id && req.method === 'DELETE') return store.update((items) => remove(items, id));
+    if (id && req.method === 'DELETE') return listed(await update((items, now) => remove(items, id, { now })));
+    if (path === '/api/trash' && req.method === 'GET') return trash(await update((items) => items));
+    const deleted = /^\/api\/trash\/([\w-]+)\/restore$/.exec(path)?.[1];
+    if (deleted && req.method === 'POST') return listed(await update((items) => restore(items, deleted)));
+    if (path === '/api/import' && req.method === 'POST') {
+      const file = await sentFile(req);
+      let added;
+      const all = await update((items, now) => {
+        const after = addAll(items, file, { newId: randomUUID, otherId, now });
+        added = after.length - items.length;
+        return after;
+      });
+      return { items: listed(all), added, skipped: file.length - added };
+    }
     if (gate && path === '/api/share') {
       if (req.method === 'GET') return { share: gate.share() };
       if (req.method === 'POST') return { share: gate.newShare() };
@@ -86,6 +152,12 @@ export function createApp({ file, password }) {
         if (share !== null && !gate.isShare(share)) throw new ListError(401, 'This link no longer works.');
         // The link is for looking at the list and nothing else
         if (share === null || req.method !== 'GET' || path !== '/api/items') throw new ListError(401, 'Enter the password first.');
+      }
+      if (path === '/api/export' && req.method === 'GET') {
+        const format = query.get('format');
+        if (!Object.hasOwn(EXPORTS, format)) throw new ListError(400, 'Export it as json or csv.');
+        const [type, write] = EXPORTS[format];
+        return reply(200, type, write(listed(await store.read())), { 'content-disposition': `attachment; filename="todo.${format}"` });
       }
       reply(200, 'application/json', JSON.stringify(await answer(req, path, query)));
     } catch (e) {

@@ -9,6 +9,11 @@ export function today(date) {
   return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}`;
 }
 
+/** A due date ('YYYY-MM-DD') as a person writes it, like 'Dec 31, 2026'. It is read as UTC, so it has to be written as UTC too */
+export function written(due) {
+  return new Date(due).toLocaleDateString('en-US', { timeZone: 'UTC', year: 'numeric', month: 'short', day: 'numeric' });
+}
+
 /** The items with the earliest due date first, as a new list. The ones without a due date go last, and equal ones keep their order */
 export function byDue(items) {
   const dated = items.filter((i) => i.due !== undefined);

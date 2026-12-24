@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { byDue, late, today } from '../public/due.js';
+import { byDue, late, today, written } from '../public/due.js';
 
 // Ahead of UTC, so that a date taken in UTC is wrong here also on a computer that runs in UTC
 process.env.TZ = 'Asia/Seoul';
@@ -21,6 +21,16 @@ test('today is the date where the person is, early and late in the day', () => {
   assert.equal(today(new Date(2026, 0, 5, 0, 30)), '2026-01-05');
   assert.equal(today(new Date(2026, 0, 5, 23, 30)), '2026-01-05');
   assert.equal(today(new Date(2026, 10, 30, 0, 30)), '2026-11-30');
+});
+
+test('a due date is written as the same day, behind and ahead of UTC', (t) => {
+  const zone = process.env.TZ;
+  t.after(() => (process.env.TZ = zone));
+  for (const TZ of ['America/Los_Angeles', 'UTC', 'Pacific/Kiritimati']) {
+    process.env.TZ = TZ;
+    assert.equal(written('2026-12-31'), 'Dec 31, 2026', TZ);
+    assert.equal(written('2027-01-01'), 'Jan 1, 2027', TZ);
+  }
 });
 
 test('the earliest due date goes first, and the list that was given stays as it is', () => {
