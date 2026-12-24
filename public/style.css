@@ -1,0 +1,101 @@
+:root {
+  color-scheme: light dark;
+  --paper: light-dark(#fbfcfa, #16201b);
+  --ink: light-dark(#1d2a24, #e4ece7);
+  --quiet: light-dark(#5b6b63, #9db0a6);
+  --line: light-dark(#d5ded8, #33443b);
+  --leaf: light-dark(#1f6b45, #7fd0a3);
+  --on-leaf: light-dark(#ffffff, #10231a);
+  --wrong: light-dark(#a3341f, #ffb09e);
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 17px/1.5 system-ui, sans-serif;
+}
+main {
+  max-width: 34rem;
+  margin: 0 auto;
+  padding: 3rem 1.25rem;
+}
+h1 {
+  margin: 0 0 1.5rem;
+  font-size: 2rem;
+}
+.row {
+  display: flex;
+  gap: 0.5rem;
+  margin-top: 0.25rem;
+}
+input:not([type='checkbox']) {
+  flex: 1;
+  min-width: 0;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--quiet);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+button {
+  padding: 0.6rem 1rem;
+  border: 0;
+  border-radius: 6px;
+  background: var(--leaf);
+  color: var(--on-leaf);
+  font: inherit;
+  cursor: pointer;
+}
+:focus-visible {
+  outline: 3px solid var(--leaf);
+  outline-offset: 2px;
+}
+#problem {
+  min-height: 1.5rem;
+  margin: 0.5rem 0;
+  color: var(--wrong);
+}
+ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+li {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  border-top: 1px solid var(--line);
+}
+li label {
+  display: flex;
+  flex: 1;
+  gap: 0.75rem;
+  min-width: 0;
+  padding: 0.75rem 0;
+  cursor: pointer;
+}
+li span {
+  overflow-wrap: anywhere;
+}
+li input {
+  flex: none;
+  width: 1.15rem;
+  margin: 0.2rem 0 0;
+  accent-color: var(--leaf);
+}
+li button {
+  padding: 0.35rem 0.6rem;
+  background: transparent;
+  color: var(--quiet);
+}
+.done span {
+  color: var(--quiet);
+  text-decoration: line-through;
+}
+#empty {
+  color: var(--quiet);
+}
