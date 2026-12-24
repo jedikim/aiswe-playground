@@ -41,7 +41,15 @@ test('the line with what is left comes before the list, and its module is served
   assert.match(await res.text(), /export function left/);
 });
 
-test('an item is added, ticked and deleted', async () => {
+test('the search field has a label and comes after the form and before the list, and its module is served', async () => {
+  assert.match(await (await fetch(home)).text(), /<\/form>[^]*<label for="search">Search<\/label>[^]*<input id="search" type="search"[^]*<ul id="items">/);
+  const res = await fetch(`${home}/search.js`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/javascript/);
+  assert.match(await res.text(), /export function search/);
+});
+
+test('an item is added, ticked and deleted',async () => {
   assert.deepEqual(await call('GET', '/api/items'), { status: 200, body: [] });
   const [item] = (await call('POST', '/api/items', { title: 'Milk' })).body;
   assert.equal(item.title, 'Milk');
