@@ -825,6 +825,174 @@ test('an imported item that is in the trash gets an id of its own, once, and bot
   assert.deepEqual(await list(), [milk]);
 });
 
+const UNDOABLE = { status: 404, body: { error: 'That can no longer be undone.' } };
+const ids = (items) => items.map((i) => i.id);
+
+/** Changes many items at once, and looks whether the list is then the one in the answer */
+async function bulk({ good }, body) {
+  const answer = await good('POST', '/api/bulk', body);
+  assert.deepEqual(answer.items, await good('GET', '/api/items'));
+  return answer;
+}
+
+test('many items are finished, given a due date and none, tagged and deleted at once', async (t) => {
+  const app = await fresh(t);
+  const { items: [milk, bread, eggs] } = await app.good('POST', '/api/import', [{ title: 'Milk' }, { title: 'Bread' }, { title: 'Eggs' }]);
+  const both = ids([eggs, milk]);
+  const changed = async (body, more) => {
+    const { undo, ...answer } = await bulk(app, { ids: both, ...body });
+    assert.deepEqual(answer, { items: [{ ...milk, ...more }, bread, { ...eggs, ...more }], changed: 2, skipped: 0 });
+    assert.match(undo, /^[\w-]{43}$/);
+  };
+  await changed({ action: 'done', today: '2026-01-31' }, { done: true });
+  await changed({ action: 'due', due: '2026-12-31' }, { done: true, due: '2026-12-31' });
+  await changed({ action: 'due', due: null }, { done: true });
+  await changed({ action: 'tag', tag: ' work ' }, { done: true, tags: ['work'] });
+
+  const { undo, ...answer } = await bulk(app, { ids: both, action: 'trash' });
+  assert.deepEqual(answer, { items: [bread], changed: 2, skipped: 0 });
+  assert.equal(typeof undo, 'string');
+  const trash = await app.good('GET', '/api/trash');
+  assert.deepEqual(trash.map(({ deleted, gone, ...item }) => item), [milk, eggs].map((i) => ({ ...i, done: true, tags: ['work'] })));
+});
+
+test('two items that repeat and are finished at once have one next one each', async (t) => {
+  const app = await fresh(t);
+  const { items } = await app.good('POST', '/api/import', [
+    { title: 'Rent', due: '2026-01-31', repeat: 'monthly' },
+    { title: 'Milk' },
+    { title: 'Plants', due: '2026-02-01', repeat: 'weekly' },
+  ]);
+  const { items: after, changed } = await bulk(app, { ids: ids(items), action: 'done', today: '2026-02-01' });
+  assert.equal(changed, 3);
+  assert.deepEqual(after.map((i) => [i.title, i.done, i.due]), [
+    ['Rent', true, '2026-01-31'],
+    ['Milk', true, undefined],
+    ['Plants', true, '2026-02-01'],
+    ['Rent', false, '2026-02-28'],
+    ['Plants', false, '2026-02-08'],
+  ]);
+  assert.equal(new Set(ids(after)).size, 5);
+});
+
+test('when one item cannot take it none is changed, and the answer has its title and the reason', async (t) => {
+  const { ask, good, list } = await fresh(t);
+  const { items } = await good('POST', '/api/import', [
+    { title: 'Milk' },
+    { title: 'Bread', tags: Array.from({ length: 10 }, (_, n) => `Tag ${n}`) },
+    { title: 'Rent', due: '2026-01-31', repeat: 'daily' },
+  ]);
+  for (const [body, error] of [
+    [{ action: 'tag', tag: 'work' }, '"Bread": Keep it to 10 tags.'],
+    [{ action: 'done' }, '"Rent": Pick a real date.'],
+    [{ action: 'due', due: '2026-02-30' }, '"Milk": Pick a real date.'],
+  ]) {
+    assert.deepEqual(await ask('POST', '/api/bulk', { ids: ids(items), ...body }), { status: 400, body: { error } });
+    assert.deepEqual(await list(), items);
+  }
+});
+
+test('an item that was deleted in the meantime is skipped and counted, and without a change there is nothing to undo', async (t) => {
+  const app = await fresh(t);
+  const { items: [milk, bread, eggs] } = await app.good('POST', '/api/import', [{ title: 'Milk' }, { title: 'Bread' }, { title: 'Eggs' }]);
+  await app.good('DELETE', `/api/items/${bread.id}`);
+  const all = ids([milk, bread, eggs]);
+  const tagged = [milk, eggs].map((i) => ({ ...i, tags: ['work'] }));
+  const { undo, ...answer } = await bulk(app, { ids: [...all, milk.id, 'none'], action: 'tag', tag: 'work' });
+  assert.deepEqual(answer, { items: tagged, changed: 2, skipped: 2 });
+  assert.equal(typeof undo, 'string');
+  assert.deepEqual(await bulk(app, { ids: all, action: 'tag', tag: 'work' }), { items: tagged, changed: 2, skipped: 1 });
+  assert.deepEqual(await bulk(app, { ids: [bread.id], action: 'trash' }), { items: tagged, changed: 0, skipped: 1 });
+});
+
+test('a change of many items that is not written as it has to be is refused, and nothing changes', async (t) => {
+  const { ask, good, list } = await fresh(t);
+  const items = await good('POST', '/api/items', { title: 'Milk' });
+  const [{ id }] = items;
+  for (const wrong of [undefined, null, id, { 0: id }, [id, 7], [null], [[id]]]) {
+    assert.deepEqual(await ask('POST', '/api/bulk', { ids: wrong, action: 'trash' }), { status: 400, body: { error: 'Send a list of ids.' } }, inspect(wrong));
+  }
+  for (const action of [undefined, null, '', 'delete', 'constructor', ['trash'], { trash: true }, 7]) {
+    assert.deepEqual(await ask('POST', '/api/bulk', { ids: [id], action }), { status: 400, body: { error: 'Pick done, due, tag or trash.' } }, inspect(action));
+  }
+  for (const body of ['', 'not json', '"trash"']) assert.deepEqual(await ask('POST', '/api/bulk', body), { status: 400, body: { error: 'Send JSON.' } });
+  assert.deepEqual(await ask('POST', '/api/bulk', JSON.stringify({ ids: [id], action: 'trash' }).padEnd(5 * MB + 1)), { status: 413, body: { error: 'That is too much.' } });
+  assert.deepEqual(await list(), items);
+});
+
+test('5,000 items with the longest ids can be changed at once, and that can be undone', async (t) => {
+  const app = await fresh(t);
+  const file = Array.from({ length: 5000 }, (_, n) => ({ id: `${n}-`.padEnd(200, 'x'), title: `Item ${n}` }));
+  const { items } = await app.good('POST', '/api/import', file);
+  for (const [body, left] of [[{ action: 'done', today: '2026-01-31' }, 5000], [{ action: 'trash' }, 0]]) {
+    const { items: after, changed, undo } = await bulk(app, { ids: ids(items), ...body });
+    assert.deepEqual([after.length, changed], [left, 5000]);
+    assert.deepEqual(await app.good('POST', '/api/bulk/undo', { undo }), { items, undone: 5000, kept: 0 });
+    assert.deepEqual(await app.list(), items);
+  }
+});
+
+test('undoing brings back what was finished, the due dates, what repeats, the tags, and what is in the trash to where it was', async (t) => {
+  const app = await fresh(t);
+  const items = await mixed(t, app);
+  const [rent, milk, plants, bread, home, next] = ids(items);
+  for (const [body, undone] of [
+    [{ ids: [plants, bread, next], action: 'done', today: '2026-02-01' }, 3],
+    [{ ids: ids(items), action: 'due', due: '2027-01-15' }, 6],
+    [{ ids: ids(items), action: 'due', due: null }, 4],
+    [{ ids: ids(items), action: 'tag', tag: 'home' }, 4],
+    [{ ids: [home, rent, plants, milk], action: 'trash' }, 4],
+  ]) {
+    const { items: after, undo } = await bulk(app, body);
+    assert.notDeepEqual(after, items);
+    assert.deepEqual(await app.good('POST', '/api/bulk/undo', { undo }), { items, undone, kept: 0 }, body.action);
+    assert.deepEqual(await app.list(), items);
+    assert.deepEqual(await app.good('GET', '/api/trash'), []);
+  }
+});
+
+test('undoing leaves alone what somebody changed or added since, and says how many stay', async (t) => {
+  const app = await fresh(t);
+  const { items: [milk, bread] } = await app.good('POST', '/api/import', [{ title: 'Milk' }, { title: 'Bread', due: '2026-01-31' }]);
+  const { undo } = await bulk(app, { ids: ids([milk, bread]), action: 'due', due: '2026-12-31' });
+  await app.good('PATCH', `/api/items/${milk.id}`, { due: '2026-06-30' });
+  await app.good('PATCH', `/api/items/${bread.id}`, { title: 'Rye bread' });
+  const eggs = (await app.good('POST', '/api/items', { title: 'Eggs' })).at(-1);
+  const items = [{ ...milk, due: '2026-06-30' }, { ...bread, title: 'Rye bread' }, eggs];
+  assert.deepEqual(await app.good('POST', '/api/bulk/undo', { undo }), { items, undone: 1, kept: 1 });
+  assert.deepEqual(await app.list(), items);
+});
+
+test('a change is undone only once, and not after a restart', async (t) => {
+  const app = await dated(t, 'Milk', 'Bread');
+  const { ask, good, restart, items } = app;
+  const change = () => bulk(app, { ids: ids(items), action: 'done' });
+  const refused = async (body) => {
+    const kept = await good('GET', '/api/items');
+    assert.deepEqual(await ask('POST', '/api/bulk/undo', body), UNDOABLE, inspect(body));
+    assert.deepEqual(await good('GET', '/api/items'), kept);
+  };
+  const { undo } = await change();
+  assert.deepEqual((await good('POST', '/api/bulk/undo', { undo })).items, items);
+  // Finished again, so that undoing it twice would show
+  const again = await change();
+  for (const body of [{ undo }, { undo: 'made-up' }, { undo: [again.undo] }, { undo: null }, {}]) await refused(body);
+  await restart();
+  await refused({ undo: again.undo });
+});
+
+test('the last 20 changes of many items can be undone and none before them', async (t) => {
+  const app = await fresh(t);
+  const [{ id }] = await app.good('POST', '/api/items', { title: 'Milk' });
+  const undos = [];
+  for (let n = 1; n <= 21; n++) undos.push((await bulk(app, { ids: [id], action: 'due', due: `2026-01-${String(n).padStart(2, '0')}` })).undo);
+  const items = await app.list();
+  assert.deepEqual(await app.ask('POST', '/api/bulk/undo', { undo: undos[0] }), UNDOABLE);
+  // Still there, but the date was changed since
+  assert.deepEqual(await app.good('POST', '/api/bulk/undo', { undo: undos[1] }), { items, undone: 0, kept: 1 });
+  assert.deepEqual(await app.good('POST', '/api/bulk/undo', { undo: undos[20] }), { items: [{ ...items[0], due: '2026-01-20' }], undone: 1, kept: 0 });
+});
+
 const RIGHT = 'made-up horse';
 
 /** An app of its own that asks for a password */
@@ -921,7 +1089,33 @@ test('with a password nothing is exported or imported without the cookie', async
   assert.deepEqual(JSON.parse((await ask('GET', '/api/items', { cookie })).text).map((i) => i.title), ['Milk', 'Bread']);
 });
 
-test('only a file may be larger than 10,000 characters', async (t) => {
+test('with a password many items are neither changed at once nor is that undone without the cookie', async (t) => {
+  const { file, ask, enter } = await locked(t);
+  const cookie = await enter();
+  const good = async (method, path, body) => {
+    const { status, text } = await ask(method, path, { cookie, body });
+    assert.equal(status, 200);
+    return JSON.parse(text);
+  };
+  const items = await good('POST', '/api/items', { title: 'Milk' });
+  const { undo } = await good('POST', '/api/bulk', { ids: ids(items), action: 'done' });
+  const kept = await readFile(file);
+  const requests = [
+    ['POST', '/api/bulk', { ids: ids(items), action: 'trash' }],
+    ['POST', '/api/bulk/undo', { undo }],
+  ];
+  for (const headers of [{}, { cookie: `${cookie.split('=')[0]}=made-up` }]) {
+    for (const [method, path, body] of requests) {
+      const { status, text } = await ask(method, path, { ...headers, body });
+      assert.deepEqual({ status, body: JSON.parse(text) }, { status: 401, body: { error: 'Enter the password first.' } }, `${method} ${path}`);
+    }
+  }
+  assert.deepEqual(await readFile(file), kept);
+  assert.deepEqual(await good(...requests[1]), { items, undone: 1, kept: 0 });
+  assert.deepEqual((await good(...requests[0])).items, []);
+});
+
+test('only a file and a change of many items may be larger than 10,000 characters', async (t) => {
   const { ask, enter } = await locked(t);
   const cookie = await enter();
   const [{ id }] = JSON.parse((await ask('POST', '/api/items', { cookie, body: { title: 'Milk' } })).text);
@@ -935,6 +1129,11 @@ test('only a file may be larger than 10,000 characters', async (t) => {
     assert.equal((await ask(method, path, { cookie, body: large(body).slice(0, -1) })).status, 200, `${method} ${path}`);
   }
   assert.equal((await ask('POST', '/api/import', { cookie, body: large([{ title: 'Eggs' }]) })).status, 200);
+  const changed = await ask('POST', '/api/bulk', { cookie, body: large({ ids: [id], action: 'done' }) });
+  assert.equal(changed.status, 200);
+  const { undo } = JSON.parse(changed.text);
+  assert.equal((await ask('POST', '/api/bulk/undo', { cookie, body: large({ undo }) })).status, 413);
+  assert.equal((await ask('POST', '/api/bulk/undo', { cookie, body: large({ undo }).slice(0, -1) })).status, 200);
 });
 
 test('the cookie from the right password opens the list, also next to other cookies', async (t) => {

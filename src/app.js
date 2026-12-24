@@ -1,9 +1,9 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import { fromCsv, toCsv } from './csv.js';
 import { createGate } from './gate.js';
-import { add, addAll, change, expire, listed, ListError, remove, restore, search, tagged, trash } from './list.js';
+import { add, addAll, change, changeAll, expire, listed, ListError, remove, restore, search, tagged, trash, undoAll } from './list.js';
 import { open } from './store.js';
 
 const PAGES = {
@@ -24,8 +24,10 @@ const EXPORTS = {
   csv: ['text/csv; charset=utf-8', toCsv],
 };
 const LARGEST = 10_000;
-/** The largest file for POST /api/import: 5 MB, in bytes */
+/** The largest file for POST /api/import, and the largest body for POST /api/bulk, where the ids of 5,000 items can be 1 MB: 5 MB, in bytes */
 const LARGEST_FILE = 5 * 1024 * 1024;
+/** How many changes of many items can still be undone. More than one, because each open page has its own */
+const MOST_UNDOS = 20;
 const COOKIE = 'playground';
 
 function json(text) {
@@ -47,8 +49,8 @@ async function sent(req) {
   return json(text);
 }
 
-/** The items in the file that this request brings, not checked yet */
-async function sentFile(req) {
+/** The bytes that this request brings, for the paths that take more than LARGEST. `tooMuch` is what to say when it is more than LARGEST_FILE */
+async function sentBytes(req, tooMuch) {
   const parts = [];
   let size = 0;
   for await (const part of req) {
@@ -56,11 +58,17 @@ async function sentFile(req) {
     // What is too much is still read, but not kept: the answer does not reach who is in the middle of sending
     if (size <= LARGEST_FILE) parts.push(part);
   }
-  if (size > LARGEST_FILE) throw new ListError(413, 'Keep the file to 5 MB.');
+  if (size > LARGEST_FILE) throw new ListError(413, tooMuch);
+  return Buffer.concat(parts);
+}
+
+/** The items in the file that this request brings, not checked yet */
+async function sentFile(req) {
+  const bytes = await sentBytes(req, 'Keep the file to 5 MB.');
   let text;
   try {
     // Fatal: a CSV that Excel saved in another encoding would else come in with broken letters
-    text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(parts));
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   } catch {
     throw new ListError(400, 'Save the file as UTF-8.');
   }
@@ -84,11 +92,17 @@ const token = (req) => new RegExp(`(?:^|; *)${COOKIE}=([^;]*)`).exec(req.headers
  * POST /api/import takes such a file as its body, up to 5 MB and 5,000 items: CSV with the content-type text/csv, else JSON. It adds the items at the end of the list, or none when one is wrong,
  * and answers with { items, added, skipped }: the whole list, how many are new, and how many were there already.
  * The columns of the CSV are id, title, done, created, due, tags, repeat, repeatDay and repeated. Only title has to be there.
+ * POST /api/bulk does one thing to all items with these ids, or to none when one cannot take it: { ids, action: 'done', today: 'YYYY-MM-DD' }, { ids, action: 'due', due: 'YYYY-MM-DD' or null },
+ * { ids, action: 'tag', tag } or { ids, action: 'trash' }. Its body can be up to 5 MB. It answers with { items, changed, skipped, undo }: the whole list, how many of the ids were in it, how many were not,
+ * and what POST /api/bulk/undo takes as { undo } to undo it, which is left out when nothing is different now.
+ * That works once, only for the last 20 of these changes, and not after a restart. It answers with { items, undone, kept }: how many were put back, and how many stay because somebody changed them since.
  * With a password they need the cookie that POST /api/login gives for { password }
  */
 export function createApp({ file, password }) {
   const store = open(file);
   const gate = password ? createGate(password) : null;
+  /** In memory only, the oldest first: for each token of POST /api/bulk the record that undoes it */
+  const undos = new Map();
   /** Applies a rule after dropping what was in the trash too long. Resolves to everything that is kept, with the trash */
   const update = (rule) =>
     store.update((items) => {
@@ -121,6 +135,38 @@ export function createApp({ file, password }) {
         return after;
       });
       return { items: listed(all), added, skipped: file.length - added };
+    }
+    if (path === '/api/bulk' && req.method === 'POST') {
+      const { ids, ...input } = json((await sentBytes(req, 'That is too much.')).toString());
+      if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) throw new ListError(400, 'Send a list of ids.');
+      // The rule only knows what to do with text: ['trash'] would pass for 'trash' there
+      if (typeof input.action !== 'string') throw new ListError(400, 'Pick done, due, tag or trash.');
+      let skipped, record;
+      const all = await update((items, now) => {
+        const after = changeAll(items, ids, input, { newId: randomUUID, now });
+        ({ skipped, record } = after);
+        return after.items;
+      });
+      let undo;
+      if (record.changed.length) {
+        undo = randomBytes(32).toString('base64url');
+        undos.set(undo, record);
+        if (undos.size > MOST_UNDOS) undos.delete(undos.keys().next().value);
+      }
+      return { items: listed(all), changed: new Set(ids).size - skipped, skipped, undo };
+    }
+    if (path === '/api/bulk/undo' && req.method === 'POST') {
+      const { undo } = await sent(req);
+      const record = undos.get(undo);
+      if (!record) throw new ListError(404, 'That can no longer be undone.');
+      let undone, kept;
+      const all = await update((items) => {
+        const after = undoAll(items, record);
+        ({ undone, kept } = after);
+        return after.items;
+      });
+      undos.delete(undo);
+      return { items: listed(all), undone, kept };
     }
     throw new ListError(404, 'Nothing here.');
   };
