@@ -600,7 +600,9 @@ at('login').addEventListener('submit', async (e) => {
   }
   at('password').value = '';
   lock(false);
-  if (await run('GET')) form.title.focus();
+  // Before the answer: a note that was being written is on the page again, and the person can go on with it in the meantime
+  form.title.focus();
+  await run('GET');
 });
 
 /** Puts the chosen theme on the page, or leaves it to the device, and the text size. Each button says what a press switches to */
@@ -614,8 +616,9 @@ function paint() {
 
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
-  if (await run('POST', '/api/items', { title: form.title.value })) form.title.value = '';
+  // Before the answer, so that it does not take the focus from where the person goes in the meantime
   form.title.focus();
+  if (await run('POST', '/api/items', { title: form.title.value })) form.title.value = '';
 });
 at('search').addEventListener('input', show);
 at('sorted').addEventListener('change', show);

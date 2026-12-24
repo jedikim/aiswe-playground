@@ -1795,6 +1795,63 @@ test('a note that is being written stays with its cursor and the focus when the 
   }
 });
 
+test('the answer to a new item leaves the focus in the note that the person went back to, and else it is on the box for a new item', async (t) => {
+  const page = await withTags(t, item('Report'));
+  const { add } = page.byId;
+  await writeNote(page, 'Report', 'Oat and rye');
+  // With Enter in the box, and with the button, which does not get the focus in Safari
+  for (const [title, from] of [['Milk', add.title], ['Bread', document.body]]) {
+    from.focus();
+    add.title.value = title;
+    add.on.submit({ preventDefault() {} });
+    await settled();
+    assert.ok(page.titles().includes(title));
+    focused(add.title, title);
+    assert.equal(add.title.value, '');
+  }
+
+  const answer = hold(t, 'title');
+  add.title.value = 'Tea';
+  add.on.submit({ preventDefault() {} });
+  noteField(page.li('Report')).focus();
+  noteField(page.li('Report')).setSelectionRange(2, 4);
+  await answer();
+  assert.ok(page.titles().includes('Tea'));
+  const field = noteField(page.li('Report'));
+  assert.deepEqual([field.value, field.selectionStart, field.selectionEnd], ['Oat and rye', 2, 4]);
+  focused(field);
+});
+
+test('after the password a note that was refused can be gone on with before the list is there, and else the focus is on the box for a new item', async (t) => {
+  const report = withNote('Report', 'Oat');
+  const { byId, answers, enter: login, locked } = await answered(t, 'note-login', json(200, [report]));
+  const li = () => byId.items.children[0];
+  await writeNote({ open: () => openRow(byId), li }, 'Report', 'Oat and rye');
+  for (const back of [false, true]) {
+    answers.push(refused);
+    await enter(noteField(li()), { ctrlKey: true });
+    locked(true);
+    focused(byId.password);
+
+    const list = Promise.withResolvers();
+    await login(json(200, {}), () => list.promise);
+    locked(false);
+    if (back) {
+      noteField(li()).focus();
+      noteField(li()).value += ' bread';
+      noteField(li()).setSelectionRange(2, 4);
+    }
+    const old = noteField(li());
+    list.resolve(json(200, [report])());
+    await settled();
+    const field = noteField(li());
+    assert.equal(field === old, false);
+    assert.equal(field.value, back ? 'Oat and rye bread' : 'Oat and rye');
+    if (back) assert.deepEqual([field.selectionStart, field.selectionEnd], [2, 4]);
+    focused(back ? field : byId.add.title);
+  }
+});
+
 test('a note that is being written is still there when its item was gone from the list for a while', async (t) => {
   const page = await withTags(t, item('Milk', ['home']), item('Report'));
   await writeNote(page, 'Report', 'Oat');
