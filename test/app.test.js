@@ -87,7 +87,7 @@ test('the tags of an open item and the form for a new one get as narrow as the p
   assert.match(css, /\n\.tags \.row \{[^}]*(?<![\w-])flex: 1 1 min-content;/);
 });
 
-test('the module that tells how many tags fit is served',async () => {
+test('the module that tells how many tags fit is served', async () => {
   const res = await fetch(`${home}/fit.js`);
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /text\/javascript/);
