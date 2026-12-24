@@ -486,7 +486,7 @@ function show() {
   // Somebody can be typing a tag when the answer to something else comes
   const typed = partOf(opened, 'new tag')?.element.value;
   // Or a date, also in another window for a while. Then that field stays, with what is typed in it. Offline it is switched off like the others
-  const kept = from?.name === 'due' && from.id === opened && !offline ? from : undefined;
+  const kept = from?.name === 'due' && !offline ? from : undefined;
   parts = [];
   lines = [];
   const rows = (at('sorted').checked ? byDue(found) : found).map((item) => row(item, marks.has(item.id), kept?.id === item.id ? kept : undefined));

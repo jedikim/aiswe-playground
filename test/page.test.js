@@ -2578,6 +2578,21 @@ test('the focus goes to the title when the field that has it is switched off', a
   focused(title(page.li('Report')));
 });
 
+test('a date that is typed when the page goes offline is not shown as if it were set, and is not sent', async (t) => {
+  stopped(t);
+  const page = await withTags(t, item('Milk'), DATED);
+  const net = network(t);
+  const field = due(page.open('Report'));
+  field.focus();
+  await typeDate(field, '5', '2026-12-05');
+  net.is(gone);
+  window.on.offline();
+  await settled();
+  const now = due(page.li('Report'));
+  assert.deepEqual([now.value, now.disabled, net.asked], ['2026-12-01', true, ['GET /api/items']]);
+  focused(title(page.li('Report')));
+});
+
 test('going offline does not take away the button that is being pressed', async (t) => {
   const pass = stopped(t);
   const page = await withTags(t, item('Milk'), DATED);
@@ -3286,6 +3301,24 @@ for (const [name, act, status, error] of [
     assert.deepEqual([it.told(), it.rows()], [told, [['Milk', false], ['Tea', false]]]);
   });
 }
+
+test('on a full device the copy of the list gives way to the notice of a refused change when nothing else is sent after it, and comes back when that is dismissed', async (t) => {
+  const it = onTheWay(t, item('Milk'), item('Tea'));
+  await it.open();
+  await it.lose();
+  it.remove('Milk');
+  leaveRoom(it.stored, 0);
+  await it.back((path, options) => (options.method === 'DELETE' ? json(500, { error: 'Something went wrong.' })() : it.server.answer(path, options)));
+  const told = ['Delete "Milk" was not made: Something went wrong.'];
+  assert.deepEqual([it.told(), Object.keys(it.stored).map((key) => key.split(' ')[0]), it.rows()], [told, ['rejected'], [['Milk', false], ['Tea', false]]]);
+  // As after a reload, on a device that is still as full
+  const stored = { ...it.stored };
+  it.dismissal(0).on.click();
+  assert.deepEqual([it.told(), Object.keys(it.stored), kept()], [[], ['list'], it.server.items]);
+  it.stored = stored;
+  await it.open();
+  assert.deepEqual([it.told(), it.rows()], [told, [['Milk', false], ['Tea', false]]]);
+});
 
 test('a notice that has no room on the device whatever is taken off stays on the page, and is stored when there is some', async (t) => {
   const it = onTheWay(t, item('Milk'), item('Bread'));
@@ -4092,9 +4125,10 @@ test('what one tab changes online shows in the other one, which asks the server 
   await it.pass();
   await it.pass();
   assert.deepEqual(it.asked, [0, 1, 1]);
-  // How one tab looks is not for the other
+  // How one tab looks is not for the other, and whose turn it is to send changes nothing in the list
   one.press(one.byId.theme);
   one.press(one.byId.text);
+  two.hear('sending');
   await it.settle();
   await it.pass();
   assert.deepEqual(it.asked, [0, 1, 1]);
