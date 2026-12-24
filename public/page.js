@@ -1,3 +1,5 @@
+import { left } from './left.js';
+
 const at = (id) => document.getElementById(id);
 const form = document.querySelector('form');
 
@@ -36,6 +38,8 @@ async function run(...request) {
   try {
     const items = await call(...request);
     at('items').replaceChildren(...items.map(row));
+    at('left').textContent = left(items);
+    at('left').hidden = items.length === 0;
     at('empty').hidden = items.length > 0;
     at('problem').textContent = '';
     return true;

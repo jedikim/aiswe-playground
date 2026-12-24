@@ -96,6 +96,7 @@ li button {
   color: var(--quiet);
   text-decoration: line-through;
 }
+#left,
 #empty {
   color: var(--quiet);
 }

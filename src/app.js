@@ -7,6 +7,7 @@ import { open } from './store.js';
 const PAGES = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/page.js': ['page.js', 'text/javascript; charset=utf-8'],
+  '/left.js': ['left.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
 };
 const LARGEST = 10_000;
