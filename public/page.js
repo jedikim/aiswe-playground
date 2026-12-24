@@ -386,16 +386,17 @@ function unfold(on) {
   at('none').hidden = true;
 }
 
-/** Fills the open trash, unless it was closed or asked for again in the meantime. When it goes wrong the trash closes, so it never shows what is no longer true */
-async function fill() {
+/** Fills the open trash, unless it was closed or asked for again in the meantime. When it goes wrong the trash closes, so it never shows what is no longer true. `asked` is the number of the request that it belongs to, or a new one */
+async function fill(asked = ++sent) {
   const mine = ++turn;
-  const asked = ++sent;
+  const before = refused;
   try {
     const found = await call('GET', '/api/trash');
     if (mine !== turn) return;
     at('deleted').replaceChildren(...found.map(trashed));
     at('none').hidden = found.length > 0;
-    tell(asked, '');
+    // A reason that came in the meantime is about something else, and nobody has read it yet
+    if (refused === before) tell(asked, '');
   } catch (e) {
     if (mine !== turn) return;
     unfold(false);
@@ -405,7 +406,10 @@ async function fill() {
 
 /** Moves an item into the trash or out of it. The trash is only asked for again when it is open */
 async function move(method, path) {
-  if ((await run(method, path)) && !at('bin').hidden) await fill();
+  const moved = run(method, path);
+  // The number that run() has just taken. Reading the trash belongs to it, and is not newer than what the person did since
+  const asked = sent;
+  if ((await moved) && !at('bin').hidden) await fill(asked);
 }
 
 at('login').addEventListener('submit', async (e) => {

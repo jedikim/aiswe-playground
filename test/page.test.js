@@ -1389,6 +1389,50 @@ test('deleting an item with the trash open puts it there, and the focus stays on
   assert.deepEqual(byId.items.children.map(isOpen), [false, false]);
 });
 
+for (const [kind, start] of Object.entries({
+  delete: (byId) => removal(openRow(byId, 1)),
+  restore: (byId) => byId.deleted.children[0].children[2],
+  'open by hand': (byId) => byId.trash,
+})) {
+  test(`the reason of a refused repeat stays when the trash answers after it: ${kind}`, async (t) => {
+    const byHand = kind === 'open by hand';
+    for (const [name, answer] of [['list', json(200, [inTrash(BREAD)])], ['error', json(500, { error: 'Something went wrong.' })]]) {
+      const { byId, answers, trashed } = await withTrash(t, `${kind}-${name}`, MILK, BREAD);
+      answers.push(json(200, [inTrash({ ...MILK, id: 'c', title: 'Tea' })]));
+      if (!byHand) await click(byId.trash);
+      const [moved, asked] = [Promise.withResolvers(), Promise.withResolvers()];
+      t.mock.method(globalThis, 'fetch', async (path, { method }) => {
+        if (method === 'GET') return asked.promise.then(answer);
+        // Opening the trash waits for nothing, so then it is the repeat that is slow
+        if (method !== 'PATCH' || byHand) await moved.promise;
+        return method === 'PATCH' ? json(400, { error: 'Set a due date first.' })() : json(200, [MILK])();
+      });
+      const field = () => repeat(openRow(byId));
+      const change = async () => {
+        field().focus();
+        await pick(field(), 'daily');
+      };
+      if (byHand) await change();
+      await click(start(byId));
+      if (!byHand) await change();
+      else field().focus();
+      assert.notEqual(byId.problem.textContent, 'Set a due date first.');
+      moved.resolve();
+      await settled();
+      assert.equal(byId.problem.textContent, 'Set a due date first.');
+
+      asked.resolve();
+      await settled();
+      // The trash closes when it cannot be read
+      assert.deepEqual([byId.bin.hidden, trashed()], name === 'list' ? [false, ['Bread']] : [true, []]);
+      if (byHand && name === 'error') assert.equal(byId.problem.textContent, 'Something went wrong.');
+      else assert.equal(byId.problem.textContent, 'Set a due date first.', name);
+      focused(field(), name);
+      assert.equal(field().value, '');
+    }
+  });
+}
+
 test('what the trash answers does not take away the reason of a later refusal', async (t) => {
   for (const [name, late] of [['trash-late', json(200, [inTrash(MILK)])], ['trash-late-error', json(500, { error: 'Something went wrong.' })]]) {
     const { byId, answers } = await withTrash(t, name, BREAD);
