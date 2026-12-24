@@ -32,11 +32,16 @@ try {
   // A browser that blocks storage still shows the list
 }
 
-/** What the server answers. When it refuses, the error has its reason and its status */
+/** The largest file that the server takes: 5 MB, in bytes */
+const LARGEST_FILE = 5 * 1024 * 1024;
+
+/** What the server answers. A file is sent as it is, anything else as JSON. When the server refuses, the error has its reason and its status */
 async function call(method, path, body) {
+  const file = body instanceof File;
+  const type = file && /\.csv$/i.test(body.name) ? 'text/csv' : 'application/json';
   const res = await fetch(path, {
     method,
-    ...(body ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}),
+    ...(body ? { headers: { 'content-type': type }, body: file ? body : JSON.stringify(body) } : {}),
   });
   const got = await res.json();
   if (!res.ok) throw Object.assign(new Error(got.error), { status: res.status });
@@ -389,6 +394,15 @@ function change(...request) {
   return answer;
 }
 
+/** Shows the list after a request that went well, and how much is left in it */
+function accepted(mine) {
+  show();
+  at('left').textContent = left(items);
+  at('left').hidden = items.length === 0;
+  at('empty').hidden = items.length > 0;
+  tell(mine, '');
+}
+
 /** Shows the list the server answered with, after `until` when that is given, or what went wrong. A list asked for before an accepted change is out of date, so nothing is done with it */
 async function run(method, path = '/api/items', body, until) {
   const mine = ++sent;
@@ -400,17 +414,38 @@ async function run(method, path = '/api/items', body, until) {
     if (method !== 'GET') changes++;
     items = got;
     if (until) await until;
-    show();
-    at('left').textContent = left(items);
-    at('left').hidden = items.length === 0;
-    at('empty').hidden = items.length > 0;
-    tell(mine, '');
+    accepted(mine);
     return true;
   } catch (e) {
     if (outdated()) return true;
     failed(mine, e);
     return false;
   }
+}
+
+/** Adds the items in a file to the list, and shows how many were new, or what went wrong */
+async function bring(file) {
+  const mine = ++sent;
+  at('imported').textContent = '';
+  try {
+    // The server refuses it too, but only after all of it was sent
+    if (file.size > LARGEST_FILE) {
+      // In its turn, or the counts of an import before it would come next to the reason
+      await last;
+      throw new Error('Keep the file to 5 MB.');
+    }
+    const got = await change('POST', '/api/import', file);
+    changes++;
+    items = got.items;
+    accepted(mine);
+    at('imported').textContent = `Added ${got.added}, skipped ${got.skipped}.`;
+  } catch (e) {
+    // An import before this one can have been answered in the meantime
+    at('imported').textContent = '';
+    failed(mine, e);
+  }
+  // Else picking the same file again would not be a change
+  at('file').value = '';
 }
 
 /** Goes up when the trash is asked for, opened or closed, so an answer from before that can be told apart */
@@ -485,6 +520,11 @@ at('sorted').addEventListener('change', show);
 at('trash').addEventListener('click', () => {
   unfold(at('bin').hidden);
   if (!at('bin').hidden) fill();
+});
+at('file').addEventListener('change', () => {
+  const [file] = at('file').files;
+  // Without one the person took the choice back
+  if (file) bring(file);
 });
 at('theme').addEventListener('click', () => {
   chosen = other(current(chosen, device.matches));

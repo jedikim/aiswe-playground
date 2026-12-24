@@ -77,6 +77,8 @@ const elements = () => ({
   bin: Object.assign(element(), { hidden: true }),
   deleted: element(),
   none: Object.assign(element(), { hidden: true }),
+  file: Object.assign(element(), { tagName: 'INPUT', type: 'file', value: '', files: [] }),
+  imported: Object.assign(element(), { textContent: '' }),
   theme: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
   text: element(),
   help: Object.assign(element(), {
@@ -667,6 +669,196 @@ for (const [kind, old] of Object.entries(overtaken)) {
     assert.equal(byId.problem.textContent, '');
   });
 }
+
+/** A page of its own with these items, and what the tests of the import do and look at */
+async function withFiles(t, name, ...items) {
+  const page = await answered(t, name, json(200, items));
+  const { byId } = page;
+  const asked = [];
+  let answers = [];
+  t.mock.method(globalThis, 'fetch', async (path, { method, headers, body }) => {
+    asked.push({ method, path, type: headers?.['content-type'], body });
+    return answers.shift()();
+  });
+  const pick = (file) => {
+    // As in the browser: with the same file still in the field nothing changes
+    if (byId.file.value === file.name) return;
+    byId.file.files = [file];
+    byId.file.value = file.name;
+    byId.file.on.change();
+  };
+  return {
+    ...page,
+    asked,
+    pick,
+    async bring(file, ...next) {
+      answers = next;
+      asked.length = 0;
+      pick(file);
+      await settled();
+      assert.equal(answers.length, 0);
+    },
+    will: (...next) => (answers = next),
+    listed: () => byId.items.children.map((li) => li.children[0].children[1].textContent),
+    says: () => [byId.imported.textContent, byId.problem.textContent],
+  };
+}
+const TEA = { id: 'c', title: 'Tea', done: false, tags: ['work'] };
+const wrongItem = json(400, { error: 'Item 2: <b>Write something first.</b>' });
+
+test('a picked file is sent once as it is, as CSV when its name says so and else as JSON', async (t) => {
+  const { asked, bring } = await withFiles(t, 'send');
+  for (const [name, type] of [['todo.csv', 'text/csv'], ['TODO.CSV', 'text/csv'], ['todo.json', 'application/json'], ['csv.json', 'application/json']]) {
+    const file = new File(['title\nMilk'], name);
+    await bring(file, json(200, { items: [], added: 0, skipped: 0 }));
+    assert.equal(asked.length, 1);
+    const [{ body, ...rest }] = asked;
+    assert.deepEqual(rest, { method: 'POST', path: '/api/import', type });
+    assert.equal(body === file, true);
+  }
+});
+
+test('nothing is sent when the choice of a file is taken back', async (t) => {
+  const { byId, asked, says } = await withFiles(t, 'back', MILK);
+  byId.file.on.change();
+  await settled();
+  assert.deepEqual(asked, []);
+  assert.deepEqual(says(), ['', '']);
+});
+
+test('after an import the page shows the new list, narrowed as before, and how many were added and skipped', async (t) => {
+  const { byId, bring, listed, says } = await withFiles(t, 'import', { ...MILK, tags: ['work'] });
+  byId.tags.children[0].on.click();
+  byId.search.value = 't';
+  byId.search.on.input();
+  assert.deepEqual(listed(), []);
+
+  const items = [{ ...MILK, tags: ['work'] }, TEA, { ...TEA, id: 'd', title: 'Toast', tags: [] }, { ...TEA, id: 'e', title: 'Eggs' }];
+  await bring(new File(['[]'], 'todo.json'), json(200, { items, added: 3, skipped: 2 }));
+  assert.deepEqual(says(), ['Added 3, skipped 2.', '']);
+  assert.deepEqual(listed(), ['Tea']);
+  assert.equal(byId.tags.children[0].attributes['aria-pressed'], 'true');
+  assert.equal(byId.left.textContent, '4 items left');
+});
+
+test('a refused file shows the reason of the server as text, leaves the list, and the counts from before are gone', async (t) => {
+  const { byId, bring, listed, says } = await withFiles(t, 'refuse', MILK);
+  await bring(new File(['[]'], 'todo.json'), json(200, { items: [MILK, TEA], added: 1, skipped: 0 }));
+  assert.deepEqual(says(), ['Added 1, skipped 0.', '']);
+  await bring(new File(['[]'], 'wrong.json'), wrongItem);
+  assert.deepEqual(says(), ['', 'Item 2: <b>Write something first.</b>']);
+  assert.deepEqual(listed(), ['Milk', 'Tea']);
+  assert.equal(byId.left.textContent, '2 items left');
+});
+
+test('a file of more than 5 MB is refused without asking the server, and one of 5 MB is sent', async (t) => {
+  const { byId, asked, bring, says } = await withFiles(t, 'large', MILK);
+  const most = 5 * 1024 * 1024;
+  await bring(new File([new Uint8Array(most)], 'most.csv'), json(200, { items: [MILK], added: 0, skipped: 1 }));
+  assert.equal(asked.length, 1);
+  await bring(new File([new Uint8Array(most + 1)], 'more.csv'));
+  assert.deepEqual(asked, []);
+  assert.deepEqual(says(), ['', 'Keep the file to 5 MB.']);
+  assert.equal(byId.file.value, '');
+});
+
+test('the password is asked for when the server wants it for an import', async (t) => {
+  const { byId, bring, locked } = await withFiles(t, 'import-locked', MILK);
+  await bring(new File(['[]'], 'todo.json'), refused);
+  locked(true);
+  assert.equal(byId.file.value, '');
+});
+
+test('the same file can be picked again after it was added and after it was refused', async (t) => {
+  const { byId, asked, bring } = await withFiles(t, 'same', MILK);
+  const file = new File(['[]'], 'todo.json');
+  for (const answer of [wrongItem, json(200, { items: [MILK], added: 0, skipped: 1 }), wrongItem]) {
+    await bring(file, answer);
+    assert.equal(asked.length, 1);
+    assert.equal(byId.file.value, '');
+  }
+});
+
+test('a change right after an import waits for its answer, and the last list stays', async (t) => {
+  const { byId, asked, pick, will, listed, says } = await withFiles(t, 'import-order', MILK);
+  const slow = Promise.withResolvers();
+  will(() => slow.promise, json(200, [MILK, TEA, BREAD]));
+  pick(new File(['[]'], 'todo.json'));
+  byId.add.title.value = 'Bread';
+  byId.add.on.submit({ preventDefault() {} });
+  await settled();
+  assert.deepEqual(asked.map(({ path }) => path), ['/api/import']);
+
+  slow.resolve(json(200, { items: [MILK, TEA], added: 1, skipped: 0 })());
+  await settled();
+  assert.deepEqual(asked.map(({ path }) => path), ['/api/import', '/api/items']);
+  assert.deepEqual(listed(), ['Milk', 'Tea', 'Bread']);
+  assert.deepEqual(says(), ['Added 1, skipped 0.', '']);
+});
+
+test('the first answer with the list does not undo an import that came before it', async (t) => {
+  const slow = Promise.withResolvers();
+  const { byId } = await answered(t, 'import-first', () => slow.promise);
+  t.mock.method(globalThis, 'fetch', async () => json(200, { items: [MILK], added: 1, skipped: 0 })());
+  byId.file.files = [new File(['[]'], 'todo.json')];
+  byId.file.on.change();
+  await settled();
+  slow.resolve(json(200, [])());
+  await settled();
+  assert.equal(byId.items.children.length, 1);
+});
+
+test('an import that is answered after a later refusal leaves the reason of that on the page, and the open item open', async (t) => {
+  const { byId, pick, will, listed, says } = await withFiles(t, 'import-reason', MILK);
+  openRow(byId);
+  const slow = Promise.withResolvers();
+  will(() => slow.promise, json(500, { error: 'Something went wrong.' }));
+  pick(new File(['[]'], 'todo.json'));
+  await settled();
+  byId.trash.on.click();
+  await settled();
+  assert.deepEqual(says(), ['', 'Something went wrong.']);
+
+  slow.resolve(json(200, { items: [MILK, TEA], added: 1, skipped: 0 })());
+  await settled();
+  assert.deepEqual(says(), ['Added 1, skipped 0.', 'Something went wrong.']);
+  assert.deepEqual(listed(), ['Milk', 'Tea']);
+  assert.deepEqual(byId.items.children.map(isOpen), [true, false]);
+});
+
+test('of two files picked right after each other, the counts of the first are gone when the second is refused', async (t) => {
+  const { pick, will, listed, says } = await withFiles(t, 'import-two', MILK);
+  will(json(200, { items: [MILK, TEA], added: 1, skipped: 0 }), wrongItem);
+  pick(new File(['[]'], 'todo.json'));
+  pick(new File(['[]'], 'wrong.json'));
+  await settled();
+  assert.deepEqual(says(), ['', 'Item 2: <b>Write something first.</b>']);
+  assert.deepEqual(listed(), ['Milk', 'Tea']);
+});
+
+test('a file that is too large is refused after the import before it is answered, and changes go on after it', async (t) => {
+  for (const [name, first, titles] of [
+    ['added', json(200, { items: [MILK, TEA], added: 1, skipped: 0 }), ['Milk', 'Tea']],
+    ['refused', wrongItem, ['Milk']],
+  ]) {
+    const { byId, asked, pick, will, listed, says } = await withFiles(t, `import-large-${name}`, MILK);
+    const slow = Promise.withResolvers();
+    will(() => slow.promise, json(200, [MILK, BREAD]));
+    pick(new File(['[]'], 'todo.json'));
+    pick(new File([new Uint8Array(5 * 1024 * 1024 + 1)], 'more.csv'));
+    await settled();
+    slow.resolve(first());
+    await settled();
+    assert.equal(asked.length, 1);
+    assert.deepEqual(listed(), titles);
+    assert.deepEqual(says(), ['', 'Keep the file to 5 MB.']);
+    assert.equal(byId.file.value, '');
+
+    byId.add.on.submit({ preventDefault() {} });
+    await settled();
+    assert.deepEqual(listed(), ['Milk', 'Bread']);
+  }
+});
 
 let opened = 0;
 /** Opens the page as a fresh copy of the module */

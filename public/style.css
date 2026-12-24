@@ -221,6 +221,14 @@ li button {
 #trash {
   margin: 1.5rem 0 0.75rem;
 }
+#export {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.5rem;
+}
+#export a {
+  color: var(--leaf);
+}
 #deleted span:first-child {
   flex: 1 1 10rem;
   min-width: 0;
