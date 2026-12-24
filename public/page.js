@@ -430,13 +430,13 @@ function notice() {
 /** What asks for the list again while offline */
 let timer;
 
-/** Takes note of whether the server was reached, and answers whether that is new. While it is not, the page says so, has the list as last seen, switches off what needs the server, and asks for the list again and again */
-function reached(on) {
+/** Takes note of whether the server was reached with the request that has this number, and answers whether that is new. While it is not, the page says so, has the list as last seen, switches off what needs the server, and asks for the list again and again */
+function reached(on, mine) {
   clearTimeout(timer);
   if (!on) {
     timer = setTimeout(() => run('GET'), AGAIN);
-    // Whatever was sent until now is older than this
-    read = ++sent;
+    // A later one can still be on its way, and what it brings counts
+    read = Math.max(read, mine);
   }
   if (offline !== on) return false;
   offline = !on;
@@ -466,7 +466,7 @@ function reached(on) {
 /** Shows what went wrong with a request, and asks for the password when the server wants it */
 function failed(mine, e) {
   if (e.message) tell(mine, e.message);
-  const news = reached(!e.unreached);
+  const news = reached(!e.unreached, mine);
   if (news) showAll();
   if (e.status === 401) {
     lock(true);
@@ -479,7 +479,7 @@ function failed(mine, e) {
 
 /** How many changes the server has accepted */
 let changes = 0;
-/** The number of the last request that brought the list, or a later one from when the server could not be reached. What was sent before it says nothing new about either */
+/** The number of the last request that brought the list or did not reach the server, or a new one from when the password was accepted. What a request for the list with a lower number brings is out of date */
 let read = 0;
 /** The last change, done when the server has answered it */
 let last = Promise.resolve();
@@ -501,11 +501,11 @@ function showAll() {
 
 /** Shows the list after a request that went well. When that was sent before the page went offline, the page stays so and asks again */
 function accepted(mine) {
-  reached(!offline || mine >= read);
+  reached(!offline || mine >= read, mine);
   showAll();
 }
 
-/** Shows the list the server answered with, after `until` when that is given, or what went wrong. A list asked for before an accepted change, before a list that is here already, or before the page went offline, is out of date, so nothing is done with it */
+/** Shows the list the server answered with, after `until` when that is given, or what went wrong. A list asked for before an accepted change, before a list that is here already, before a request that did not reach the server, or before the password was accepted, is out of date, so nothing is done with it */
 async function run(method, path = '/api/items', body, until) {
   const mine = ++sent;
   const known = changes;
@@ -597,15 +597,20 @@ async function move(method, path) {
 
 at('login').addEventListener('submit', async (e) => {
   e.preventDefault();
+  const mine = ++sent;
   try {
     await call('POST', '/api/login', { password: at('password').value });
   } catch (e) {
+    // A later try was accepted in the meantime
+    if (at('login').hidden) return;
     // Without a status it is not the server's own reason, and could quote what was sent
     at('problem').textContent = e.status ? e.message : 'Something went wrong.';
-    if (reached(!e.unreached)) showAll();
+    if (reached(!e.unreached, mine)) showAll();
     at('password').focus();
     return;
   }
+  // Who asked for the list before this can still be told to enter the password
+  read = ++sent;
   at('password').value = '';
   tell(sent, '');
   lock(false);

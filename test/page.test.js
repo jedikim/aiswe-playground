@@ -2271,7 +2271,8 @@ for (const [kind, answer] of Object.entries(UNREACHED)) {
 
     // The longest wait: the server is back right after the page has asked
     const before = net.asked.length;
-    while (net.asked.length === before) await pass(100);
+    for (let n = 0; n < 100 && net.asked.length === before; n++) await pass(100);
+    assert.equal(net.asked.length, before + 1);
     net.is(json(200, [MILK, TEA]));
     await pass(9900);
     assert.equal(page.byId.offline.textContent, '');
@@ -2366,6 +2367,36 @@ for (const [kind, lose] of Object.entries({
     net.is(json(200, [MILK, TEA]));
     await pass(10_000);
     assert.deepEqual([page.byId.offline.textContent, page.titles()], ['', ['Milk', 'Tea']]);
+  });
+}
+
+for (const [kind, answer, after] of [
+  ['the list', json(200, [MILK, TEA]), { hidden: false, notice: '', problem: '', stored: [MILK, TEA] }],
+  ['that the password is needed', refused, { hidden: true, notice: '', problem: 'Enter the password first.', stored: [MILK] }],
+]) {
+  test(`a request that fails does not take away the answer to a later one: ${kind}`, async (t) => {
+    const pass = stopped(t);
+    const byId = await startWith(t, {}, async () => json(200, [MILK])());
+    const net = network(t);
+    net.is(gone);
+    window.on.offline();
+    await settled();
+    // The page asks by itself, and then the browser hears of a network
+    const [older, later] = [Promise.withResolvers(), Promise.withResolvers()];
+    net.is(() => older.promise);
+    await pass(3000);
+    net.is(() => later.promise);
+    window.on.online();
+    await settled();
+    assert.equal(net.asked.length, 3);
+
+    older.reject(new TypeError('Failed to fetch'));
+    await settled();
+    assert.deepEqual([byId.offline.textContent, byId.list.hidden ?? false], [NOTICE, false]);
+    later.resolve(answer());
+    await settled();
+    assert.deepEqual([byId.list.hidden ?? false, byId.offline.textContent, byId.problem.textContent, kept()], [after.hidden, after.notice, after.problem, after.stored]);
+    assert.equal(byId.login.hidden, !after.hidden);
   });
 }
 
@@ -2632,6 +2663,43 @@ test('while offline a wrong password ends the notice and keeps its reason, and a
   answer = async (path) => (path === '/api/login' ? json(200, {}) : gone)();
   await enter();
   assert.deepEqual([byId.list.hidden, names(byId), byId.offline.textContent], [false, ['Milk'], NOTICE]);
+});
+
+test('after the password was accepted, an answer from before it neither asks for it again nor puts the page offline', async (t) => {
+  const pass = stopped(t);
+  let answer = refused;
+  const byId = await startWith(t, {}, async (...request) => answer(...request));
+  const enter = async () => {
+    byId.login.on.submit({ preventDefault() {} });
+    await settled();
+  };
+  const open = () => assert.deepEqual([byId.login.hidden, byId.add.hidden, byId.list.hidden, byId.offline.textContent, byId.problem.textContent], [true, false, false, '', '']);
+  answer = gone;
+  await enter();
+  // The page asks by itself, and the answer takes long. So does that to a first try with the password
+  const [old, list] = [Promise.withResolvers(), Promise.withResolvers()];
+  answer = () => old.promise;
+  await pass(3000);
+  answer = silent;
+  await enter();
+  await pass(1000);
+  answer = (path) => (path === '/api/login' ? json(200, {})() : list.promise);
+  await enter();
+  assert.deepEqual([byId.login.hidden, byId.list.hidden, byId.problem.textContent], [true, false, '']);
+
+  old.resolve(refused());
+  await settled();
+  assert.deepEqual([byId.login.hidden, byId.list.hidden, byId.problem.textContent], [true, false, '']);
+  list.resolve(json(200, [MILK])());
+  await settled();
+  open();
+  assert.deepEqual(names(byId), ['Milk']);
+
+  // Now the first try comes to its time limit
+  byId.add.title.focus();
+  await pass(5000);
+  open();
+  focused(byId.add.title);
 });
 
 test('the trash that cannot be reached closes, and the page is offline without a second message', async (t) => {
