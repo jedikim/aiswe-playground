@@ -241,8 +241,9 @@ export function changeAll(items, ids, { action, today, due = '', tag = '' }, { n
     if (next) added.push(next);
     const [before, after] = [item, result].map((i) => part(i, ACTIONS[action]));
     if (isDeepStrictEqual(before, after)) continue;
+    // `created` never changes, so it tells this item from another one that a file brings with the same id later.
     // Of the tags only the new one: the others are not what was changed here
-    changed.push({ id, ...(action === 'tag' ? { tag: after.tags.at(-1) } : { before, after }), ...(next ? { next } : {}) });
+    changed.push({ id, created: item.created, ...(action === 'tag' ? { tag: after.tags.at(-1) } : { before, after }), ...(next ? { next } : {}) });
   }
   if (action !== 'trash') return { items: [...items.map((i) => results.get(i.id) ?? i), ...added], skipped, record: { action, changed } };
   // Where they were: the whole list in its order, each id with whether it was in the trash already
@@ -293,10 +294,10 @@ export function undoAll(items, { action, changed, order }) {
   const back = new Map();
   const dropped = new Set();
   let kept = 0;
-  for (const { id, before, after, tag, next } of changed) {
+  for (const { id, created, before, after, tag, next } of changed) {
     const item = there.get(id);
     // An item in the trash is out of reach, but for undoing what put it there
-    const same = item && inTrash(item) === (action === 'trash') && (action === 'tag' ? item.tags?.includes(tag) : isDeepStrictEqual(part(item, fields), after));
+    const same = item && item.created === created && inTrash(item) === (action === 'trash') && (action === 'tag' ? item.tags?.includes(tag) : isDeepStrictEqual(part(item, fields), after));
     if (!same) {
       kept++;
       continue;

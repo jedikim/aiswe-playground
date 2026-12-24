@@ -701,6 +701,21 @@ test('an item that was deleted since stays in the trash as it is', () => {
   }
 });
 
+test('another item that came from a file with the id of one that is gone for good stays as it is', () => {
+  const later = '2026-04-05T09:00:00.000Z';
+  for (const [what] of EVERYTHING) {
+    const { items, record } = many(mixed, ['rent'], what);
+    assert.equal(record.changed.length, 1);
+    const { deleted, ...rent } = items.find((i) => i.id === 'rent');
+    const left = expire(deleted ? items : remove(items, 'rent', { now: NOW }), { now: later });
+    assert.equal(ids(left).includes('rent'), false);
+    // It has everything that was changed as the one that is gone had it
+    const since = bring(left, [{ ...rent, title: 'Rent of the garage', created: later }]);
+    assert.equal(since.at(-1).id, 'rent');
+    assert.deepEqual(undo(since, record), { items: since, undone: 0, kept: 1 }, JSON.stringify(what));
+  }
+});
+
 test('undoing leaves alone what was added since, and everything else about the items', () => {
   for (const [what] of EVERYTHING.slice(0, -1)) {
     const { items, record } = many(mixed, ['milk', 'gas'], { ...what, ...(what.tag ? { tag: 'work' } : {}) });
