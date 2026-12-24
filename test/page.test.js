@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { mock, test } from 'node:test';
 import { setTimeout as later, setImmediate as settled } from 'node:timers/promises';
-import { add, change, listed, remove } from '../src/list.js';
+import { add, change, changeAll, listed, remove, trash, undoAll } from '../src/list.js';
 
 /** How wide an element is. Only the tests about the width set it, for the others everything fits */
 let widthOf = () => 0;
+/** How high the bar with the number of selected items is */
+let barHeight = 0;
 /** What is between two elements in a line */
 let gap = 0;
 globalThis.getComputedStyle = () => ({ columnGap: `${gap}px` });
@@ -36,6 +38,10 @@ const element = () => ({
     before?.on.blur?.();
     document.activeElement = this;
   },
+  contains(other) {
+    return inside(this).includes(other);
+  },
+  scrollIntoView() {},
   append(...children) {
     this.children.push(...children);
   },
@@ -60,8 +66,22 @@ const select = () => {
   });
 };
 
+/** What is in the bar */
+const inBar = () => ({
+  count: element(),
+  all: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
+  actions: Object.assign(element(), { tagName: 'FIELDSET', disabled: true }),
+  finish: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
+  due: Object.assign(element(), { tagName: 'INPUT', type: 'date', value: '' }),
+  'set-due': Object.assign(element(), { tagName: 'BUTTON', type: 'submit' }),
+  'clear-due': Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
+  'to-trash': Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
+  tag: Object.assign(element(), { tagName: 'INPUT', type: 'text', value: '' }),
+  'add-tag': Object.assign(element(), { tagName: 'BUTTON', type: 'submit' }),
+});
+
 /** The elements of public/index.html that page.js looks for */
-const elements = () => ({
+const elements = (bar = inBar()) => ({
   login: Object.assign(element(), { hidden: true }),
   password: Object.assign(element(), { tagName: 'INPUT', type: 'password', value: '' }),
   add: Object.assign(element(), { title: Object.assign(element(), { tagName: 'INPUT', type: 'text', value: '' }) }),
@@ -71,7 +91,12 @@ const elements = () => ({
   tags: element(),
   left: element(),
   sorted: Object.assign(element(), { tagName: 'INPUT', type: 'checkbox', checked: false }),
+  select: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
+  result: Object.assign(element(), { textContent: '' }),
+  undo: Object.assign(element(), { tagName: 'BUTTON', type: 'button', hidden: true }),
   items: element(),
+  bar: Object.assign(element(), { hidden: true, children: Object.values(bar), getBoundingClientRect: () => ({ height: barHeight }) }),
+  ...bar,
   empty: element(),
   trash: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
   bin: Object.assign(element(), { hidden: true }),
@@ -2080,7 +2105,856 @@ test('while the password is asked for, / and n move nowhere and no shortcut show
   assert.equal(byId.problem.textContent, '');
 });
 
-test('the help panel is a dialog with a name that says what the four keys do', async () => {
+/** What a browser does for a press on something in a row, or Space on its checkbox: a checkbox switches first, everything around it hears of the click too, and a checkbox that is still on the page then reports the change */
+const tap = async (page, name, find = title) => {
+  const li = page.li(name);
+  const target = find(li);
+  const isBox = target.type === 'checkbox';
+  if (isBox) target.checked = !target.checked;
+  // From the inside out
+  const around = inside(li).filter((e) => inside(e).includes(target)).reverse();
+  for (const e of around) e.on.click?.({ target });
+  if (isBox && inside(page.byId.items).includes(target)) target.on.change?.();
+  await settled();
+};
+const selection = (page) => page.titles().filter((name) => box(page.li(name)).checked);
+const names = (page) => page.byId.items.children.map((li) => box(li).attributes['aria-label']);
+/** The rows as they are on the page: what they are made of, say and have ticked */
+const picture = (page) => page.byId.items.children.map((li) => inside(li).map((e) => [e.tagName, e.className, e.type, e.value, e.checked, e.textContent, { ...e.attributes }, [...e.classList.names]]));
+
+test('the button shows a checkbox to select each item, and pressed again the list as it was, with the open item and nothing selected', async (t) => {
+  const page = await withTags(t, item('Milk'), FULL, { ...item('Desk'), done: true });
+  const { select, bar, count, items } = page.byId;
+  page.open('Report');
+  page.form('Report').children[0].value = 'half a t';
+  const before = picture(page);
+  assert.deepEqual(names(page), ['Done Milk', 'Done Report', 'Done Desk']);
+  assert.equal(bar.hidden, true);
+
+  await click(select, true);
+  focused(select);
+  assert.equal(select.attributes['aria-pressed'], 'true');
+  assert.deepEqual(items.classList.names, ['selecting']);
+  assert.deepEqual(names(page), ['Select Milk', 'Select Report', 'Select Desk']);
+  assert.deepEqual(items.children.map((li) => li.children.length), [1, 1, 1]);
+  // The item that is done is not selected for that
+  assert.deepEqual(selection(page), []);
+  assert.deepEqual([Boolean(bar.hidden), count.textContent], [false, '0 selected']);
+  await tap(page, 'Milk');
+  await tap(page, 'Report');
+  assert.deepEqual(selection(page), ['Milk', 'Report']);
+
+  await click(select, true);
+  focused(select);
+  assert.equal(select.attributes['aria-pressed'], 'false');
+  assert.deepEqual(items.classList.names, []);
+  assert.equal(bar.hidden, true);
+  assert.deepEqual(picture(page), before);
+
+  await click(select);
+  assert.deepEqual([selection(page), count.textContent], [[], '0 selected']);
+  assert.deepEqual(page.asked, []);
+});
+
+test('while selecting a press anywhere in the row selects the item or lets go of it, once, and opens and changes nothing', async (t) => {
+  const page = await withTags(t, item('Milk'), FULL);
+  await click(page.byId.select);
+  const line = (li) => li.children[0].children[2];
+  for (const [name, find] of Object.entries({ box, title, line, text: (li) => line(li).children[0], head: (li) => li.children[0], row: (li) => li })) {
+    await tap(page, 'Report', find);
+    assert.deepEqual([selection(page), page.byId.count.textContent], [['Report'], '1 selected'], name);
+    focused(box(page.li('Report')), name);
+    await tap(page, 'Report', find);
+    assert.deepEqual([selection(page), page.byId.count.textContent], [[], '0 selected'], name);
+    assert.deepEqual(page.byId.items.children.map((li) => li.children.length), [1, 1], name);
+  }
+  assert.deepEqual(page.asked, []);
+});
+
+test('Select all selects only what search and tags leave, and what they take away is no longer selected, also when it comes back', async (t) => {
+  const page = await withTags(t, item('Milk'), item('Tea', ['shop']), item('Teapot', ['shop']), item('Team', ['work']));
+  const { select, all, count } = page.byId;
+  const shows = (...titles) => assert.deepEqual([selection(page), count.textContent], [titles, `${titles.length} selected`]);
+  await click(select);
+  page.type('tea');
+  page.press('shop');
+  await click(all);
+  focused(all);
+  shows('Tea', 'Teapot');
+  page.type('');
+  page.press('shop');
+  shows('Tea', 'Teapot');
+
+  await click(all);
+  shows('Milk', 'Tea', 'Teapot', 'Team');
+  page.type('tea');
+  shows('Tea', 'Teapot', 'Team');
+  page.type('');
+  shows('Tea', 'Teapot', 'Team');
+  page.press('work');
+  shows('Team');
+  page.press('work');
+  shows('Team');
+  assert.deepEqual(page.asked, []);
+});
+
+test('what is selected and the focus stay when the rows are made again, and a deleted item is no longer selected', async (t) => {
+  const page = await withTags(t, item('Milk', null, '9999-01-02'), item('Report', null, '9999-01-01'), item('Desk'));
+  await click(page.byId.select);
+  await tap(page, 'Milk', box);
+  await tap(page, 'Report', box);
+  const old = box(page.li('Report'));
+  page.sort(true);
+  assert.deepEqual(page.titles(), ['Report', 'Milk', 'Desk']);
+  assert.deepEqual(selection(page), ['Report', 'Milk']);
+  assert.equal(box(page.li('Report')) === old, false);
+  focused(box(page.li('Report')));
+
+  page.byId.add.title.value = 'Bread';
+  page.byId.add.on.submit({ preventDefault() {} });
+  await settled();
+  assert.deepEqual(page.titles(), ['Report', 'Milk', 'Desk', 'Bread']);
+  assert.deepEqual([selection(page), page.byId.count.textContent], [['Report', 'Milk'], '2 selected']);
+
+  // The answer to what was pressed before can come after the selecting began
+  const late = async (send, name) => {
+    await click(page.byId.select);
+    send();
+    page.byId.select.on.click();
+    page.byId.all.on.click();
+    const was = box(page.li(name));
+    was.focus();
+    await settled();
+    assert.equal(inside(page.byId.items).includes(was), false);
+  };
+  await late(() => pick(due(page.open('Desk')), '9999-01-03'), 'Report');
+  assert.deepEqual([selection(page), page.byId.count.textContent], [['Report', 'Milk', 'Desk', 'Bread'], '4 selected']);
+  focused(box(page.li('Report')));
+  await late(() => removal(page.open('Report')).on.click(), 'Report');
+  assert.deepEqual([selection(page), page.byId.count.textContent], [['Milk', 'Desk', 'Bread'], '3 selected']);
+  focused(box(page.li('Milk')));
+});
+
+test('the answer to a new item leaves the focus where the person is selecting, and else moves it to the box for the next one', async (t) => {
+  const page = await withTags(t, item('Milk'));
+  const { add, select } = page.byId;
+  const submit = (name) => {
+    add.title.value = name;
+    add.on.submit({ preventDefault() {} });
+  };
+  // The second one is refused
+  for (const [name, left] of [['Bread', ''], [' ', ' ']]) {
+    submit(name);
+    select.on.click();
+    box(page.li('Milk')).focus();
+    await settled();
+    assert.deepEqual(page.titles(), ['Milk', 'Bread']);
+    assert.equal(add.title.value, left);
+    focused(box(page.li('Milk')), name);
+    await click(select);
+  }
+  submit('Tea');
+  await settled();
+  focused(add.title);
+});
+
+test('the list that comes after the password leaves the focus where the person is selecting', async (t) => {
+  const { byId, answers, enter } = await answered(t, 'selecting', json(200, [MILK]));
+  const first = () => box(byId.items.children[0]);
+  const lose = async () => {
+    answers.push(refused);
+    byId.add.on.submit({ preventDefault() {} });
+    await settled();
+    focused(byId.password);
+  };
+  // The person gets there while the list is asked for
+  const listed = (act) => () => {
+    act();
+    return json(200, [MILK])();
+  };
+  await click(byId.select);
+  await lose();
+  await enter(json(200, {}), json(200, [MILK]));
+  focused(byId.add.title);
+  await lose();
+  await enter(json(200, {}), listed(() => first().focus()));
+  focused(first());
+
+  await click(byId.select);
+  byId.add.title.focus();
+  answers.push(refused);
+  byId.add.on.submit({ preventDefault() {} });
+  await settled();
+  await enter(json(200, {}), listed(() => byId.select.on.click()));
+  focused(byId.select);
+});
+
+test('a tag that is being typed is there after selecting, unless it was put on that same item in the meantime', async (t) => {
+  for (const [typedIn, left] of [['Bread', 'shop'], ['Milk', '']]) {
+    const page = await withTags(t, item('Milk'), item('Bread'));
+    const sent = page.put('Milk', 'shop');
+    page.open(typedIn);
+    page.form(typedIn).children[0].value = 'shop';
+    page.byId.select.on.click();
+    await sent;
+    await click(page.byId.select);
+    assert.equal(page.form(typedIn).children[0].value, left, typedIn);
+    assert.deepEqual(page.tags('Milk'), ['shop']);
+  }
+});
+
+test('Esc ends the selecting from anywhere and moves the focus to its button, but not while composing or while the help is open', async (t) => {
+  const page = await withTags(t, item('Milk'), item('Report', ['work']));
+  const { select, search, help } = page.byId;
+  page.open('Report');
+  for (const from of [() => box(page.li('Report')), () => box(page.li('Milk')), () => search, () => document.body]) {
+    await click(select);
+    await tap(page, 'Milk', box);
+    from().focus();
+    assert.equal(press('Escape', { isComposing: true }), 0);
+    press('?');
+    if (help.open) {
+      assert.equal(press('Escape'), 1);
+      assert.equal(help.open, false);
+    }
+    assert.deepEqual([select.attributes['aria-pressed'], selection(page)], ['true', ['Milk']]);
+    focused(from());
+
+    assert.equal(press('Escape'), 1);
+    assert.equal(select.attributes['aria-pressed'], 'false');
+    assert.deepEqual(names(page), ['Done Milk', 'Done Report']);
+    assert.equal(isOpen(page.li('Report')), true);
+    focused(select);
+  }
+  assert.deepEqual(page.asked, []);
+});
+
+test('the page has as much room under it as the bar is high, only while the bar is there, which it is not while the password is asked for', async (t) => {
+  t.after(() => (barHeight = 0));
+  barHeight = 61;
+  const { byId, answers, enter } = await answered(t, 'bar', json(200, [MILK]));
+  const { style } = document.documentElement;
+  const room = (value) => assert.deepEqual([style.paddingBottom, style.scrollPaddingBottom], [value, value]);
+  room('');
+  await click(byId.select);
+  room('61px');
+  barHeight = 110;
+  window.on.resize();
+  room('110px');
+
+  answers.push(refused);
+  byId.add.on.submit({ preventDefault() {} });
+  await settled();
+  assert.equal(byId.bar.hidden, true);
+  room('');
+  // What Esc would end is not on the page
+  assert.equal(press('Escape'), 0);
+  await enter(json(200, {}), json(200, [MILK]));
+  assert.equal(byId.bar.hidden, false);
+  room('110px');
+  await click(byId.select);
+  assert.equal(byId.bar.hidden, true);
+  room('');
+});
+
+let bulkPages = 0;
+/** A page of its own with these items, whose server keeps the rules of src/list.js for many items at once, and what the tests of that do and look at */
+async function withBulk(t, ...items) {
+  const page = await answered(t, `bulk${++bulkPages}`, json(200, items));
+  const { byId, asked } = page;
+  const undos = new Map();
+  /** Answers that come instead of those of the server, the next one first */
+  const instead = [];
+  let made = 0;
+  let tokens = 0;
+  asked.length = 0;
+  t.mock.method(globalThis, 'fetch', async (path, { method, body }) => {
+    const sent = body && JSON.parse(body);
+    asked.push({ method, path, body: sent });
+    if (instead.length) return instead.shift()();
+    const now = '2026-12-24T12:00:00.000Z';
+    try {
+      if (path === '/api/trash') return json(200, trash(items))();
+      if (path === '/api/bulk') {
+        const { ids, ...input } = sent;
+        const { skipped, record, ...after } = changeAll(items, ids, input, { newId: () => `next ${++made}`, now });
+        items = after.items;
+        const undo = record.changed.length ? `token ${++tokens}` : undefined;
+        if (undo) undos.set(undo, record);
+        return json(200, { items: listed(items), changed: ids.length - skipped, skipped, undo })();
+      }
+      if (path === '/api/bulk/undo') {
+        if (!undos.has(sent.undo)) return json(404, { error: 'That can no longer be undone.' })();
+        const { undone, kept, ...after } = undoAll(items, undos.get(sent.undo));
+        items = after.items;
+        undos.delete(sent.undo);
+        return json(200, { items: listed(items), undone, kept })();
+      }
+      const id = path.split('/')[3];
+      if (method === 'POST') items = add(items, sent, { id: sent.title, now });
+      if (method === 'PATCH') items = change(items, id, sent, { id: `after ${id}`, now });
+      if (method === 'DELETE') items = remove(items, id, { now });
+      return json(200, listed(items))();
+    } catch (e) {
+      return json(e.status, { error: e.message })();
+    }
+  });
+  const li = (name) => byId.items.children.find((li) => title(li).textContent === name);
+  const all = {
+    ...page,
+    instead,
+    li,
+    titles: () => byId.items.children.map((li) => title(li).textContent),
+    /** What somebody does on another page */
+    elsewhere: (rule) => (items = rule(items)),
+    /** Starts selecting and selects these */
+    async select(...names) {
+      await click(byId.select);
+      for (const name of names) await tap(all, name, box);
+    },
+    /** What was asked since the last look */
+    sent: () => asked.splice(0),
+    says: () => [byId.result.textContent, byId.problem.textContent],
+    selecting: () => byId.select.attributes['aria-pressed'] === 'true' && !byId.bar.hidden,
+    trashed: () => byId.deleted.children.map((li) => li.children[0].textContent),
+  };
+  return all;
+}
+
+test('what changes the selected items can be used only while something is selected', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Bread'));
+  const { actions, search } = page.byId;
+  assert.equal(actions.disabled, true);
+  await page.select();
+  assert.equal(actions.disabled, true);
+  await tap(page, 'Milk');
+  assert.equal(actions.disabled, false);
+  await tap(page, 'Bread');
+  await tap(page, 'Milk');
+  assert.equal(actions.disabled, false);
+  // What is no longer shown is no longer selected
+  search.value = 'milk';
+  search.on.input();
+  assert.equal(actions.disabled, true);
+});
+
+test('each button sends all selected items in one request, shows the list that comes back and says what was done to how many, with the button to undo it', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 11, 24, 12) });
+  const done = (li) => li.classList.names.includes('done');
+  for (const [button, body, says, field, value, look] of [
+    ['finish', { action: 'done', today: '2026-12-24' }, 'Finished 2.', null, null, done],
+    ['set-due', { action: 'due', due: '9999-12-31' }, 'Set the due date of 2.', 'due', '9999-12-31', (li) => summary(li)[0] === 'Dec 31, 9999'],
+    ['clear-due', { action: 'due', due: null }, 'Cleared the due date of 2.', null, null, (li) => summary(li)[0] === 'home'],
+    ['add-tag', { action: 'tag', tag: 'shop' }, 'Tagged 2.', 'tag', 'shop', (li) => summary(li).at(-1) === 'shop'],
+    ['to-trash', { action: 'trash' }, 'Moved 2 to trash.', null, null, (li) => !li],
+  ]) {
+    for (const safari of [false, true]) {
+      const page = await withBulk(t, item('Milk', ['home'], '9999-01-01'), item('Tea', ['home'], '9999-01-01'), item('Bread', ['home'], '9999-01-01'));
+      const { byId } = page;
+      await page.select('Milk', 'Bread');
+      assert.deepEqual([byId.undo.hidden, byId.result.textContent], [true, '']);
+      if (field) byId[field].value = value;
+      await click(byId[button], safari);
+      assert.deepEqual(page.sent(), [{ method: 'POST', path: '/api/bulk', body: { ids: ['Milk', 'Bread'], ...body } }], button);
+      assert.deepEqual(['Milk', 'Tea', 'Bread'].map((name) => look(page.li(name))), [true, false, true], button);
+      assert.deepEqual(page.says(), [says, '']);
+      assert.equal(page.selecting(), false);
+      assert.equal(names(page)[0].startsWith('Done '), true);
+      assert.deepEqual([byId.due.value, byId.tag.value], ['', '']);
+      assert.equal(byId.undo.hidden, false);
+      focused(byId.undo, button);
+      assert.equal(byId.left.textContent, { finish: '1 item left', 'to-trash': '1 item left' }[button] ?? '3 items left');
+      // Nothing is selected from before
+      await page.select();
+      assert.equal(byId.count.textContent, '0 selected');
+    }
+  }
+});
+
+test('items that search or a tag leaves out are not sent', async (t) => {
+  const page = await withBulk(t, item('Milk', ['shop']), item('Tea', ['shop']), item('Team', ['work']));
+  const { byId } = page;
+  const type = (value) => {
+    byId.search.value = value;
+    byId.search.on.input();
+  };
+  await page.select();
+  await click(byId.all);
+  type('tea');
+  byId.tags.children[0].on.click();
+  // Shown again, they are still not selected
+  byId.tags.children[0].on.click();
+  type('');
+  assert.deepEqual(page.titles(), ['Milk', 'Tea', 'Team']);
+  await click(byId.finish);
+  assert.deepEqual(page.sent().map(({ body }) => body.ids), [['Tea']]);
+});
+
+test('5,000 selected items are sent in one request', async (t) => {
+  const page = await withBulk(t, ...Array.from({ length: 5000 }, (_, n) => item(`Item ${n}`)));
+  await page.select();
+  await click(page.byId.all);
+  await click(page.byId['to-trash']);
+  const sent = page.sent();
+  assert.equal(sent.length, 1);
+  assert.equal(new Set(sent[0].body.ids).size, 5000);
+  assert.deepEqual(page.titles(), []);
+  assert.deepEqual(page.says(), ['Moved 5000 to trash.', '']);
+  await click(page.byId.undo);
+  assert.equal(page.titles().length, 5000);
+  assert.deepEqual(page.says(), ['Undone 5000.', '']);
+});
+
+test('items that somebody deleted in the meantime are counted as skipped, and without anything to undo there is no button', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Tea'), item('Bread'));
+  const { byId } = page;
+  const gone = (id) => page.elsewhere((items) => remove(items, id, { now: '2026-12-24T12:00:00.000Z' }));
+  await page.select('Milk', 'Tea', 'Bread');
+  gone('Tea');
+  await click(byId.finish);
+  assert.deepEqual(page.says(), ['Finished 2, skipped 1.', '']);
+  assert.deepEqual(page.titles(), ['Milk', 'Bread']);
+  assert.equal(byId.undo.hidden, false);
+
+  // The button of the change before goes too: only the last one can be undone
+  await page.select('Milk');
+  gone('Milk');
+  await click(byId['to-trash']);
+  assert.deepEqual(page.says(), ['Moved 0 to trash, skipped 1.', '']);
+  assert.equal(byId.undo.hidden, true);
+  focused(byId.select);
+});
+
+test('a refusal shows the reason of the server and leaves the list, what is selected and the button to undo as they were', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Report', TEN), item('Tea'));
+  const { byId } = page;
+  const scrolled = t.mock.method(byId.problem, 'scrollIntoView');
+  const refuse = async () => {
+    await page.select('Milk', 'Report');
+    byId.tag.value = 'shop';
+    const before = picture(page);
+    byId.tag.focus();
+    // Enter in the field: the browser presses the button
+    byId['add-tag'].on.click();
+    await settled();
+    assert.equal(byId.problem.textContent, '"Report": Keep it to 10 tags.');
+    assert.deepEqual(picture(page), before);
+    assert.deepEqual(selection(page), ['Milk', 'Report']);
+    assert.deepEqual([page.selecting(), byId.count.textContent, byId.actions.disabled, byId.tag.value], [true, '2 selected', false, 'shop']);
+    focused(byId.tag);
+  };
+  await refuse();
+  assert.equal(scrolled.mock.callCount(), 1);
+  assert.deepEqual([byId.undo.hidden, byId.result.textContent], [true, '']);
+
+  // It works without the one that was the reason
+  await tap(page, 'Report');
+  await click(byId['add-tag']);
+  assert.deepEqual(page.says(), ['Tagged 1.', '']);
+  await refuse();
+  assert.deepEqual([byId.undo.hidden, byId.result.textContent], [false, 'Tagged 1.']);
+  page.sent();
+  await click(byId.undo);
+  assert.deepEqual(page.sent().map(({ path }) => path), ['/api/bulk/undo']);
+  assert.equal(summary(page.li('Milk')), undefined);
+  // The undoing has nothing to do with what is selected now
+  assert.deepEqual([selection(page), page.selecting()], [['Milk', 'Report'], true]);
+});
+
+test('without a date the due dates are not taken away', async (t) => {
+  const page = await withBulk(t, item('Milk', null, '9999-01-01'));
+  await page.select('Milk');
+  await click(page.byId['set-due']);
+  assert.deepEqual(page.says(), ['', '"Milk": Pick a real date.']);
+  assert.deepEqual(summary(page.li('Milk')), ['Jan 1, 9999']);
+});
+
+test('the button undoes the last change once, and says how many were put back and how many stay', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Tea'), item('Bread'), item('Desk'));
+  const { byId } = page;
+  const before = picture(page);
+  await page.select('Milk', 'Tea');
+  await click(byId.finish);
+  page.sent();
+  await click(byId.undo, true);
+  assert.deepEqual(page.sent(), [{ method: 'POST', path: '/api/bulk/undo', body: { undo: 'token 1' } }]);
+  assert.deepEqual(picture(page), before);
+  assert.deepEqual(page.says(), ['Undone 2.', '']);
+  assert.equal(byId.left.textContent, '4 items left');
+  assert.equal(byId.undo.hidden, true);
+  focused(byId.select);
+
+  for (const [changed, says] of [[['Milk'], 'Undone 3, left 1 as it was.'], [['Milk', 'Tea'], 'Undone 2, left 2 as they were.']]) {
+    await page.select();
+    await click(byId.all);
+    await click(byId.finish);
+    for (const id of changed) page.elsewhere((items) => change(items, id, { done: false }, { id: '', now: '' }));
+    await click(byId.undo);
+    assert.deepEqual(page.says(), [says, '']);
+  }
+});
+
+test('after two changes only the second one is undone, and a page that is opened again has nothing to undo', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Tea'));
+  const { byId } = page;
+  const stored = t.mock.method(localStorage, 'setItem');
+  await page.select('Milk');
+  await click(byId.finish);
+  await page.select('Tea');
+  await click(byId['to-trash']);
+  page.sent();
+  await click(byId.undo);
+  assert.deepEqual(page.sent().map(({ body }) => body), [{ undo: 'token 2' }]);
+  assert.deepEqual(page.titles(), ['Milk', 'Tea']);
+  assert.deepEqual(page.li('Milk').classList.names, ['done']);
+  assert.equal(byId.undo.hidden, true);
+
+  await page.select('Tea');
+  await click(byId.finish);
+  assert.equal(stored.mock.callCount(), 0);
+  const again = await withBulk(t, item('Milk'));
+  assert.deepEqual([again.byId.undo.hidden, again.byId.result.textContent], [true, '']);
+});
+
+test('the button to undo stays, however long it takes and whatever is done to single items or selected', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const page = await withBulk(t, item('Milk'), item('Tea'), item('Bread'));
+  const { byId } = page;
+  const stays = () => assert.deepEqual([byId.undo.hidden, byId.result.textContent], [false, 'Finished 2.']);
+  await page.select('Milk', 'Tea');
+  await click(byId.finish);
+  t.mock.timers.tick(24 * 60 * 60 * 1000);
+  stays();
+  await pick(due(openRow(byId, 2)), '9999-01-01');
+  stays();
+  await click(removal(openRow(byId, 1)));
+  stays();
+  await page.select('Milk', 'Bread');
+  stays();
+  press('Escape');
+  stays();
+  await click(byId.undo);
+  assert.deepEqual(page.says(), ['Undone 1, left 1 as it was.', '']);
+  assert.deepEqual(page.titles(), ['Milk', 'Bread']);
+});
+
+test('what can no longer be undone says so and takes the button away, and after anything else that goes wrong it can be tried again', async (t) => {
+  const page = await withBulk(t, item('Milk'));
+  const { byId, instead } = page;
+  const offline = () => {
+    throw new TypeError('Failed to fetch');
+  };
+  // Each time the page brings the reason into the window: what it says then, and whether the button to select has the focus already
+  const seen = [];
+  byId.problem.scrollIntoView = () => seen.push([byId.problem.textContent, document.activeElement === byId.select]);
+  await page.select('Milk');
+  await click(byId.finish);
+  for (const [answer, reason] of [[offline, 'Failed to fetch'], [json(500, { error: 'Something went wrong.' }), 'Something went wrong.']]) {
+    instead.push(answer);
+    await click(byId.undo);
+    assert.deepEqual([byId.problem.textContent, byId.undo.hidden], [reason, false]);
+    assert.deepEqual(page.li('Milk').classList.names, ['done']);
+    focused(byId.undo);
+    assert.deepEqual(seen.splice(0), [[reason, false]]);
+  }
+  await click(byId.undo);
+  assert.deepEqual(page.says(), ['Undone 1.', '']);
+
+  await page.select('Milk');
+  await click(byId.finish);
+  assert.deepEqual(seen, []);
+  instead.push(json(404, { error: 'That can no longer be undone.' }));
+  await click(byId.undo);
+  assert.deepEqual([byId.problem.textContent, byId.undo.hidden], ['That can no longer be undone.', true]);
+  // Before the focus moved, that could scroll the reason out of the window again
+  assert.deepEqual(seen, [['That can no longer be undone.', true]]);
+  assert.deepEqual(page.li('Milk').classList.names, ['done']);
+  focused(byId.select);
+});
+
+test('an open trash follows when many items go there and come back, and is not asked for otherwise', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Tea'), item('Bread'));
+  const { byId } = page;
+  const paths = () => page.sent().map(({ path }) => path);
+  const both = async (button) => {
+    await page.select('Milk', 'Bread');
+    await click(byId[button]);
+    const there = page.trashed();
+    await click(byId.undo);
+    return there;
+  };
+  await both('to-trash');
+  assert.deepEqual(paths(), ['/api/bulk', '/api/bulk/undo']);
+
+  await click(byId.trash);
+  assert.equal(byId.none.hidden, false);
+  assert.deepEqual((await both('to-trash')).sort(), ['Bread', 'Milk']);
+  assert.deepEqual(page.trashed(), []);
+  assert.equal(byId.none.hidden, false);
+  assert.deepEqual(page.titles(), ['Milk', 'Tea', 'Bread']);
+  assert.deepEqual(paths(), ['/api/trash', '/api/bulk', '/api/trash', '/api/bulk/undo', '/api/trash']);
+
+  await both('finish');
+  assert.deepEqual(paths(), ['/api/bulk', '/api/bulk/undo']);
+});
+
+test('the keyboard is enough to select, change and undo', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Tea'));
+  const { byId } = page;
+  /** What a browser does for Enter or Space on the button with the focus */
+  const enter = async (key) => {
+    const button = document.activeElement;
+    assert.deepEqual([button.tagName, Boolean(button.hidden)], ['BUTTON', false]);
+    assert.equal(press(key), 0);
+    button.on.click();
+    await settled();
+  };
+  byId.select.focus();
+  await enter('Enter');
+  box(page.li('Tea')).focus();
+  assert.equal(press(' '), 0);
+  await tap(page, 'Tea', box);
+  assert.deepEqual(selection(page), ['Tea']);
+  byId.finish.focus();
+  await enter(' ');
+  assert.deepEqual(page.li('Tea').classList.names, ['done']);
+  focused(byId.undo);
+  await enter('Enter');
+  assert.deepEqual(page.li('Tea').classList.names, []);
+  assert.deepEqual(page.says(), ['Undone 1.', '']);
+  focused(byId.select);
+});
+
+test('the password is asked for when the server wants it to change many items or to undo that, and the bar is hidden', async (t) => {
+  const page = await withBulk(t, item('Milk'));
+  const { byId, instead, locked, enter } = page;
+  await page.select('Milk');
+  instead.push(refused);
+  await click(byId.finish);
+  locked(true);
+  assert.equal(byId.bar.hidden, true);
+  focused(byId.password);
+
+  instead.push(json(200, {}));
+  await enter();
+  locked(false);
+  assert.deepEqual([page.selecting(), selection(page)], [true, ['Milk']]);
+  await click(byId.finish);
+  assert.deepEqual(page.says(), ['Finished 1.', '']);
+
+  await page.select('Milk');
+  instead.push(refused);
+  await click(byId.undo);
+  locked(true);
+  assert.equal(byId.bar.hidden, true);
+  focused(byId.password);
+  instead.push(json(200, {}));
+  await enter();
+  await click(byId.undo);
+  assert.deepEqual(page.says(), ['Undone 1.', '']);
+});
+
+test('a change of many items waits for the one before it, and its answer does not take away what came after it', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Tea'));
+  const { byId, instead } = page;
+  const [slow, slower] = [Promise.withResolvers(), Promise.withResolvers()];
+  const paths = () => page.sent().map(({ path }) => path);
+  await page.select('Milk');
+  instead.push(() => slow.promise, () => slower.promise);
+  byId.add.title.value = 'Bread';
+  byId.add.on.submit({ preventDefault() {} });
+  await click(byId.finish);
+  assert.deepEqual(paths(), ['/api/items']);
+  slow.resolve(json(200, [item('Milk'), item('Tea'), item('Bread')])());
+  await settled();
+  assert.deepEqual(paths(), ['/api/bulk']);
+
+  // Refused by the server while the change is not answered yet
+  instead.push(json(500, { error: 'Something went wrong.' }));
+  await click(byId.trash);
+  assert.equal(byId.problem.textContent, 'Something went wrong.');
+  byId.add.title.value = 'Desk';
+  byId.add.on.submit({ preventDefault() {} });
+  await settled();
+  assert.deepEqual(paths(), ['/api/trash']);
+  instead.push(json(200, [{ ...item('Milk'), done: true }, item('Tea'), item('Bread'), item('Desk')]));
+  slower.resolve(json(200, { items: [{ ...item('Milk'), done: true }, item('Tea'), item('Bread')], changed: 1, skipped: 0, undo: 'x' })());
+  await settled();
+  assert.deepEqual(page.titles(), ['Milk', 'Tea', 'Bread', 'Desk']);
+  assert.equal(byId.result.textContent, 'Finished 1.');
+});
+
+test('a refusal of many items that comes late leaves the reason of what was refused after it', async (t) => {
+  const page = await withBulk(t, item('Milk'));
+  const { byId, instead } = page;
+  const slow = Promise.withResolvers();
+  await page.select('Milk');
+  instead.push(() => slow.promise, json(500, { error: 'Something went wrong.' }));
+  await click(byId.finish);
+  await click(byId.trash);
+  slow.resolve(json(400, { error: '"Milk": Pick a real date.' })());
+  await settled();
+  assert.equal(byId.problem.textContent, 'Something went wrong.');
+});
+
+test('a second press before the answer sends nothing more, so that what was done can still be undone', async (t) => {
+  const page = await withBulk(t, item('Milk'));
+  const { byId } = page;
+  const twice = async (button) => {
+    button.on.click();
+    button.on.click();
+    await settled();
+    return page.sent().length;
+  };
+  await page.select('Milk');
+  assert.equal(await twice(byId.finish), 1);
+  assert.deepEqual([byId.undo.hidden, byId.result.textContent], [false, 'Finished 1.']);
+  assert.equal(await twice(byId.undo), 1);
+  assert.deepEqual(page.says(), ['Undone 1.', '']);
+
+  // Also after a refusal the next press counts
+  await page.select('Milk');
+  await click(byId['add-tag']);
+  assert.equal(byId.problem.textContent, '"Milk": Write something first.');
+  await click(byId.finish);
+  assert.deepEqual(page.says(), ['Finished 1.', '']);
+});
+
+/** Whether each button that changes many items, and the one that undoes it, is off because the one before is not answered yet */
+const off = ({ byId }) => ['finish', 'set-due', 'clear-due', 'add-tag', 'to-trash', 'undo'].map((id) => byId[id].attributes['aria-disabled'] === 'true');
+const [NONE_OFF, ALL_OFF] = [false, true].map((on) => Array(6).fill(on));
+
+test('an answer that comes after the person began to select again leaves what is selected and typed now, and the focus', async (t) => {
+  for (const again of [() => press('Escape'), (page) => page.byId.select.on.click()]) {
+    const page = await withBulk(t, item('Milk'), item('Tea'));
+    const { byId } = page;
+    await page.select('Milk');
+    const answer = hold(t, 'ids');
+    await click(byId.finish);
+    again(page);
+    await page.select('Tea');
+    byId.tag.value = 'work';
+    byId.due.value = '9999-12-31';
+    byId.tag.focus();
+    await answer();
+    assert.deepEqual([page.selecting(), selection(page), byId.count.textContent], [true, ['Tea'], '1 selected']);
+    assert.deepEqual([byId.tag.value, byId.due.value], ['work', '9999-12-31']);
+    focused(byId.tag);
+    // The rest is as after any other answer
+    assert.deepEqual(page.li('Milk').classList.names, ['done']);
+    assert.deepEqual([page.says(), byId.undo.hidden], [['Finished 1.', ''], false]);
+
+    page.sent();
+    await click(byId['add-tag']);
+    assert.deepEqual(page.sent().map(({ body }) => body), [{ ids: ['Tea'], action: 'tag', tag: 'work' }]);
+    assert.deepEqual([page.selecting(), byId.tag.value, byId.due.value], [false, '', '']);
+    focused(byId.undo);
+    await click(byId.undo);
+    assert.deepEqual(page.sent().map(({ body }) => body), [{ undo: 'token 2' }]);
+  }
+
+  // Without selecting again, what was typed for the change goes with it
+  const page = await withBulk(t, item('Milk'));
+  await page.select('Milk');
+  page.byId.tag.value = 'shop';
+  const answer = hold(t, 'ids');
+  await click(page.byId['add-tag']);
+  press('Escape');
+  await answer();
+  assert.equal(page.byId.tag.value, '');
+});
+
+test('while a change of many items is not answered yet the button to undo the one before is off, and then it undoes the last one', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Tea'));
+  const { byId } = page;
+  await page.select('Milk');
+  await click(byId.finish);
+  assert.deepEqual(off(page), NONE_OFF);
+  await page.select('Tea');
+  page.sent();
+  const answer = hold(t, 'ids');
+  await click(byId.finish);
+  assert.deepEqual(off(page), ALL_OFF);
+  // It is not disabled, or the browser would take the focus from it
+  assert.equal(byId.finish.disabled, undefined);
+  focused(byId.finish);
+  await click(byId.undo);
+  assert.deepEqual(page.sent().map(({ path }) => path), ['/api/bulk']);
+  await answer();
+  assert.deepEqual([off(page), byId.undo.hidden], [NONE_OFF, false]);
+  focused(byId.undo);
+  await click(byId.undo);
+  assert.deepEqual(page.sent().map(({ body }) => body), [{ undo: 'token 2' }]);
+  assert.deepEqual(['Milk', 'Tea'].map((name) => page.li(name).classList.names), [['done'], []]);
+});
+
+test('while an undoing is not answered yet the buttons that change many items are off, whatever is selected, and then they work again, also after a refusal', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Tea'));
+  const { byId, instead } = page;
+  for (const refusal of [json(500, { error: 'Something went wrong.' }), null]) {
+    if (refusal) {
+      await page.select('Milk');
+      await click(byId.finish);
+      instead.push(refusal);
+    }
+    page.sent();
+    const answer = hold(t, 'undo');
+    await click(byId.undo);
+    assert.deepEqual(off(page), ALL_OFF);
+    focused(byId.undo);
+    await page.select('Tea');
+    // Selecting makes them usable, but not now
+    assert.deepEqual([byId.actions.disabled, off(page)], [false, ALL_OFF]);
+    await click(byId.finish);
+    assert.deepEqual(page.sent().map(({ path }) => path), ['/api/bulk/undo']);
+    await answer();
+    assert.deepEqual([off(page), byId.undo.hidden, byId.problem.textContent], [NONE_OFF, !refusal, refusal ? 'Something went wrong.' : '']);
+    assert.deepEqual([page.selecting(), selection(page), byId.actions.disabled], [true, ['Tea'], false]);
+    focused(byId.finish);
+    if (refusal) await click(byId.select);
+  }
+  await click(byId.finish);
+  assert.deepEqual(page.sent().map(({ body }) => body.ids), [['Tea']]);
+  assert.deepEqual(['Milk', 'Tea'].map((name) => page.li(name).classList.names), [[], ['done']]);
+  focused(byId.undo);
+});
+
+test('the answer moves the focus only from what goes away, not from where the person went in the meantime', async (t) => {
+  const page = await withBulk(t, item('Milk'), item('Tea'));
+  const { byId } = page;
+  for (const [name, from, to] of [
+    ['bar', () => byId.all, byId.undo],
+    ['row', () => box(page.li('Tea')), byId.undo],
+    ['nothing', () => document.body, byId.undo],
+    ['search', () => byId.search, byId.search],
+    ['new item', () => byId.add.title, byId.add.title],
+  ]) {
+    await page.select('Milk');
+    byId.finish.focus();
+    byId.finish.on.click();
+    if (name === 'nothing') document.activeElement = document.body;
+    else from().focus();
+    await settled();
+    assert.equal(page.selecting(), false);
+    focused(to, name);
+    byId.undo.on.click();
+    byId.search.focus();
+    await settled();
+    assert.equal(byId.undo.hidden, true);
+    focused(byId.search, name);
+  }
+
+  // The person has ended the selecting, and is somewhere in the list as it always is
+  await page.select('Milk');
+  byId.finish.on.click();
+  press('Escape');
+  title(page.li('Tea')).focus();
+  await settled();
+  assert.deepEqual([byId.undo.hidden, byId.result.textContent], [false, 'Finished 1.']);
+  focused(title(page.li('Tea')));
+});
+
+test('the help panel is a dialog with a name that says what the four keys do',async () => {
   const html = await readFile(new URL('../public/index.html', import.meta.url), 'utf8');
   const [, name, panel] = html.match(/<dialog id="help" aria-labelledby="([^"]+)">(.*?)<\/dialog>/s);
   assert.match(panel, new RegExp(`<h2 id="${name}">[^<]+</h2>`));

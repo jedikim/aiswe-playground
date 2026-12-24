@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { add, addAll, change, expire, listed, ListError, LONGEST, LONGEST_ID, LONGEST_TAG, MOST_AT_ONCE, MOST_TAGS, remove, restore, search, tagged, trash } from '../src/list.js';
+import { add, addAll, change, changeAll, expire, listed, ListError, LONGEST, LONGEST_ID, LONGEST_TAG, MOST_AT_ONCE, MOST_TAGS, remove, restore, search, tagged, trash, undoAll } from '../src/list.js';
 
 const made = (id) => ({ id, now: '2026-01-02T03:04:05.000Z' });
 const two = add(add([], { title: 'Milk' }, made('a')), { title: 'Bread' }, made('b'));
@@ -482,5 +482,256 @@ test('a file brings up to 5,000 items, also counting those that are skipped, and
   assert.throws(() => bring(after, [...file, file[0]]), { constructor: ListError, status: 400, message: 'Keep it to 5000 items at once.' });
   for (const wrong of [undefined, null, {}, { length: 1, 0: file[0] }, 'Eggs', 7]) {
     assert.throws(() => bring(two, wrong), { constructor: ListError, status: 400, message: 'Send a list of items.' }, String(wrong));
+  }
+});
+
+const TODAY = '2026-03-05';
+const NOW = '2026-03-05T09:00:00.000Z';
+const FINISH = { action: 'done', today: TODAY };
+/** Does one thing to all of these ids. The next ones of items that repeat get the ids next-1, next-2 and so on */
+const many = (items, ids, what) => {
+  let count = 0;
+  return changeAll(items, ids, what, { newId: () => `next-${++count}`, now: NOW });
+};
+/** Undoes it from a record that was JSON in between */
+const undo = (items, record) => undoAll(items, JSON.parse(JSON.stringify(record)));
+
+const { now: created } = made('');
+/** One of each kind, with one in the trash in the middle */
+const mixed = [
+  { id: 'milk', title: 'Milk', done: false, created },
+  { id: 'old', title: 'Old', done: false, created, due: '2026-03-01', repeat: 'daily', deleted: DELETED },
+  { id: 'bins', title: 'Bins', done: false, created, due: '2026-03-03', tags: ['home'], repeat: 'weekly' },
+  // The 28th that February made of the 31st
+  { id: 'rent', title: 'Rent', done: false, created, due: '2026-02-28', repeat: 'monthly', repeatDay: 31 },
+  // Finished once, which made the next one, and open again
+  { id: 'gas', title: 'Gas', done: false, created, due: '2026-02-10', repeat: 'monthly', repeatDay: 10, repeated: true },
+  { id: 'eggs', title: 'Eggs', done: true, created, due: '2026-03-01', tags: ['Shop', 'home'] },
+];
+const ALL = ['eggs', 'rent', 'milk', 'gas', 'bins'];
+/** Everything that can be done at once, and the same for one item */
+const EVERYTHING = [
+  [FINISH, (items, id, next) => change(items, id, { done: true, today: TODAY }, next)],
+  [{ action: 'due', due: '2026-04-30' }, (items, id) => change(items, id, { due: '2026-04-30' })],
+  [{ action: 'due', due: null }, (items, id) => change(items, id, { due: null })],
+  [{ action: 'tag', tag: ' HOME ' }, (items, id) => change(items, id, { tag: ' HOME ' })],
+  [{ action: 'trash' }, (items, id) => remove(items, id, { now: NOW })],
+];
+
+test('what is done to many items at once is the same as doing it to one after the other', () => {
+  const before = structuredClone(mixed);
+  for (const [what, one] of EVERYTHING) {
+    const { items, skipped } = many(mixed, ALL, what);
+    assert.deepEqual(items, ALL.reduce((all, id, n) => one(all, id, { id: `next-${n + 1}`, now: NOW }), mixed), JSON.stringify(what));
+    assert.notDeepEqual(items, mixed);
+    assert.equal(skipped, 0);
+    assert.deepEqual(mixed, before);
+  }
+});
+
+test('finishing many items that repeat adds one next for each, with an id of its own, but no second one', () => {
+  const { items } = many(mixed, ['milk', 'bins', 'rent', 'gas'], FINISH);
+  assert.deepEqual(items.slice(0, 6).map((i) => [i.id, i.done, i.repeated]), [['milk', true, undefined], ['old', false, undefined], ['bins', true, true], ['rent', true, true], ['gas', true, true], ['eggs', true, undefined]]);
+  assert.deepEqual(items.slice(6).map(({ title, due, done }) => [title, due, done]), [['Bins', '2026-03-10', false], ['Rent', '2026-03-31', false]]);
+  assert.equal(new Set(ids(items)).size, items.length);
+});
+
+test('without their due dates many items no longer repeat', () => {
+  const { items } = many(mixed, ALL, { action: 'due', due: null });
+  for (const item of listed(items)) for (const field of ['due', 'repeat', 'repeatDay']) assert.equal(field in item, false, `${field} of ${item.id}`);
+  assert.deepEqual(trash(items), trash(mixed));
+});
+
+test('when one of many items cannot take it none is changed, and the message says which one and why', () => {
+  const full = tag(mixed, 'rent', ...Array.from({ length: MOST_TAGS }, (_, n) => `Tag ${n}`));
+  const before = structuredClone(full);
+  assert.throws(() => many(full, ALL, { action: 'tag', tag: 'work' }), { constructor: ListError, status: 400, message: '"Rent": Keep it to 10 tags.' });
+  assert.deepEqual(full, before);
+  // One that has the tag already has room for it
+  assert.deepEqual(many(full, ['milk', 'rent'], { action: 'tag', tag: 'TAG 3' }).items, change(full, 'milk', { tag: 'TAG 3' }));
+  for (const [what, message] of [
+    [{ action: 'due', due: '2026-02-30' }, '"Milk": Pick a real date.'],
+    [{ action: 'due' }, '"Milk": Pick a real date.'],
+    [{ action: 'tag', tag: ' ' }, '"Milk": Write something first.'],
+    [{ action: 'tag' }, '"Milk": Write something first.'],
+    [{ action: 'done' }, '"Bins": Pick a real date.'],
+  ]) {
+    assert.throws(() => many(mixed, ['milk', 'bins'], what), { constructor: ListError, status: 400, message }, JSON.stringify(what));
+  }
+});
+
+test('nothing else can be done to many items at once', () => {
+  for (const action of [undefined, null, '', 'untag', 'title', 'constructor', 7, {}]) {
+    assert.throws(() => many(mixed, ALL, { action, title: 'x', untag: 'home' }), { constructor: ListError, status: 400, message: 'Pick done, due, tag or trash.' }, String(action));
+  }
+});
+
+test('ids that are not in the list are skipped and counted, and one that comes twice counts once', () => {
+  for (const [what, one] of EVERYTHING) {
+    const { items, skipped, record } = many(mixed, ['none', 'milk', 'old', 'bins', 'milk', 'none'], what);
+    const after = ['milk', 'bins'].reduce((all, id, n) => one(all, id, { id: `next-${n + 1}`, now: NOW }), mixed);
+    assert.deepEqual(items, after, JSON.stringify(what));
+    assert.equal(skipped, 2);
+    assert.deepEqual(undo(items, record).items, mixed);
+  }
+  const { items, skipped, record } = many(mixed, ['none', 'old'], FINISH);
+  assert.deepEqual([items, skipped, record.changed], [mixed, 2, []]);
+});
+
+test('undone right away the list is what it was', () => {
+  for (const [what] of EVERYTHING) {
+    for (const some of [ALL, ALL.toReversed(), ['gas', 'bins'], ['milk'], []]) {
+      const { items, record } = many(mixed, some, what);
+      const before = structuredClone(items);
+      const back = undo(items, record);
+      assert.deepEqual(back, { items: mixed, undone: record.changed.length, kept: 0 }, `${JSON.stringify(what)} for ${some}`);
+      assert.deepEqual(items, before);
+    }
+  }
+});
+
+test('the record has only the items that were changed', () => {
+  const changed = (what) => many(mixed, ALL, what).record.changed.map((c) => c.id);
+  assert.deepEqual(changed(FINISH), ['rent', 'milk', 'gas', 'bins']);
+  assert.deepEqual(changed({ action: 'due', due: '2026-03-03' }), ['eggs', 'rent', 'milk', 'gas']);
+  assert.deepEqual(changed({ action: 'due', due: null }), ['eggs', 'rent', 'gas', 'bins']);
+  assert.deepEqual(changed({ action: 'tag', tag: 'HOME' }), ['rent', 'milk', 'gas']);
+  assert.deepEqual(changed({ action: 'trash' }), ALL);
+});
+
+test('what was put into the trash goes back to its place, before what was added since', () => {
+  const { items, record } = many(mixed, ['gas', 'milk', 'rent'], { action: 'trash' });
+  const since = add(items, { title: 'Dates' }, made('dates'));
+  const { items: back, undone, kept } = undo(since, record);
+  assert.deepEqual(back, [...mixed, since.at(-1)]);
+  assert.deepEqual([undone, kept], [3, 0]);
+  assert.deepEqual(ids(trash(back)), ['old']);
+});
+
+test('an item goes back behind the nearest one before it that is still in the list, or first', () => {
+  const five = ['a', 'b', 'c', 'd', 'e'].reduce((all, id) => add(all, { title: id }, made(id)), []);
+  const { items, record } = many(five, ['c', 'd'], { action: 'trash' });
+  const back = (since) => ids(listed(undo(since, record).items));
+  const drop = (all, ...gone) => gone.reduce((left, id) => remove(left, id, { now: DELETED }), all);
+  assert.deepEqual(back(drop(items, 'b')), ['a', 'c', 'd', 'e']);
+  assert.deepEqual(back(drop(items, 'a', 'b')), ['c', 'd', 'e']);
+  assert.deepEqual(back(add(drop(items, 'a', 'b', 'e'), { title: 'f' }, made('f'))), ['c', 'd', 'f']);
+  // Also when they are gone from the trash too
+  assert.deepEqual(back(items.filter((i) => i.id !== 'b')), ['a', 'c', 'd', 'e']);
+  // One that was in the trash before, and came back at the end, was not in front of them
+  const again = many(drop(five, 'b'), ['c'], { action: 'trash' });
+  assert.deepEqual(ids(listed(undo(restore(again.items, 'b'), again.record).items)), ['a', 'c', 'd', 'e', 'b']);
+  const middle = [five[0], { ...five[1], deleted: DELETED }, ...five.slice(2)];
+  const more = many(middle, ['c'], { action: 'trash' });
+  assert.deepEqual(ids(listed(undo(restore(more.items, 'b'), more.record).items)), ['a', 'c', 'd', 'e', 'b']);
+});
+
+test('what was taken out of the trash or is gone from it since stays as it is', () => {
+  const { items, record } = many(mixed, ['milk', 'bins', 'rent'], { action: 'trash' });
+  const restored = restore(items, 'bins');
+  assert.deepEqual(undo(restored, record), { items: [mixed[0], mixed[1], ...mixed.slice(4), mixed[2], mixed[3]], undone: 2, kept: 1 });
+  // Deleted again by somebody else
+  const deleted = remove(restored, 'bins', { now: '2026-03-06T09:00:00.000Z' });
+  const { items: back, undone, kept } = undo(deleted, record);
+  assert.deepEqual([ids(listed(back)), undone, kept], [['milk', 'rent', 'gas', 'eggs'], 2, 1]);
+  assert.deepEqual(ids(trash(back)), ['bins', 'old']);
+  const late = expire(items, { now: '2026-04-05T09:00:00.000Z' });
+  assert.deepEqual(undo(late, record), { items: late, undone: 0, kept: 3 });
+});
+
+test('undoing the finish of an item that repeats takes its next one away, and finishing it again makes one', () => {
+  const { items, record } = many(mixed, ['bins', 'rent'], FINISH);
+  const back = undo(items, record).items;
+  assert.deepEqual(ids(back), ids(mixed));
+  assert.equal(back.some((i) => i.id !== 'gas' && i.repeated), false);
+  assert.deepEqual(many(back, ['bins', 'rent'], FINISH).items, items);
+});
+
+test('a next one that was changed or deleted since stays, and finishing the item again makes no second one', () => {
+  const { items, record } = many(mixed, ['bins', 'rent'], FINISH);
+  const [, , bins] = mixed;
+  for (const [since, there] of [
+    [change(items, 'next-1', { title: 'Bins and paper' }), 1],
+    [change(items, 'next-1', { due: '2026-03-11' }), 1],
+    [many(items, ['next-1'], FINISH).items, 2],
+    [remove(items, 'next-1', { now: NOW }), 0],
+    // For good
+    [items.filter((i) => i.id !== 'next-1'), 0],
+  ]) {
+    const { items: back, undone, kept } = undo(since, record);
+    assert.deepEqual([undone, kept], [2, 1]);
+    assert.deepEqual(back, since.filter((i) => i.id !== 'next-2').map((i) => (i.id === 'bins' ? { ...bins, repeated: true } : (mixed.find((m) => m.id === i.id) ?? i))));
+    assert.equal(listed(many(back, ['bins'], FINISH).items).filter((i) => i.id !== 'bins' && i.title.startsWith('Bins')).length, there);
+  }
+});
+
+test('what somebody changed again since stays as it is and is counted', () => {
+  const some = ['milk', 'bins', 'rent'];
+  for (const [what, id, ...inputs] of [
+    [FINISH, 'milk', { done: false }],
+    // With its next one, or nothing would come after it
+    [FINISH, 'bins', { done: false }],
+    [{ action: 'due', due: '2026-04-30' }, 'milk', { due: '2026-05-01' }],
+    [{ action: 'due', due: '2026-04-30' }, 'milk', { due: null }],
+    [{ action: 'due', due: '2026-04-30' }, 'milk', { repeat: 'daily' }],
+    [{ action: 'due', due: '2026-04-30' }, 'bins', { repeat: null }],
+    [{ action: 'due', due: null }, 'rent', { due: '2026-05-01' }],
+    [{ action: 'tag', tag: 'work' }, 'bins', { untag: 'work' }],
+    [{ action: 'tag', tag: 'work' }, 'bins', { untag: 'work' }, { tag: 'Work' }],
+  ]) {
+    const { items, record } = many(mixed, some, what);
+    const since = inputs.reduce((all, input) => change(all, id, input), items);
+    const { items: back, undone, kept } = undo(since, record);
+    const message = `${JSON.stringify(what)}, then ${JSON.stringify(inputs)}`;
+    assert.deepEqual(back.find((i) => i.id === id), since.find((i) => i.id === id), message);
+    assert.deepEqual([undone, kept], [record.changed.length - 1, 1], message);
+    // The others are what they were
+    assert.deepEqual(back.filter((i) => i.id !== id && !i.id.startsWith('next')), mixed.filter((i) => i.id !== id), message);
+    assert.deepEqual(back.filter((i) => i.id.startsWith('next')).map((i) => i.title), what === FINISH && id === 'bins' ? ['Bins'] : [], message);
+  }
+});
+
+test('an item that was deleted since stays in the trash as it is', () => {
+  for (const [what] of EVERYTHING.slice(0, -1)) {
+    const { items, record } = many(mixed, ['gas', 'rent'], what);
+    const since = remove(items, 'gas', { now: NOW });
+    const { items: back, undone, kept } = undo(since, record);
+    assert.deepEqual(back.at(-1), since.at(-1));
+    assert.deepEqual([listed(back), undone, kept], [listed(mixed).filter((i) => i.id !== 'gas'), 1, 1], JSON.stringify(what));
+  }
+});
+
+test('another item that came from a file with the id of one that is gone for good stays as it is', () => {
+  const later = '2026-04-05T09:00:00.000Z';
+  for (const [what] of EVERYTHING) {
+    const { items, record } = many(mixed, ['rent'], what);
+    assert.equal(record.changed.length, 1);
+    const { deleted, ...rent } = items.find((i) => i.id === 'rent');
+    const left = expire(deleted ? items : remove(items, 'rent', { now: NOW }), { now: later });
+    assert.equal(ids(left).includes('rent'), false);
+    // It has everything that was changed as the one that is gone had it
+    const since = bring(left, [{ ...rent, title: 'Rent of the garage', created: later }]);
+    assert.equal(since.at(-1).id, 'rent');
+    assert.deepEqual(undo(since, record), { items: since, undone: 0, kept: 1 }, JSON.stringify(what));
+  }
+});
+
+test('undoing leaves alone what was added since, and everything else about the items', () => {
+  for (const [what] of EVERYTHING.slice(0, -1)) {
+    const { items, record } = many(mixed, ['milk', 'gas'], { ...what, ...(what.tag ? { tag: 'work' } : {}) });
+    const edit = (all) => change(change(all, 'milk', { title: 'Oat milk' }), 'gas', { title: 'Gas and water', tag: 'money' });
+    const since = add(edit(items), { title: 'Dates' }, made('dates'));
+    assert.deepEqual(undo(since, record), { items: [...edit(mixed), since.at(-1)], undone: record.changed.length, kept: 0 }, JSON.stringify(what));
+  }
+});
+
+test('5,000 items can be changed at once and undone', () => {
+  const items = Array.from({ length: MOST_AT_ONCE }, (_, n) => ({ id: `i${n}`, title: `Item ${n}`, done: false, created, due: '2026-03-01', repeat: 'daily' }));
+  for (const [what, one] of EVERYTHING) {
+    const after = many(items, ids(items), what);
+    assert.equal(after.record.changed.length, 5000);
+    const [first] = one([items[0]], 'i0', { id: 'next-1', now: NOW });
+    assert.deepEqual(after.items[0], first);
+    assert.deepEqual(undo(after.items, after.record), { items, undone: 5000, kept: 0 }, JSON.stringify(what));
   }
 });

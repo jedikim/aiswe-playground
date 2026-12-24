@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import http from 'node:http';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -50,7 +51,60 @@ test('the checkbox that sorts has a label, is off, and comes right before the li
   assert.match(css, /#sort\b[^{}]*\{[^}]*(?<![\w-])color: var\(--quiet\)/);
 });
 
-test('the module that tells what is late is served', async () => {
+test('the button that starts selecting comes before the list and says that it is off, and the bar with the number is hidden at first and read out', async () => {
+  const html = await (await fetch(home)).text();
+  assert.match(html, /<div id="list">[^]*<button id="select" type="button" aria-pressed="false">Select<\/button>[^]*<ul id="items">/);
+  assert.match(html, /<ul id="items">[^]*<div id="bar" hidden>\s*<span id="count" role="status"><\/span>\s*<button id="all" type="button">Select all<\/button>[^]*<\/div>[^]*<\/div>\s*<dialog id="help"/);
+});
+
+test('the bar has a button for each change of the selected items, and fields with a label, all off at first', async () => {
+  const html = await (await fetch(home)).text();
+  const [, actions] = html.match(/<div id="bar" hidden>(?:(?!<\/div>)[^])*<fieldset id="actions" aria-label="[^"]+" disabled>([^]*)<\/fieldset>\s*<\/div>/);
+  const buttons = [...actions.matchAll(/<button id="([^"]+)" type="(\w+)">([^<]+)<\/button>/g)].map(([, ...all]) => all);
+  assert.deepEqual(buttons, [
+    ['finish', 'button', 'Finish'],
+    ['set-due', 'submit', 'Set due date'],
+    ['clear-due', 'button', 'Clear due date'],
+    ['to-trash', 'button', 'Move to trash'],
+    ['add-tag', 'submit', 'Add tag'],
+  ]);
+  // In a form, so that Enter in the field presses the button
+  assert.match(actions, /<form [^>]*>\s*<label for="due">[^<]+<\/label>\s*<input id="due" type="date" autocomplete="off" \/>\s*<button id="set-due"[^]*?<\/form>/);
+  assert.match(actions, /<form [^>]*>\s*<label for="tag">[^<]+<\/label>\s*<input id="tag" maxlength="30" autocomplete="off" \/>\s*<button id="add-tag"[^]*?<\/form>/);
+});
+
+test('the result of a change of many items is read out, next to the button that starts selecting, and the button to undo it is hidden at first', async () => {
+  assert.match(await (await fetch(home)).text(), /Select<\/button>\s*<span id="result" role="status"><\/span>\s*<button id="undo" type="button" hidden>Undo<\/button>[^]*<ul id="items">/);
+  // A display of its own would show it in spite of hidden
+  assert.doesNotMatch(await (await fetch(`${home}/style.css`)).text(), /#undo(?=[\s,{])[^{}]*\{[^}]*(?<![\w-])display:/);
+});
+
+test('what is in the bar is high enough for a finger, wraps instead of getting wider than the window, and is faint while it is off', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  assert.match(css, /\n#bar button,\n#bar input \{[^}]*(?<![\w-])min-height: 44px;/);
+  assert.match(css, /\n#actions \{\s*display: contents;\s*\}/);
+  const [, row] = css.match(/\n#actions \.row \{([^}]*)\}/);
+  for (const rule of ['flex-wrap: wrap', 'min-width: 0']) assert.ok(row.includes(` ${rule};`), rule);
+  assert.match(css, /\n#actions:disabled > \* \{\s*opacity: 0\.5;\s*\}/);
+  // While a change is not answered yet
+  assert.match(css, /\n#actions:enabled \[aria-disabled='true'\],\n#undo\[aria-disabled='true'\] \{\s*opacity: 0\.5;\s*\}/);
+});
+
+test('the reason for a refusal, which can have a long title in it, goes on to the next line instead of making the page wider', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  assert.match(css, /\n#problem \{[^}]*(?<![\w-])overflow-wrap: anywhere;/);
+});
+
+test('while selecting the rows are high enough for a finger, and the bar stays at the bottom of the window and wraps', async () => {
+  const css = await (await fetch(`${home}/style.css`)).text();
+  assert.match(css, /\n\.selecting li \{[^}]*(?<![\w-])min-height: 44px;/);
+  // A display without the :not would show it in spite of hidden
+  assert.doesNotMatch(css, /#bar(?=[\s,{])[^{}]*\{[^}]*(?<![\w-])display:/);
+  const [, bar] = css.match(/\n#bar:not\(\[hidden\]\) \{([^}]*)\}/);
+  for (const rule of ['position: fixed', 'right: 0', 'bottom: 0', 'left: 0', 'flex-wrap: wrap', 'background: var(--paper)']) assert.ok(bar.includes(` ${rule};`), rule);
+});
+
+test('the module that tells what is late is served',async () => {
   const res = await fetch(`${home}/due.js`);
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /text\/javascript/);
@@ -825,6 +879,213 @@ test('an imported item that is in the trash gets an id of its own, once, and bot
   assert.deepEqual(await list(), [milk]);
 });
 
+const UNDOABLE = { status: 404, body: { error: 'That can no longer be undone.' } };
+const ids = (items) => items.map((i) => i.id);
+
+/** Changes many items at once, and looks whether the list is then the one in the answer */
+async function bulk({ good }, body) {
+  const answer = await good('POST', '/api/bulk', body);
+  assert.deepEqual(answer.items, await good('GET', '/api/items'));
+  return answer;
+}
+
+test('many items are finished, given a due date and none, tagged and deleted at once', async (t) => {
+  const app = await fresh(t);
+  const { items: [milk, bread, eggs] } = await app.good('POST', '/api/import', [{ title: 'Milk' }, { title: 'Bread' }, { title: 'Eggs' }]);
+  const both = ids([eggs, milk]);
+  const changed = async (body, more) => {
+    const { undo, ...answer } = await bulk(app, { ids: both, ...body });
+    assert.deepEqual(answer, { items: [{ ...milk, ...more }, bread, { ...eggs, ...more }], changed: 2, skipped: 0 });
+    assert.match(undo, /^[\w-]{43}$/);
+  };
+  await changed({ action: 'done', today: '2026-01-31' }, { done: true });
+  await changed({ action: 'due', due: '2026-12-31' }, { done: true, due: '2026-12-31' });
+  await changed({ action: 'due', due: null }, { done: true });
+  await changed({ action: 'tag', tag: ' work ' }, { done: true, tags: ['work'] });
+
+  const { undo, ...answer } = await bulk(app, { ids: both, action: 'trash' });
+  assert.deepEqual(answer, { items: [bread], changed: 2, skipped: 0 });
+  assert.equal(typeof undo, 'string');
+  const trash = await app.good('GET', '/api/trash');
+  assert.deepEqual(trash.map(({ deleted, gone, ...item }) => item), [milk, eggs].map((i) => ({ ...i, done: true, tags: ['work'] })));
+});
+
+test('two items that repeat and are finished at once have one next one each', async (t) => {
+  const app = await fresh(t);
+  const { items } = await app.good('POST', '/api/import', [
+    { title: 'Rent', due: '2026-01-31', repeat: 'monthly' },
+    { title: 'Milk' },
+    { title: 'Plants', due: '2026-02-01', repeat: 'weekly' },
+  ]);
+  const { items: after, changed } = await bulk(app, { ids: ids(items), action: 'done', today: '2026-02-01' });
+  assert.equal(changed, 3);
+  assert.deepEqual(after.map((i) => [i.title, i.done, i.due]), [
+    ['Rent', true, '2026-01-31'],
+    ['Milk', true, undefined],
+    ['Plants', true, '2026-02-01'],
+    ['Rent', false, '2026-02-28'],
+    ['Plants', false, '2026-02-08'],
+  ]);
+  assert.equal(new Set(ids(after)).size, 5);
+});
+
+test('when one item cannot take it none is changed, and the answer has its title and the reason', async (t) => {
+  const { ask, good, list } = await fresh(t);
+  const { items } = await good('POST', '/api/import', [
+    { title: 'Milk' },
+    { title: 'Bread', tags: Array.from({ length: 10 }, (_, n) => `Tag ${n}`) },
+    { title: 'Rent', due: '2026-01-31', repeat: 'daily' },
+  ]);
+  for (const [body, error] of [
+    [{ action: 'tag', tag: 'work' }, '"Bread": Keep it to 10 tags.'],
+    [{ action: 'done' }, '"Rent": Pick a real date.'],
+    [{ action: 'due', due: '2026-02-30' }, '"Milk": Pick a real date.'],
+  ]) {
+    assert.deepEqual(await ask('POST', '/api/bulk', { ids: ids(items), ...body }), { status: 400, body: { error } });
+    assert.deepEqual(await list(), items);
+  }
+});
+
+test('an item that was deleted in the meantime is skipped and counted, and without a change there is nothing to undo', async (t) => {
+  const app = await fresh(t);
+  const { items: [milk, bread, eggs] } = await app.good('POST', '/api/import', [{ title: 'Milk' }, { title: 'Bread' }, { title: 'Eggs' }]);
+  await app.good('DELETE', `/api/items/${bread.id}`);
+  const all = ids([milk, bread, eggs]);
+  const tagged = [milk, eggs].map((i) => ({ ...i, tags: ['work'] }));
+  const { undo, ...answer } = await bulk(app, { ids: [...all, milk.id, 'none'], action: 'tag', tag: 'work' });
+  assert.deepEqual(answer, { items: tagged, changed: 2, skipped: 2 });
+  assert.equal(typeof undo, 'string');
+  assert.deepEqual(await bulk(app, { ids: all, action: 'tag', tag: 'work' }), { items: tagged, changed: 2, skipped: 1 });
+  assert.deepEqual(await bulk(app, { ids: [bread.id], action: 'trash' }), { items: tagged, changed: 0, skipped: 1 });
+});
+
+test('a change of many items that is not written as it has to be is refused, and nothing changes', async (t) => {
+  const { ask, good, list } = await fresh(t);
+  const items = await good('POST', '/api/items', { title: 'Milk' });
+  const [{ id }] = items;
+  for (const wrong of [undefined, null, id, { 0: id }, [id, 7], [null], [[id]]]) {
+    assert.deepEqual(await ask('POST', '/api/bulk', { ids: wrong, action: 'trash' }), { status: 400, body: { error: 'Send a list of ids.' } }, inspect(wrong));
+  }
+  for (const action of [undefined, null, '', 'delete', 'constructor', ['trash'], { trash: true }, 7]) {
+    assert.deepEqual(await ask('POST', '/api/bulk', { ids: [id], action }), { status: 400, body: { error: 'Pick done, due, tag or trash.' } }, inspect(action));
+  }
+  for (const body of ['', 'not json', '"trash"']) assert.deepEqual(await ask('POST', '/api/bulk', body), { status: 400, body: { error: 'Send JSON.' } });
+  assert.deepEqual(await ask('POST', '/api/bulk', JSON.stringify({ ids: [id], action: 'trash' }).padEnd(5 * MB + 1)), { status: 413, body: { error: 'That is too much.' } });
+  assert.deepEqual(await list(), items);
+});
+
+test('5,000 items with the longest ids can be changed at once, and that can be undone', async (t) => {
+  const app = await fresh(t);
+  const file = Array.from({ length: 5000 }, (_, n) => ({ id: `${n}-`.padEnd(200, 'x'), title: `Item ${n}` }));
+  const { items } = await app.good('POST', '/api/import', file);
+  for (const [body, left] of [[{ action: 'done', today: '2026-01-31' }, 5000], [{ action: 'trash' }, 0]]) {
+    const { items: after, changed, undo } = await bulk(app, { ids: ids(items), ...body });
+    assert.deepEqual([after.length, changed], [left, 5000]);
+    assert.deepEqual(await app.good('POST', '/api/bulk/undo', { undo }), { items, undone: 5000, kept: 0 });
+    assert.deepEqual(await app.list(), items);
+  }
+});
+
+test('undoing brings back what was finished, the due dates, what repeats, the tags, and what is in the trash to where it was', async (t) => {
+  const app = await fresh(t);
+  const items = await mixed(t, app);
+  const [rent, milk, plants, bread, home, next] = ids(items);
+  for (const [body, undone] of [
+    [{ ids: [plants, bread, next], action: 'done', today: '2026-02-01' }, 3],
+    [{ ids: ids(items), action: 'due', due: '2027-01-15' }, 6],
+    [{ ids: ids(items), action: 'due', due: null }, 4],
+    [{ ids: ids(items), action: 'tag', tag: 'home' }, 4],
+    [{ ids: [home, rent, plants, milk], action: 'trash' }, 4],
+  ]) {
+    const { items: after, undo } = await bulk(app, body);
+    assert.notDeepEqual(after, items);
+    assert.deepEqual(await app.good('POST', '/api/bulk/undo', { undo }), { items, undone, kept: 0 }, body.action);
+    assert.deepEqual(await app.list(), items);
+    assert.deepEqual(await app.good('GET', '/api/trash'), []);
+  }
+});
+
+test('undoing leaves alone what somebody changed or added since, and says how many stay', async (t) => {
+  const app = await fresh(t);
+  const { items: [milk, bread] } = await app.good('POST', '/api/import', [{ title: 'Milk' }, { title: 'Bread', due: '2026-01-31' }]);
+  const { undo } = await bulk(app, { ids: ids([milk, bread]), action: 'due', due: '2026-12-31' });
+  await app.good('PATCH', `/api/items/${milk.id}`, { due: '2026-06-30' });
+  await app.good('PATCH', `/api/items/${bread.id}`, { title: 'Rye bread' });
+  const eggs = (await app.good('POST', '/api/items', { title: 'Eggs' })).at(-1);
+  const items = [{ ...milk, due: '2026-06-30' }, { ...bread, title: 'Rye bread' }, eggs];
+  assert.deepEqual(await app.good('POST', '/api/bulk/undo', { undo }), { items, undone: 1, kept: 1 });
+  assert.deepEqual(await app.list(), items);
+});
+
+test('a change is undone only once, and not after a restart', async (t) => {
+  const app = await dated(t, 'Milk', 'Bread');
+  const { ask, good, restart, items } = app;
+  const change = () => bulk(app, { ids: ids(items), action: 'done' });
+  const refused = async (body) => {
+    const kept = await good('GET', '/api/items');
+    assert.deepEqual(await ask('POST', '/api/bulk/undo', body), UNDOABLE, inspect(body));
+    assert.deepEqual(await good('GET', '/api/items'), kept);
+  };
+  const { undo } = await change();
+  assert.deepEqual((await good('POST', '/api/bulk/undo', { undo })).items, items);
+  // Finished again, so that undoing it twice would show
+  const again = await change();
+  for (const body of [{ undo }, { undo: 'made-up' }, { undo: [again.undo] }, { undo: null }, {}]) await refused(body);
+  await restart();
+  await refused({ undo: again.undo });
+});
+
+test('the last 20 changes of many items can be undone and none before them', async (t) => {
+  const app = await fresh(t);
+  const [{ id }] = await app.good('POST', '/api/items', { title: 'Milk' });
+  const undos = [];
+  for (let n = 1; n <= 21; n++) undos.push((await bulk(app, { ids: [id], action: 'due', due: `2026-01-${String(n).padStart(2, '0')}` })).undo);
+  const items = await app.list();
+  assert.deepEqual(await app.ask('POST', '/api/bulk/undo', { undo: undos[0] }), UNDOABLE);
+  // Still there, but the date was changed since
+  assert.deepEqual(await app.good('POST', '/api/bulk/undo', { undo: undos[1] }), { items, undone: 0, kept: 1 });
+  assert.deepEqual(await app.good('POST', '/api/bulk/undo', { undo: undos[20] }), { items: [{ ...items[0], due: '2026-01-20' }], undone: 1, kept: 0 });
+});
+
+/** Sends these POST requests over one connection, all of them before the first answer. fetch does not do that */
+async function atOnce({ server }, ...requests) {
+  // Node.js mostly works on one request until it is done before it reads the next one from the same connection. When somebody listens to the data it reads all of them first
+  server.once('connection', (socket) => socket.on('data', () => {}));
+  const socket = net.connect(server.address().port, '127.0.0.1');
+  const texts = requests.map(([path, body], n) => {
+    const text = JSON.stringify(body);
+    const last = n === requests.length - 1;
+    return `POST ${path} HTTP/1.1\r\nhost: 127.0.0.1\r\n${last ? 'connection: close\r\n' : ''}content-length: ${Buffer.byteLength(text)}\r\n\r\n${text}`;
+  });
+  socket.write(texts.join(''));
+  const parts = [];
+  for await (const part of socket) parts.push(part);
+  const answers = Buffer.concat(parts).toString().split(/^(?=HTTP\/1\.1 )/m);
+  return answers.map((text) => ({ status: Number(text.split(' ')[1]), error: /"error":"([^"]*)"/.exec(text)?.[1] }));
+}
+
+const GOOD = { status: 200, error: undefined };
+const REFUSED = { status: 404, error: UNDOABLE.body.error };
+
+test('a change is undone only once also when the next requests are there before the answer', async (t) => {
+  const app = await fresh(t);
+  const [milk] = await app.good('POST', '/api/items', { title: 'Milk' });
+  const done = { ids: [milk.id], action: 'done' };
+  const { undo } = await bulk(app, done);
+  assert.deepEqual(await atOnce(app, ['/api/bulk/undo', { undo }], ['/api/bulk', done], ['/api/bulk/undo', { undo }]), [GOOD, GOOD, REFUSED]);
+  assert.deepEqual(await app.list(), [{ ...milk, done: true }]);
+});
+
+test('the change before the last 20 cannot be undone also when that is sent before the answer to the last one', async (t) => {
+  const app = await fresh(t);
+  const { items: [milk, bread] } = await app.good('POST', '/api/import', [{ title: 'Milk' }, { title: 'Bread' }]);
+  const { undo } = await bulk(app, { ids: [milk.id], action: 'done' });
+  const due = (n) => ({ ids: [bread.id], action: 'due', due: `2026-01-${n}` });
+  for (let n = 11; n < 30; n++) await bulk(app, due(n));
+  assert.deepEqual(await atOnce(app, ['/api/bulk', due(30)], ['/api/bulk/undo', { undo }]), [GOOD, REFUSED]);
+  assert.deepEqual(await app.list(), [{ ...milk, done: true }, { ...bread, due: '2026-01-30' }]);
+});
+
 const RIGHT = 'made-up horse';
 
 /** An app of its own that asks for a password */
@@ -921,7 +1182,33 @@ test('with a password nothing is exported or imported without the cookie', async
   assert.deepEqual(JSON.parse((await ask('GET', '/api/items', { cookie })).text).map((i) => i.title), ['Milk', 'Bread']);
 });
 
-test('only a file may be larger than 10,000 characters', async (t) => {
+test('with a password many items are neither changed at once nor is that undone without the cookie', async (t) => {
+  const { file, ask, enter } = await locked(t);
+  const cookie = await enter();
+  const good = async (method, path, body) => {
+    const { status, text } = await ask(method, path, { cookie, body });
+    assert.equal(status, 200);
+    return JSON.parse(text);
+  };
+  const items = await good('POST', '/api/items', { title: 'Milk' });
+  const { undo } = await good('POST', '/api/bulk', { ids: ids(items), action: 'done' });
+  const kept = await readFile(file);
+  const requests = [
+    ['POST', '/api/bulk', { ids: ids(items), action: 'trash' }],
+    ['POST', '/api/bulk/undo', { undo }],
+  ];
+  for (const headers of [{}, { cookie: `${cookie.split('=')[0]}=made-up` }]) {
+    for (const [method, path, body] of requests) {
+      const { status, text } = await ask(method, path, { ...headers, body });
+      assert.deepEqual({ status, body: JSON.parse(text) }, { status: 401, body: { error: 'Enter the password first.' } }, `${method} ${path}`);
+    }
+  }
+  assert.deepEqual(await readFile(file), kept);
+  assert.deepEqual(await good(...requests[1]), { items, undone: 1, kept: 0 });
+  assert.deepEqual((await good(...requests[0])).items, []);
+});
+
+test('only a file and a change of many items may be larger than 10,000 characters', async (t) => {
   const { ask, enter } = await locked(t);
   const cookie = await enter();
   const [{ id }] = JSON.parse((await ask('POST', '/api/items', { cookie, body: { title: 'Milk' } })).text);
@@ -935,6 +1222,11 @@ test('only a file may be larger than 10,000 characters', async (t) => {
     assert.equal((await ask(method, path, { cookie, body: large(body).slice(0, -1) })).status, 200, `${method} ${path}`);
   }
   assert.equal((await ask('POST', '/api/import', { cookie, body: large([{ title: 'Eggs' }]) })).status, 200);
+  const changed = await ask('POST', '/api/bulk', { cookie, body: large({ ids: [id], action: 'done' }) });
+  assert.equal(changed.status, 200);
+  const { undo } = JSON.parse(changed.text);
+  assert.equal((await ask('POST', '/api/bulk/undo', { cookie, body: large({ undo }) })).status, 413);
+  assert.equal((await ask('POST', '/api/bulk/undo', { cookie, body: large({ undo }).slice(0, -1) })).status, 200);
 });
 
 test('the cookie from the right password opens the list, also next to other cookies', async (t) => {
