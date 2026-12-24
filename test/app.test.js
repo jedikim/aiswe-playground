@@ -21,7 +21,7 @@ const call = async (method, path, body) => {
 
 before(async () => {
   folder = await mkdtemp(join(tmpdir(), 'playground-'));
-  file = join(folder, 'items.json');
+  file = join(folder, 'items.db');
   await start();
 });
 after(async () => {
@@ -139,7 +139,7 @@ const RIGHT = 'made-up horse';
 
 /** An app of its own that asks for a password */
 async function locked(t, password = RIGHT) {
-  const file = join(await mkdtemp(join(folder, 'locked-')), 'items.json');
+  const file = join(await mkdtemp(join(folder, 'locked-')), 'items.db');
   const server = createApp({ file, password }).listen(0);
   t.after(() => server.close());
   await once(server, 'listening');
@@ -160,7 +160,7 @@ async function locked(t, password = RIGHT) {
 test('with a password the list is neither shown nor changed without the cookie', async (t) => {
   const { file, ask, login, enter } = await locked(t);
   const [item] = JSON.parse((await ask('POST', '/api/items', { cookie: await enter(), body: { title: 'Milk' } })).text);
-  const kept = await readFile(file, 'utf8');
+  const kept = await readFile(file);
   const name = (await enter()).split('=')[0];
   for (const cookie of [undefined, `${name}=`, `${name}=made-up`, `${name}=${encodeURIComponent(RIGHT)}`, 'other=1']) {
     const headers = cookie === undefined ? {} : { cookie };
@@ -176,7 +176,7 @@ test('with a password the list is neither shown nor changed without the cookie',
       assert.deepEqual({ status, body: JSON.parse(text) }, { status: 401, body: { error: 'Enter the password first.' } }, `${method} ${path} with ${cookie}`);
     }
   }
-  assert.equal(await readFile(file, 'utf8'), kept);
+  assert.deepEqual(await readFile(file), kept);
   assert.equal((await login('nope')).cookie, null);
 });
 

@@ -25,20 +25,21 @@ async function started(t, password) {
   const { PASSWORD, ...env } = process.env;
   const port = await freePort();
   const child = spawn(process.execPath, [MAIN], {
-    env: { ...env, PORT: String(port), DATA_FILE: join(folder, 'items.json'), ...(password === undefined ? {} : { PASSWORD: password }) },
+    env: { ...env, PORT: String(port), DATA_FILE: join(folder, 'items.db'), ...(password === undefined ? {} : { PASSWORD: password }) },
   });
   t.after(async () => {
     if (child.exitCode === null && child.kill()) await once(child, 'exit');
     await rm(folder, { recursive: true });
   });
-  let printed = '';
-  child.stderr.on('data', (part) => (printed += part));
+  // Apart: some versions of Node.js warn on stderr that SQLite is experimental
+  const printed = { out: '', err: '' };
+  child.stderr.on('data', (part) => (printed.err += part));
   await new Promise((resolve, reject) => {
     child.stdout.on('data', (part) => {
-      printed += part;
-      if (printed.includes('\n')) resolve();
+      printed.out += part;
+      if (printed.out.includes('\n')) resolve();
     });
-    child.on('exit', () => reject(new Error(`It did not start: ${printed}`)));
+    child.on('exit', () => reject(new Error(`It did not start: ${printed.err}`)));
   });
   return { home: `http://localhost:${port}`, printed };
 }
@@ -52,9 +53,10 @@ test('without PASSWORD, or with an empty one, anybody can use the list', async (
 
 test('PASSWORD is what has to be entered, and it is not printed', async (t) => {
   const { home, printed } = await started(t, 'made-up horse');
-  assert.equal(printed, `${home}\n`);
   assert.equal((await fetch(`${home}/api/items`)).status, 401);
   const login = (password) => fetch(`${home}/api/login`, { method: 'POST', body: JSON.stringify({ password }) });
   assert.equal((await login('nope')).status, 401);
   assert.equal((await login('made-up horse')).status, 200);
+  assert.equal(printed.out, `${home}\n`);
+  assert.equal(printed.err.includes('made-up horse'), false);
 });
