@@ -519,7 +519,7 @@ function inLine(job) {
 function change(method, path, body, unanswered) {
   return inLine(async () => {
     try {
-      // One from before is still waiting, and this one would overtake it
+      // One that waits can be from before this one, which would overtake it
       if (offline && unsent().length) throw unreached(method);
       return await call(method, path, body);
     } catch (e) {
@@ -563,7 +563,7 @@ function hold(mine, key, one) {
 /** Makes a change that can wait: an item that is added, ticked, unticked or deleted. The server gets it at once, unless it cannot be reached or others wait already. Then the change is kept on the device. Answers whether it was made or is kept */
 async function make(one) {
   const before = unsent();
-  // Now and not when it is stored: until the server has not answered this one, a later one can be stored first
+  // Now and not when it is stored: while this one is on its way to the server, a later one can be stored
   const key = newKey(before);
   if (!offline && !before.length) {
     return run(...request(one), undefined, (mine) => {
