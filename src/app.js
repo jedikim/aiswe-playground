@@ -77,7 +77,8 @@ const token = (req) => new RegExp(`(?:^|; *)${COOKIE}=([^;]*)`).exec(req.headers
  * GET /api/items, POST /api/items, PATCH and DELETE /api/items/<id>. Each answers with the whole list, only GET with ?q= or ?tag= leaves out what does not match.
  * ?q= looks in the titles. ?tag= can be there more than once, and then an item needs all of these tags.
  * PATCH with { tag } puts one tag on the item, with { untag } takes one off.
- * PATCH with { repeat: 'daily', 'weekly' or 'monthly' } makes an item with a due date repeat, with { repeat: null } no longer.
+ * PATCH with { repeat: 'daily', 'weekdays', 'weekly', 'biweekly', 'monthly' or 'monthend' } makes an item with a due date repeat, with { repeat: null } no longer.
+ * 'weekdays' leaves out Saturday and Sunday, 'biweekly' is every 14 days from the due date, and 'monthend' is the last day of every month.
  * Finishing one that repeats takes { done: true, today: 'YYYY-MM-DD' }, the date where the person is, and adds the next one to the list.
  * DELETE puts the item into the trash for 30 days. GET /api/trash answers with what is there, POST /api/trash/<id>/restore puts one back and answers with the list.
  * GET /api/export?format=json or ?format=csv answers with the whole list as a file, without the trash.

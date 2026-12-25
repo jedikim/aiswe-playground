@@ -1324,13 +1324,30 @@ test('every item has a field that shows how it repeats, and picking sets it or t
   for (const [title, value] of [['Milk', ''], ['Report', 'weekly']]) {
     const field = repeat(page.open(title));
     assert.deepEqual([field.tagName, field.value, field.attributes['aria-label']], ['SELECT', value, `Repeat ${title}`]);
-    assert.deepEqual(field.children.map((o) => [o.value, o.textContent]), [['', 'No repeat'], ['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly']]);
+    assert.deepEqual(field.children.map((o) => [o.value, o.textContent]), [
+      ['', 'No repeat'],
+      ['daily', 'Daily'],
+      ['weekdays', 'Weekdays'],
+      ['weekly', 'Weekly'],
+      ['biweekly', 'Every 2 weeks'],
+      ['monthly', 'Monthly'],
+      ['monthend', 'Last day of month'],
+    ]);
   }
-  for (const value of ['daily', 'weekly', 'monthly', '']) {
+  for (const value of ['daily', 'weekdays', 'weekly', 'biweekly', 'monthly', 'monthend', '']) {
     page.asked.length = 0;
     await pick(repeat(page.open('Report')), value);
     assert.deepEqual(page.asked, [{ method: 'PATCH', path: '/api/items/Report', body: { repeat: value || null } }]);
     assert.equal(repeat(page.li('Report')).value, value);
+  }
+});
+
+test('an item with a newer repeat shows it in its field when open, and by name when closed', async (t) => {
+  const names = { weekdays: 'Weekdays', biweekly: 'Every 2 weeks', monthend: 'Last day of month' };
+  const page = await withTags(t, ...Object.keys(names).map((value) => ({ ...item(value, null, '9999-01-01'), repeat: value })));
+  for (const [value, name] of Object.entries(names)) {
+    assert.deepEqual(summary(page.li(value)), ['Jan 1, 9999', name]);
+    assert.equal(repeat(page.open(value)).value, value);
   }
 });
 
