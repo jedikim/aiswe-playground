@@ -19,7 +19,15 @@ let parts = [];
 /** The lines under the titles of closed items: the line, what always stays in it, all the tags, and the mark that counts the ones that do not fit */
 let lines = [];
 /** How an item can repeat, and what the page calls it */
-const REPEATS = { '': 'No repeat', daily: 'Daily', weekly: 'Weekly', monthly: 'Monthly' };
+const REPEATS = {
+  '': 'No repeat',
+  daily: 'Daily',
+  weekdays: 'Weekdays',
+  weekly: 'Weekly',
+  biweekly: 'Every 2 weeks',
+  monthly: 'Monthly',
+  monthend: 'Last day of month',
+};
 const device = matchMedia('(prefers-color-scheme: dark)');
 /** 'light' or 'dark', or null as long as the person has not chosen */
 let chosen = null;
