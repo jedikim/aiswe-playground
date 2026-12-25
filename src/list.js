@@ -6,7 +6,7 @@ export const MOST_TAGS = 10;
 export const LONGEST_ID = 200;
 /** How many items one file can bring */
 export const MOST_AT_ONCE = 5000;
-const REPEATS = ['daily', 'weekly', 'monthly'];
+const REPEATS = ['daily', 'weekdays', 'weekly', 'biweekly', 'monthly', 'monthend'];
 /** How long a deleted item stays in the trash: 30 days, in milliseconds */
 const KEPT = 30 * 24 * 60 * 60 * 1000;
 
@@ -32,9 +32,9 @@ function day(due) {
   return due;
 }
 
-/** One of the three ways to repeat, for an item that is due on this day */
+/** One of the six ways to repeat, for an item that is due on this day */
 function rhythm(repeat, due) {
-  if (!REPEATS.includes(repeat)) throw new ListError(400, 'Repeat it daily, weekly or monthly.');
+  if (!REPEATS.includes(repeat)) throw new ListError(400, 'Repeat it daily, weekdays, weekly, biweekly, monthly or monthend.');
   if (!due) throw new ListError(400, 'Set a due date first.');
   return repeat;
 }
@@ -51,8 +51,10 @@ function following({ due, repeat, repeatDay }, today) {
       // Day 0 of a month is the last day of the month before it
       date.setUTCMonth(date.getUTCMonth() + 2, 0);
       date.setUTCDate(Math.min(repeatDay, date.getUTCDate()));
-    } else date.setUTCDate(date.getUTCDate() + (repeat === 'weekly' ? 7 : 1));
-  } while (date <= end);
+    } else date.setUTCDate(date.getUTCDate() + ({ weekly: 7, biweekly: 14 }[repeat] ?? 1));
+    // The end of the month that the day after is in: this month, unless it was the last day already
+    if (repeat === 'monthend') date.setUTCMonth(date.getUTCMonth() + 1, 0);
+  } while (date <= end || (repeat === 'weekdays' && [0, 6].includes(date.getUTCDay())));
   // Refuses what comes after the year 9999, which would not be written as 'YYYY-MM-DD'
   return day(date.toISOString().slice(0, 10));
 }

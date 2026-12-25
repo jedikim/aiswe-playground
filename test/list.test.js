@@ -186,16 +186,16 @@ test('an item with a due date can repeat, and no longer', () => {
   assert.deepEqual(change(two, 'b', { due: '2026-01-31', repeat: 'monthly' }), monthly);
 });
 
-test('an item repeats only with a due date, and only in one of the three ways', () => {
+test('an item repeats only with a due date, and only in one of the six ways', () => {
   const dated = repeating('2026-01-31', 'monthly');
   const before = structuredClone(dated);
   const first = { constructor: ListError, status: 400, message: 'Set a due date first.' };
-  for (const repeat of ['daily', 'weekly', 'monthly']) {
+  for (const repeat of ['daily', 'weekdays', 'weekly', 'biweekly', 'monthly', 'monthend']) {
     assert.throws(() => change(two, 'a', { repeat }), first);
     assert.throws(() => change(dated, '0', { due: null, repeat }), first);
   }
   for (const repeat of ['yearly', 'Daily', '', 0, 7, false, true, ['daily'], {}]) {
-    assert.throws(() => change(dated, '0', { repeat }), { constructor: ListError, status: 400, message: 'Repeat it daily, weekly or monthly.' }, String(repeat));
+    assert.throws(() => change(dated, '0', { repeat }), { constructor: ListError, status: 400, message: 'Repeat it daily, weekdays, weekly, biweekly, monthly or monthend.' }, String(repeat));
   }
   assert.deepEqual(dated, before);
 });
@@ -277,6 +277,81 @@ test('another due date sets another day of the month, the same one does not', ()
   assert.equal(moved[1].repeatDay, 15);
   assert.equal(finish(moved, '2026-02-15').at(-1).due, '2026-03-15');
   assert.equal('repeatDay' in change(repeating('2026-01-31', 'daily'), '0', { due: '2026-02-15' })[0], false);
+});
+
+test('weekdays, biweekly and monthend have their own next due date, in every time zone of the server', (t) => {
+  const zone = process.env.TZ;
+  t.after(() => {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  });
+  for (const there of ['America/Los_Angeles', 'UTC', 'Pacific/Kiritimati']) {
+    process.env.TZ = there;
+    for (const [repeat, due, today, next] of [
+      // March 13 is a Friday
+      ['weekdays', '2026-03-12', '2026-03-12', '2026-03-13'],
+      ['weekdays', '2026-03-13', '2026-03-01', '2026-03-16'],
+      ['weekdays', '2026-03-13', '2026-03-13', '2026-03-16'],
+      ['weekdays', '2026-03-13', '2026-03-14', '2026-03-16'],
+      ['weekdays', '2026-03-13', '2026-03-15', '2026-03-16'],
+      ['weekdays', '2026-03-13', '2026-03-16', '2026-03-17'],
+      ['weekdays', '2026-03-14', '2026-03-14', '2026-03-16'],
+      ['weekdays', '2026-03-15', '2026-03-15', '2026-03-16'],
+      ['weekdays', '2026-03-14', '2026-03-20', '2026-03-23'],
+      ['weekdays', '2026-12-31', '2026-12-31', '2027-01-01'],
+      ['biweekly', '2026-03-10', '2026-03-10', '2026-03-24'],
+      ['biweekly', '2026-03-10', '2026-02-01', '2026-03-24'],
+      ['biweekly', '2026-03-10', '2026-03-17', '2026-03-24'],
+      ['biweekly', '2026-03-10', '2026-03-24', '2026-04-07'],
+      ['biweekly', '2026-03-10', '2026-03-31', '2026-04-07'],
+      ['biweekly', '2026-03-10', '2026-08-20', '2026-08-25'],
+      ['biweekly', '2026-12-29', '2026-12-29', '2027-01-12'],
+      ['monthend', '2026-01-15', '2026-01-20', '2026-01-31'],
+      ['monthend', '2026-01-15', '2026-01-01', '2026-01-31'],
+      ['monthend', '2026-01-15', '2026-01-31', '2026-02-28'],
+      ['monthend', '2026-01-30', '2026-01-30', '2026-01-31'],
+      ['monthend', '2026-01-31', '2026-01-01', '2026-02-28'],
+      ['monthend', '2026-01-31', '2026-05-10', '2026-05-31'],
+      ['monthend', '2026-01-31', '2026-05-31', '2026-06-30'],
+      ['monthend', '2028-02-28', '2028-02-28', '2028-02-29'],
+      ['monthend', '2026-12-31', '2026-12-31', '2027-01-31'],
+    ]) {
+      const items = repeating(due, repeat);
+      const { id, title, created } = items[0];
+      assert.deepEqual(items, [{ id, title, done: false, created, due, repeat }]);
+      assert.deepEqual(
+        finish(items, today),
+        [{ ...items[0], done: true, repeated: true }, { ...items[0], id: '1', created: `${today}T20:00:00.000Z`, due: next }],
+        `${repeat} from ${due}, finished on ${today} in ${there}`,
+      );
+    }
+  }
+});
+
+test('monthend goes from the last day of a month to the last day of the next', () => {
+  for (const dues of [
+    ['2026-01-31', '2026-02-28', '2026-03-31', '2026-04-30', '2026-05-31'],
+    ['2028-01-31', '2028-02-29', '2028-03-31', '2028-04-30'],
+    ['2026-02-28', '2026-03-31', '2026-04-30'],
+    ['2026-04-30', '2026-05-31', '2026-06-30'],
+  ]) {
+    let items = repeating(dues[0], 'monthend');
+    while (items.length < dues.length) items = finish(items, items.at(-1).due);
+    assert.deepEqual(items.map((i) => i.due), dues);
+  }
+});
+
+test('changed between monthly and monthend, an item follows the rule it has now', () => {
+  // Due on February 28 because of the 31st
+  const monthly = finish(repeating('2026-01-31', 'monthly'), '2026-01-31');
+  const monthend = change(monthly, '1', { repeat: 'monthend' });
+  const { repeatDay, ...rest } = monthly[1];
+  assert.equal(repeatDay, 31);
+  assert.deepEqual(monthend[1], { ...rest, repeat: 'monthend' });
+  assert.equal(finish(monthend, '2026-02-28').at(-1).due, '2026-03-31');
+  const back = change(monthend, '1', { repeat: 'monthly' });
+  assert.deepEqual(back[1], { ...rest, repeat: 'monthly', repeatDay: 28 });
+  assert.equal(finish(back, '2026-02-28').at(-1).due, '2026-03-28');
 });
 
 test('an item that repeats is not finished without the real date of today', () => {
@@ -445,7 +520,7 @@ test('with one wrong item nothing of the file is added, and the message says whi
     [{ title, due: '2026-02-30' }, 'Pick a real date.'],
     [{ title, due: '' }, 'Pick a real date.'],
     [{ title, repeat: 'daily' }, 'Set a due date first.'],
-    [{ title, due, repeat: 'yearly' }, 'Repeat it daily, weekly or monthly.'],
+    [{ title, due, repeat: 'yearly' }, 'Repeat it daily, weekdays, weekly, biweekly, monthly or monthend.'],
     [{ title, due, repeat: 'monthly', repeatDay: 0 }, repeatDay],
     [{ title, due, repeat: 'monthly', repeatDay: 32 }, repeatDay],
     [{ title, due, repeat: 'monthly', repeatDay: 1.5 }, repeatDay],
