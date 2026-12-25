@@ -131,8 +131,8 @@ test('the links that download the list and the field for a file, with its label,
   assert.match(after, /<label for="file">[^<]+<\/label>\s*<div class="row">\s*<input id="file" type="file" accept="\.json,\.csv" \/>\s*<\/div>\s*<p id="imported" role="status"><\/p>\s*$/);
 });
 
-test('the buttons that switch the text size and the theme are next to the heading, and the module of the theme is served', async () => {
-  assert.match(await (await fetch(home)).text(), /<header>\s*<h1>To-do<\/h1>\s*<div class="switches">\s*<button id="text" type="button"><\/button>\s*<button id="theme" type="button"><\/button>\s*<\/div>\s*<\/header>/);
+test('the buttons that switch the text size and the theme, and the one for the admin, hidden at first, are next to the heading, and the module of the theme is served', async () => {
+  assert.match(await (await fetch(home)).text(), /<header>\s*<h1>To-do<\/h1>\s*<div class="switches">\s*<button id="text" type="button"><\/button>\s*<button id="theme" type="button"><\/button>\s*<button id="admin" type="button" aria-expanded="false" aria-controls="login" hidden>Admin<\/button>\s*<\/div>\s*<\/header>/);
   const css = await (await fetch(`${home}/style.css`)).text();
   for (const name of ['header', '\\.switches']) assert.match(css, new RegExp(`\\n${name} \\{\\s*display: flex;\\s*flex-wrap: wrap;`));
   const res = await fetch(`${home}/theme.js`);

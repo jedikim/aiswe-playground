@@ -35,8 +35,15 @@ try {
 /** The largest file that the server takes: 5 MB, in bytes */
 const LARGEST_FILE = 5 * 1024 * 1024;
 
+/** Whether the person may delete and restore, as the server last said */
+let mayDelete = true;
+/** How many times the server was asked, and which of these answers said that */
+let calls = 0;
+let said = 0;
+
 /** What the server answers. A file is sent as it is, anything else as JSON. When the server refuses, the error has its reason and its status */
 async function call(method, path, body) {
+  const mine = ++calls;
   const file = body instanceof File;
   const type = file && /\.csv$/i.test(body.name) ? 'text/csv' : 'application/json';
   const res = await fetch(path, {
@@ -44,13 +51,26 @@ async function call(method, path, body) {
     ...(body ? { headers: { 'content-type': type }, body: file ? body : JSON.stringify(body) } : {}),
   });
   const got = await res.json();
+  // The answer to a password never says it. One from before the admin entered can come late, and is no longer true
+  if (path !== '/api/login' && mine > said) {
+    said = mine;
+    mayDelete = res.headers.get('x-may-delete') !== 'no';
+  }
   if (!res.ok) throw Object.assign(new Error(got.error), { status: res.status });
   return got;
 }
 
-/** Shows the password field instead of everything else, or the other way round */
-function lock(on) {
+/** Opens or closes the password field, and leaves the rest as it is */
+function ask(on) {
   at('login').hidden = !on;
+  at('admin').setAttribute('aria-expanded', String(on));
+}
+
+/** Shows the password field instead of everything else, or the other way round. The button for the admin is only there with the list, for who may not delete */
+function lock(on) {
+  ask(false);
+  at('login').hidden = !on;
+  at('admin').hidden = on || mayDelete;
   form.hidden = on;
   at('list').hidden = on;
   if (on) unfold(false);
@@ -208,9 +228,8 @@ function dueOf(item) {
   return field;
 }
 
-/** The fields and the button that change an item, which only the open one has */
-function fieldsOf(item) {
-  const due = dueOf(item);
+/** The button that puts an item into the trash */
+function removeOf(item) {
   const remove = document.createElement('button');
   remove.type = 'button';
   remove.textContent = 'Delete';
@@ -220,7 +239,14 @@ function fieldsOf(item) {
     move('DELETE', `/api/items/${item.id}`);
   });
   part(item, 'remove', remove);
-  return [due, repeatOf(item), remove, tagsOf(item)];
+  return remove;
+}
+
+/** The fields and the button that change an item, which only the open one has */
+function fieldsOf(item) {
+  const due = dueOf(item);
+  const remove = mayDelete ? [removeOf(item)] : [];
+  return [due, repeatOf(item), ...remove, tagsOf(item)];
 }
 
 function row(item) {
@@ -308,15 +334,26 @@ function trashed(item) {
   const li = document.createElement('li');
   const title = document.createElement('span');
   const gone = document.createElement('span');
-  const restore = document.createElement('button');
   title.textContent = item.title;
   gone.textContent = `Gone on ${today(new Date(item.gone))}`;
+  li.append(title, gone);
+  if (!mayDelete) return li;
+  const restore = document.createElement('button');
   restore.type = 'button';
   restore.textContent = 'Restore';
   restore.setAttribute('aria-label', `Restore ${item.title}`);
   restore.addEventListener('click', () => move('POST', `/api/trash/${item.id}/restore`));
-  li.append(title, gone, restore);
+  li.append(restore);
   return li;
+}
+
+/** What is in the open trash, as the server last answered */
+let binned = [];
+
+/** Shows these items in the trash */
+function showTrash(found) {
+  binned = found;
+  at('deleted').replaceChildren(...found.map(trashed));
 }
 
 /** The button that picks a tag to filter by, or lets go of it */
@@ -360,6 +397,21 @@ function show() {
   if (from) refocus(from, old);
   // What was being pressed is no longer there, so there is nothing to wait for
   release?.();
+}
+
+/** What `mayDelete` was when the buttons on the page were made for it */
+let offered = mayDelete;
+
+/** Brings or takes away Delete, Restore and the button for the admin when an answer has changed whether the person may delete */
+function offer() {
+  if (offered === mayDelete) return;
+  offered = mayDelete;
+  // The password field that the admin opened closes too, because its button goes
+  if (!at('list').hidden) lock(false);
+  show();
+  const lost = [...at('deleted').children].some((li) => li.children[2] === document.activeElement);
+  showTrash(binned);
+  if (lost) at('trash').focus();
 }
 
 /** How many requests were sent, and which of them gave the reason that is on the page, or 0 when there is none */
@@ -420,6 +472,10 @@ async function run(method, path = '/api/items', body, until) {
     if (outdated()) return true;
     failed(mine, e);
     return false;
+  } finally {
+    // A refusal makes new rows too when it says that the person may no longer delete
+    if (until && offered !== mayDelete) await until;
+    offer();
   }
 }
 
@@ -444,6 +500,7 @@ async function bring(file) {
     at('imported').textContent = '';
     failed(mine, e);
   }
+  offer();
   // Else picking the same file again would not be a change
   at('file').value = '';
 }
@@ -456,7 +513,7 @@ function unfold(on) {
   turn++;
   at('bin').hidden = !on;
   at('trash').setAttribute('aria-expanded', String(on));
-  at('deleted').replaceChildren();
+  showTrash([]);
   at('none').hidden = true;
 }
 
@@ -467,7 +524,7 @@ async function fill(asked = ++sent) {
   try {
     const found = await call('GET', '/api/trash');
     if (mine !== turn) return;
-    at('deleted').replaceChildren(...found.map(trashed));
+    showTrash(found);
     at('none').hidden = found.length > 0;
     // A reason that came in the meantime is about something else, and nobody has read it yet
     if (refused === before) tell(asked, '');
@@ -475,6 +532,8 @@ async function fill(asked = ++sent) {
     if (mine !== turn) return;
     unfold(false);
     failed(asked, e);
+  } finally {
+    offer();
   }
 }
 
@@ -488,17 +547,25 @@ async function move(method, path) {
 
 at('login').addEventListener('submit', async (e) => {
   e.preventDefault();
+  // Next to the list, an earlier request can still be answered after this one
+  const mine = ++sent;
   try {
     await call('POST', '/api/login', { password: at('password').value });
   } catch (e) {
     // Without a status it is not the server's own reason, and could quote what was sent
-    at('problem').textContent = e.status ? e.message : 'Something went wrong.';
+    tell(mine, e.status ? e.message : 'Something went wrong.');
     at('password').focus();
     return;
   }
   at('password').value = '';
   lock(false);
   if (await run('GET')) form.title.focus();
+});
+
+at('admin').addEventListener('click', () => {
+  ask(at('login').hidden);
+  at('password').value = '';
+  if (!at('login').hidden) at('password').focus();
 });
 
 /** Puts the chosen theme on the page, or leaves it to the device, and the text size. Each button says what a press switches to */
