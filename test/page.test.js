@@ -1348,7 +1348,7 @@ test('an item with a newer repeat shows it in its field when open, and by name w
   }
 });
 
-test('a refused repeat shows the reason of the server,and the field goes back to what is set', async (t) => {
+test('a refused repeat shows the reason of the server, and the field goes back to what is set', async (t) => {
   const page = await withTags(t, item('Milk'), { ...item('Report', null, '9999-01-01'), repeat: 'weekly' });
   await pick(repeat(page.open('Milk')), 'daily');
   assert.equal(page.byId.problem.textContent, 'Set a due date first.');
