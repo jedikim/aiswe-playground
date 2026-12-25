@@ -81,6 +81,7 @@ const elements = () => ({
   imported: Object.assign(element(), { textContent: '' }),
   theme: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
   text: element(),
+  admin: Object.assign(element(), { tagName: 'BUTTON', type: 'button', hidden: true }),
   help: Object.assign(element(), {
     open: false,
     showModal() {
@@ -138,7 +139,7 @@ let answer = [];
 let asked = [];
 mock.method(globalThis, 'fetch', async (path, { method, body }) => {
   asked.push({ method, path, body: body && JSON.parse(body) });
-  return { ok, json: async () => answer };
+  return { ok, headers: new Headers(), json: async () => answer };
 });
 await import('../public/page.js');
 
@@ -292,7 +293,7 @@ test('typing in the search field filters the list without asking the server', as
   const asked = [];
   t.mock.method(globalThis, 'fetch', async (url, { method }) => {
     asked.push(`${method} ${url}`);
-    return { ok: true, json: async () => answer };
+    return { ok: true, headers: new Headers(), json: async () => answer };
   });
   globalThis.document = page(byId);
   t.after(() => delete globalThis.document);
@@ -341,7 +342,9 @@ test('typing in the search field filters the list without asking the server', as
 
 const TYPED = 'made-up horse';
 const MILK = { id: 'a', title: 'Milk', done: false };
-const json = (status, body) => () => ({ ok: status < 400, status, json: async () => body });
+const json = (status, body, headers) => () => ({ ok: status < 400, status, headers: new Headers(headers), json: async () => body });
+/** What the server answers to somebody who may not delete */
+const barred = (status, body) => json(status, body, { 'x-may-delete': 'no' });
 const refused = json(401, { error: 'Enter the password first.' });
 
 /** A page of its own, whose server gives these answers one after the other */
@@ -349,7 +352,7 @@ async function answered(t,name, ...answers) {
   const byId = elements();
   const asked = [];
   t.mock.method(globalThis, 'fetch', async (path, { method, body }) => {
-    asked.push({ method, path, body: body && JSON.parse(body) });
+    asked.push({ method, path, body: body instanceof File ? body : body && JSON.parse(body) });
     return answers.shift()();
   });
   browser();
@@ -868,7 +871,7 @@ async function open(t, stored, dark) {
   const asked = [];
   t.mock.method(globalThis, 'fetch', async (url, { method }) => {
     asked.push(`${method} ${url}`);
-    return { ok: true, json: async () => [] };
+    return { ok: true, headers: new Headers(), json: async () => [] };
   });
   const device = browser(stored, dark);
   globalThis.document = page(byId, root);
@@ -2095,6 +2098,299 @@ test('while the password is asked for, / and n move nowhere and no shortcut show
   assert.equal(press('Escape'), 1);
   assert.equal(document.activeElement === byId.theme, true);
   assert.equal(byId.problem.textContent, '');
+});
+
+const FORBIDDEN = { error: 'Only the admin can delete and restore.' };
+/** The buttons with this text in a list */
+const buttonsIn = (list, text) => inside(list).filter((e) => e.tagName === 'BUTTON' && e.textContent === text);
+/** Whether an open item can be deleted, the trash restored, and the button for the admin pressed. The first item is opened for it */
+const offers = (byId) => {
+  openRow(byId);
+  return { remove: buttonsIn(byId.items, 'Delete').length > 0, restore: buttonsIn(byId.deleted, 'Restore').length > 0, admin: !byId.admin.hidden };
+};
+const ALL = { remove: true, restore: true, admin: false };
+const NONE = { remove: false, restore: false, admin: true };
+const asks = (byId) => [!byId.login.hidden, byId.admin.attributes['aria-expanded']];
+
+/** A page of its own with the trash open, both with one item, for somebody who may not delete */
+async function withoutAdmin(t, name) {
+  const page = await answered(t, name, barred(200, [MILK]));
+  page.answers.push(barred(200, [inTrash(BREAD)]));
+  await click(page.byId.trash);
+  return page;
+}
+
+test('who may not delete sees no Delete and no Restore, but what is in the trash, and a button for the admin', async (t) => {
+  const { byId, asked } = await withoutAdmin(t, 'barred');
+  assert.deepEqual(offers(byId), NONE);
+  assert.deepEqual(byId.deleted.children.map((li) => li.children[0].textContent), ['Bread']);
+  // What else an open item has is still there
+  assert.deepEqual(byId.items.children[0].children.map((e) => e.tagName), ['DIV', 'INPUT', 'SELECT', 'DIV']);
+  assert.equal(byId.login.hidden, true);
+  assert.deepEqual(asked.map(({ method, path }) => `${method} ${path}`), ['GET /api/items', 'GET /api/trash']);
+});
+
+test('who may delete sees Delete and Restore and no button for the admin, and nothing more is asked', async (t) => {
+  const { byId, asked, toggle } = await withTrash(t, 'allowed', MILK);
+  assert.equal(byId.admin.hidden, true);
+  assert.equal(asked.length, 1);
+  assert.deepEqual(await toggle(json(200, [inTrash(BREAD)])), ['GET /api/trash']);
+  assert.deepEqual(offers(byId), ALL);
+});
+
+test('the button for the admin opens the password field next to the list, and closes it again', async (t) => {
+  const { byId, asked, locked } = await withoutAdmin(t, 'ask');
+  asked.length = 0;
+  await click(byId.admin);
+  assert.deepEqual(asks(byId), [true, 'true']);
+  assert.deepEqual([byId.list.hidden, byId.add.hidden, byId.bin.hidden], [false, false, false]);
+  focused(byId.password);
+
+  byId.password.value = TYPED;
+  await click(byId.admin);
+  assert.deepEqual(asks(byId), [false, 'false']);
+  locked(false);
+  // What is no longer to be seen is not kept
+  assert.equal(byId.password.value, '');
+  assert.deepEqual(asked, []);
+});
+
+test('entering as the admin closes the password field and brings Delete and Restore, also in the trash that is open', async (t) => {
+  const { byId, asked, enter, locked } = await withoutAdmin(t, 'enter');
+  asked.length = 0;
+  await click(byId.admin);
+  await enter(json(200, {}), json(200, [MILK]));
+  assert.deepEqual(asked.map(({ method, path }) => `${method} ${path}`), ['POST /api/login', 'GET /api/items']);
+  locked(false);
+  assert.deepEqual(asks(byId), [false, 'false']);
+  assert.equal(byId.bin.hidden, false);
+  assert.deepEqual(offers(byId), ALL);
+});
+
+test('who enters the other password still may not delete, and can open the field again', async (t) => {
+  const { byId, enter } = await withoutAdmin(t, 'other');
+  await click(byId.admin);
+  await enter(json(200, {}), barred(200, [MILK]));
+  assert.deepEqual(asks(byId), [false, 'false']);
+  assert.deepEqual(offers(byId), NONE);
+  await click(byId.admin);
+  assert.deepEqual(asks(byId), [true, 'true']);
+});
+
+test('a wrong password for the admin shows the reason of the server and leaves the list, also when an earlier change is answered after it', async (t) => {
+  const { byId, answers, enter } = await withoutAdmin(t, 'wrong-admin');
+  const slow = Promise.withResolvers();
+  answers.push(() => slow.promise);
+  box(byId.items.children[0]).on.change();
+  await settled();
+  await click(byId.admin);
+  // Without the header, which says nothing here
+  await enter(json(401, { error: 'Wrong password.' }));
+  const shows = () => {
+    assert.equal(byId.problem.textContent, 'Wrong password.');
+    assert.deepEqual(asks(byId), [true, 'true']);
+    assert.deepEqual([byId.list.hidden, byId.add.hidden], [false, false]);
+    assert.deepEqual(offers(byId), NONE);
+  };
+  focused(byId.password);
+  shows();
+  slow.resolve(barred(200, [MILK])());
+  await settled();
+  shows();
+});
+
+for (const [kind, button] of Object.entries({
+  delete: (byId) => removal(openRow(byId)),
+  restore: (byId) => byId.deleted.children[0].children[2],
+})) {
+  test(`when the server no longer takes somebody for the admin, the reason is shown and Delete and Restore go: ${kind}`, async (t) => {
+    const { byId, asked, answers, toggle, listed, trashed } = await withTrash(t, `forbidden-${kind}`, MILK, BREAD);
+    await toggle(json(200, [inTrash({ ...MILK, id: 'c', title: 'Tea' })]));
+    asked.length = 0;
+    answers.push(barred(403, FORBIDDEN));
+    await click(button(byId));
+    assert.equal(asked.length, 1);
+    assert.equal(byId.problem.textContent, FORBIDDEN.error);
+    // The focus is not lost with the button
+    focused(kind === 'delete' ? repeat(byId.items.children[0]) : byId.trash);
+    assert.deepEqual(offers(byId), NONE);
+    assert.deepEqual([listed(), trashed()], [['Milk', 'Bread'], ['Tea']]);
+    assert.deepEqual([byId.list.hidden, byId.add.hidden, byId.login.hidden], [false, false, true]);
+  });
+}
+
+test('while the password is asked for instead of the list, there is no button for the admin', async (t) => {
+  const wants = barred(401, { error: 'Enter the password first.' });
+  const { byId, answers, enter, locked } = await answered(t, 'both-passwords', wants);
+  locked(true);
+  assert.equal(byId.admin.hidden, true);
+  await enter(json(200, {}), barred(200, [MILK]));
+  locked(false);
+  assert.equal(byId.admin.hidden, false);
+
+  // Also when the field was open for the admin
+  await click(byId.admin);
+  answers.push(wants);
+  byId.add.on.submit({ preventDefault() {} });
+  await settled();
+  locked(true);
+  assert.deepEqual([byId.admin.hidden, ...asks(byId)], [true, true, 'false']);
+  await enter(json(200, {}), json(200, [MILK]));
+  locked(false);
+  assert.deepEqual(offers(byId), { ...ALL, restore: false });
+});
+
+test('every answer about the list, the trash or an import tells whether the person may delete, and the field for the admin does not stay open without its button', async (t) => {
+  const { byId, answers } = await withoutAdmin(t, 'tells');
+  const openTrash = (answer) => {
+    if (!byId.bin.hidden) byId.trash.on.click();
+    answers.push(answer);
+    return click(byId.trash);
+  };
+  const send = {
+    trash: (answer) => openTrash(answer(200, [inTrash(BREAD)])),
+    'refused trash': (answer) => openTrash(answer(500, { error: 'Something went wrong.' })),
+    change: (answer) => {
+      answers.push(answer(200, [MILK]));
+      return pick(repeat(openRow(byId)), 'daily');
+    },
+    'refused change': (answer) => {
+      answers.push(answer(400, { error: 'Set a due date first.' }));
+      return pick(repeat(openRow(byId)), 'daily');
+    },
+  };
+  for (const [name, by] of Object.entries(send)) {
+    await click(byId.admin);
+    await by(json);
+    const { remove, admin } = offers(byId);
+    assert.deepEqual([remove, admin, ...asks(byId)], [true, false, false, 'false'], name);
+    await by(barred);
+    const after = offers(byId);
+    assert.deepEqual([after.remove, after.restore, after.admin], [false, false, true], name);
+  }
+
+  const files = await withFiles(t, 'tells-import', MILK);
+  await files.bring(new File(['[]'], 'a.json'), barred(200, { items: [MILK], added: 0, skipped: 1 }));
+  assert.deepEqual(offers(files.byId), NONE);
+  await files.bring(new File(['[]'], 'b.json'), json(400, { error: 'Send JSON.' }));
+  assert.deepEqual(offers(files.byId), { ...ALL, restore: false });
+});
+
+test('an answer from before the admin entered does not take Delete and Restore away again', async (t) => {
+  const { byId, answers, enter } = await withoutAdmin(t, 'late-barred');
+  const slow = Promise.withResolvers();
+  answers.push(() => slow.promise);
+  box(byId.items.children[0]).on.change();
+  await settled();
+  await click(byId.admin);
+  await enter(json(200, {}), json(200, [MILK]));
+  assert.deepEqual(offers(byId), ALL);
+  slow.resolve(barred(200, [MILK])());
+  await settled();
+  assert.deepEqual(offers(byId), ALL);
+});
+
+for (const [kind, send] of Object.entries({
+  change: (byId) => box(byId.items.children[0]).on.change(),
+  trash: (byId) => byId.trash.on.click(),
+  import: (byId) => {
+    byId.file.files = [new File(['[]'], 'a.json')];
+    byId.file.on.change();
+  },
+})) {
+  test(`a request from before the admin entered, refused after it, does not hide the list again, but one from after it does: ${kind}`, async (t) => {
+    const wants = barred(401, { error: 'Enter the password first.' });
+    // Sent before the password, or while the server looks at it
+    for (const during of [false, true]) {
+      const { byId, answers, enter, locked } = await answered(t, `late-refused-${kind}-${during}`, barred(200, [MILK]));
+      const [slow, login] = [Promise.withResolvers(), Promise.withResolvers()];
+      const late = () => {
+        answers.push(() => slow.promise);
+        send(byId);
+        return settled();
+      };
+      if (!during) await late();
+      await click(byId.admin);
+      await enter(() => login.promise);
+      if (during) await late();
+      answers.push(json(200, [MILK]));
+      login.resolve(json(200, {})());
+      await settled();
+      assert.equal(byId.problem.textContent, '');
+      byId.search.focus();
+
+      slow.resolve(wants());
+      await settled();
+      locked(false);
+      focused(byId.search);
+      assert.equal(byId.problem.textContent, 'Enter the password first.');
+      assert.deepEqual(offers(byId), { ...ALL, restore: false });
+      // The trash closes, as whenever it cannot be read
+      assert.equal(byId.bin.hidden, true);
+
+      answers.push(wants);
+      send(byId);
+      await settled();
+      locked(true);
+      focused(byId.password);
+    }
+  });
+}
+
+test('a change that waited for one from before the admin entered is sent after it, so its refusal hides the list', async (t) => {
+  const { byId, asked, answers, enter, locked } = await answered(t, 'waited', barred(200, [MILK]));
+  const wants = barred(401, { error: 'Enter the password first.' });
+  const slow = Promise.withResolvers();
+  answers.push(() => slow.promise);
+  box(byId.items.children[0]).on.change();
+  box(byId.items.children[0]).on.change();
+  await settled();
+  await click(byId.admin);
+  await enter(json(200, {}), json(200, [MILK]));
+  locked(false);
+  assert.deepEqual(asked.map(({ method }) => method), ['GET', 'PATCH', 'POST', 'GET']);
+  answers.push(wants);
+  slow.resolve(wants());
+  await settled();
+  assert.equal(asked.length, 5);
+  locked(true);
+});
+
+test('Delete and Restore come also when the list that the admin gets is out of date', async (t) => {
+  const { byId, answers, enter } = await withoutAdmin(t, 'outdated');
+  const [change, list] = [Promise.withResolvers(), Promise.withResolvers()];
+  answers.push(() => change.promise);
+  box(byId.items.children[0]).on.change();
+  await settled();
+  await click(byId.admin);
+  await enter(json(200, {}), () => list.promise);
+  change.resolve(barred(200, [{ ...MILK, done: true }])());
+  await settled();
+  assert.deepEqual(offers(byId), NONE);
+  list.resolve(json(200, [MILK])());
+  await settled();
+  assert.deepEqual(offers(byId), ALL);
+  assert.equal(box(byId.items.children[0]).checked, true);
+});
+
+test('a press that takes the focus from a typed date reaches its button, also when the date is refused and Delete has to go', async (t) => {
+  const { byId, answers } = await answered(t, 'press', json(200, [MILK, BREAD]));
+  const field = due(openRow(byId));
+  field.focus();
+  await typeDate(field, '5', '2026-12-05');
+  const other = title(byId.items.children[1]);
+  answers.push(barred(400, { error: 'Pick a real date.' }));
+  document.on.pointerdown({ target: other });
+  other.focus();
+  await settled();
+  assert.equal(title(byId.items.children[1]) === other, true);
+  assert.equal(byId.problem.textContent, 'Pick a real date.');
+
+  document.on.pointerup({ target: other });
+  other.on.click();
+  await later(5);
+  assert.equal(isOpen(byId.items.children[1]), true);
+  assert.deepEqual([buttonsIn(byId.items, 'Delete').length, byId.admin.hidden], [0, false]);
 });
 
 test('the help panel is a dialog with a name that says what the four keys do', async () => {
