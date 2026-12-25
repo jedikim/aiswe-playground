@@ -527,6 +527,22 @@ test('finishing an item that repeats adds one next one, also when it is finished
   assert.deepEqual((await call('GET', '/api/items')).body, body);
 });
 
+test('weekdays, biweekly and monthend are kept after a restart, and make one next one', async (t) => {
+  for (const [repeat, due, next] of [['weekdays', '2026-03-13', '2026-03-16'], ['biweekly', '2026-03-10', '2026-03-24'], ['monthend', '2026-02-28', '2026-03-31']]) {
+    await t.test(repeat, async (t) => {
+      const { item, path } = await repeats(t, due, repeat);
+      assert.deepEqual([item.repeat, item.due, 'repeatDay' in item], [repeat, due, false]);
+      server.close();
+      await start();
+      assert.deepEqual((await call('GET', '/api/items')).body, [item]);
+      for (const time of ['first', 'second']) {
+        const { body } = await call('PATCH', path, { done: true, today: due });
+        assert.deepEqual(body.map((i) => [i.repeat, i.due, i.done]), [[repeat, due, true], [repeat, next, false]], time);
+      }
+    });
+  }
+});
+
 test('an item finished many times at the same moment has one next one', async (t) => {
   const { path } = await repeats(t, '2026-01-31', 'daily');
   const answers = await Promise.all(Array.from({ length: 10 }, () => call('PATCH', path, { done: true, today: '2026-02-03' })));
@@ -656,6 +672,28 @@ test('an exported list is the same after it is imported into an empty one', asyn
     const { bytes } = await from.file(format);
     assert.deepEqual(await to.good('POST', '/api/import', bytes, headers), { items, added: 6, skipped: 0 });
     assert.deepEqual(await to.list(), items);
+  }
+});
+
+test('weekdays, biweekly and monthend come back from both files as they were, and go on from there', async (t) => {
+  const from = await fresh(t);
+  const wanted = [
+    ['weekdays', '2026-03-13', '2026-03-16'],
+    ['biweekly', '2026-03-10', '2026-03-24'],
+    ['monthend', '2026-02-28', '2026-03-31'],
+  ];
+  for (const [repeat, due] of wanted) {
+    const { id } = (await from.good('POST', '/api/items', { title: repeat })).at(-1);
+    await from.good('PATCH', `/api/items/${id}`, { due, repeat });
+  }
+  const items = await from.list();
+  assert.deepEqual(items.map((i) => [i.repeat, i.due, 'repeatDay' in i]), wanted.map(([repeat, due]) => [repeat, due, false]));
+  for (const [format, headers] of KINDS) {
+    const to = await fresh(t);
+    await to.good('POST', '/api/import', (await from.file(format)).bytes, headers);
+    assert.deepEqual(await to.list(), items);
+    for (const { id, due } of items) await to.good('PATCH', `/api/items/${id}`, { done: true, today: due });
+    assert.deepEqual((await to.list()).slice(3).map((i) => [i.repeat, i.due]), wanted.map(([repeat, , next]) => [repeat, next]));
   }
 });
 
