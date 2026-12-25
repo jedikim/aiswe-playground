@@ -82,7 +82,7 @@ const elements = () => ({
   theme: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
   text: element(),
   admin: Object.assign(element(), { tagName: 'BUTTON', type: 'button', hidden: true }),
-  help:Object.assign(element(), {
+  help: Object.assign(element(), {
     open: false,
     showModal() {
       if (this.open) throw new Error('already open');
@@ -345,14 +345,14 @@ const MILK = { id: 'a', title: 'Milk', done: false };
 const json = (status, body, headers) => () => ({ ok: status < 400, status, headers: new Headers(headers), json: async () => body });
 /** What the server answers to somebody who may not delete */
 const barred = (status, body) => json(status, body, { 'x-may-delete': 'no' });
-const refused =json(401, { error: 'Enter the password first.' });
+const refused = json(401, { error: 'Enter the password first.' });
 
 /** A page of its own, whose server gives these answers one after the other */
 async function answered(t,name, ...answers) {
   const byId = elements();
   const asked = [];
   t.mock.method(globalThis, 'fetch', async (path, { method, body }) => {
-    asked.push({ method, path, body: body && JSON.parse(body) });
+    asked.push({ method, path, body: body instanceof File ? body : body && JSON.parse(body) });
     return answers.shift()();
   });
   browser();
@@ -2271,6 +2271,72 @@ test('an answer from before the admin entered does not take Delete and Restore a
   slow.resolve(barred(200, [MILK])());
   await settled();
   assert.deepEqual(offers(byId), ALL);
+});
+
+for (const [kind, send] of Object.entries({
+  change: (byId) => box(byId.items.children[0]).on.change(),
+  trash: (byId) => byId.trash.on.click(),
+  import: (byId) => {
+    byId.file.files = [new File(['[]'], 'a.json')];
+    byId.file.on.change();
+  },
+})) {
+  test(`a request from before the admin entered, refused after it, does not hide the list again, but one from after it does: ${kind}`, async (t) => {
+    const wants = barred(401, { error: 'Enter the password first.' });
+    // Sent before the password, or while the server looks at it
+    for (const during of [false, true]) {
+      const { byId, answers, enter, locked } = await answered(t, `late-refused-${kind}-${during}`, barred(200, [MILK]));
+      const [slow, login] = [Promise.withResolvers(), Promise.withResolvers()];
+      const late = () => {
+        answers.push(() => slow.promise);
+        send(byId);
+        return settled();
+      };
+      if (!during) await late();
+      await click(byId.admin);
+      await enter(() => login.promise);
+      if (during) await late();
+      answers.push(json(200, [MILK]));
+      login.resolve(json(200, {})());
+      await settled();
+      assert.equal(byId.problem.textContent, '');
+      byId.search.focus();
+
+      slow.resolve(wants());
+      await settled();
+      locked(false);
+      focused(byId.search);
+      assert.equal(byId.problem.textContent, 'Enter the password first.');
+      assert.deepEqual(offers(byId), { ...ALL, restore: false });
+      // The trash closes, as whenever it cannot be read
+      assert.equal(byId.bin.hidden, true);
+
+      answers.push(wants);
+      send(byId);
+      await settled();
+      locked(true);
+      focused(byId.password);
+    }
+  });
+}
+
+test('a change that waited for one from before the admin entered is sent after it, so its refusal hides the list', async (t) => {
+  const { byId, asked, answers, enter, locked } = await answered(t, 'waited', barred(200, [MILK]));
+  const wants = barred(401, { error: 'Enter the password first.' });
+  const slow = Promise.withResolvers();
+  answers.push(() => slow.promise);
+  box(byId.items.children[0]).on.change();
+  box(byId.items.children[0]).on.change();
+  await settled();
+  await click(byId.admin);
+  await enter(json(200, {}), json(200, [MILK]));
+  locked(false);
+  assert.deepEqual(asked.map(({ method }) => method), ['GET', 'PATCH', 'POST', 'GET']);
+  answers.push(wants);
+  slow.resolve(wants());
+  await settled();
+  assert.equal(asked.length, 5);
+  locked(true);
 });
 
 test('Delete and Restore come also when the list that the admin gets is out of date', async (t) => {

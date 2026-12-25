@@ -40,8 +40,10 @@ let mayDelete = true;
 /** How many times the server was asked, and which of these answers said that */
 let calls = 0;
 let said = 0;
+/** How many times the server had been asked when it last took a password */
+let entered = 0;
 
-/** What the server answers. A file is sent as it is, anything else as JSON. When the server refuses, the error has its reason and its status */
+/** What the server answers. A file is sent as it is, anything else as JSON. When the server refuses, the error has its reason and its status, and whether a password was taken since it was asked */
 async function call(method, path, body) {
   const mine = ++calls;
   const file = body instanceof File;
@@ -56,7 +58,8 @@ async function call(method, path, body) {
     said = mine;
     mayDelete = res.headers.get('x-may-delete') !== 'no';
   }
-  if (!res.ok) throw Object.assign(new Error(got.error), { status: res.status });
+  if (!res.ok) throw Object.assign(new Error(got.error), { status: res.status, old: mine <= entered });
+  if (path === '/api/login') entered = calls;
   return got;
 }
 
@@ -425,10 +428,10 @@ function tell(mine, problem) {
   at('problem').textContent = problem;
 }
 
-/** Shows what went wrong with a request, and asks for the password when the server wants it */
+/** Shows what went wrong with a request, and asks for the password when the server wants it, unless the person has entered it since */
 function failed(mine, e) {
   tell(mine, e.message);
-  if (e.status === 401) {
+  if (e.status === 401 && !e.old) {
     lock(true);
     at('password').focus();
   }
