@@ -73,6 +73,11 @@ const elements = () => ({
   sorted: Object.assign(element(), { tagName: 'INPUT', type: 'checkbox', checked: false }),
   items: element(),
   empty: element(),
+  share: Object.assign(element(), { hidden: true }),
+  make: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
+  made: Object.assign(element(), { hidden: true }),
+  link: Object.assign(element(), { tagName: 'INPUT', type: 'text', value: '' }),
+  stop: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
   trash: Object.assign(element(), { tagName: 'BUTTON', type: 'button' }),
   bin: Object.assign(element(), { hidden: true }),
   deleted: element(),
@@ -95,6 +100,12 @@ const elements = () => ({
     },
   }),
 });
+
+const json = (status, body) => () => ({ ok: status < 400, status, json: async () => body });
+/** What /api/share answers when the app has no password. Only the share link tests answer something else */
+const unshared = json(404, { error: 'Nothing here.' });
+const HOME = { origin: 'http://localhost:3000', pathname: '/', search: '' };
+globalThis.location = HOME;
 
 const page = (byId, root = { style: {}, dataset: {} }, body = Object.assign(element(), { tagName: 'BODY' })) => ({
   ...element(),
@@ -119,7 +130,7 @@ const openRow = (byId, at = 0) => {
   return byId.items.children[at];
 };
 
-// page.js is loaded once, so the tests share one page. Only the search, password, theme and text size tests load their own
+// page.js is loaded once, so the tests share one page. Only the search, password, share link, theme and text size tests load their own
 const byId = elements();
 const form = byId.add;
 globalThis.document = page(byId);
@@ -137,6 +148,7 @@ let ok = true;
 let answer = [];
 let asked = [];
 mock.method(globalThis, 'fetch', async (path, { method, body }) => {
+  if (path === '/api/share') return unshared();
   asked.push({ method, path, body: body && JSON.parse(body) });
   return { ok, json: async () => answer };
 });
@@ -291,6 +303,7 @@ test('typing in the search field filters the list without asking the server', as
   let answer = [milk, bread];
   const asked = [];
   t.mock.method(globalThis, 'fetch', async (url, { method }) => {
+    if (url === '/api/share') return unshared();
     asked.push(`${method} ${url}`);
     return { ok: true, json: async () => answer };
   });
@@ -341,7 +354,6 @@ test('typing in the search field filters the list without asking the server', as
 
 const TYPED = 'made-up horse';
 const MILK = { id: 'a', title: 'Milk', done: false };
-const json = (status, body) => () => ({ ok: status < 400, status, json: async () => body });
 const refused = json(401, { error: 'Enter the password first.' });
 
 /** A page of its own, whose server gives these answers one after the other */
@@ -349,6 +361,7 @@ async function answered(t,name, ...answers) {
   const byId = elements();
   const asked = [];
   t.mock.method(globalThis, 'fetch', async (path, { method, body }) => {
+    if (path === '/api/share') return unshared();
     asked.push({ method, path, body: body && JSON.parse(body) });
     return answers.shift()();
   });
@@ -430,6 +443,293 @@ test('the password is not repeated on the page or in the console when the login 
   }
   for (const [id, { textContent = '' }] of Object.entries(byId)) assert.equal(textContent.includes(TYPED), false, id);
   assert.deepEqual(logs.flatMap((l) => l.mock.calls), []);
+});
+
+/** A page of its own at this address, whose server gives the answer that `server` has for the path. The answers can be changed later */
+async function visited(t, name, { search = '', items = json(200, [MILK]), share = json(200, { share: null }) } = {}) {
+  const byId = elements();
+  const asked = [];
+  const server = { '/api/items': items, '/api/share': share, '/api/login': json(200, {}) };
+  t.mock.method(globalThis, 'fetch', async (url, { method }) => {
+    asked.push(`${method} ${url}`);
+    return server[url.split('?')[0]]();
+  });
+  browser();
+  globalThis.document = page(byId);
+  globalThis.location = { ...HOME, pathname: '/list', search };
+  t.after(() => {
+    delete globalThis.document;
+    globalThis.location = HOME;
+  });
+  await import(`../public/page.js?${name}`);
+  await settled();
+  /** Whether the button that makes a link is seen, and the link if that is seen, which the button that ends it is next to */
+  const sees = () => [!byId.share.hidden, !byId.share.hidden && !byId.made.hidden ? byId.link.value : null];
+  return { byId, asked, server, sees };
+}
+
+test('the button makes a share link of the address of the page, and a new one takes its place', async (t) => {
+  const { byId, asked, server, sees } = await visited(t, 'share-make');
+  assert.deepEqual(sees(), [true, null]);
+  assert.deepEqual(asked, ['GET /api/items', 'GET /api/share']);
+
+  for (const [token, link] of [['one', 'http://localhost:3000/list?share=one'], ['t&w o', 'http://localhost:3000/list?share=t%26w%20o']]) {
+    server['/api/share'] = json(200, { share: token });
+    byId.make.on.click();
+    await settled();
+    assert.deepEqual(sees(), [true, link]);
+  }
+  assert.deepEqual(asked.slice(2), ['POST /api/share', 'POST /api/share']);
+});
+
+test('the other button ends the share link, and a new one can be made after it', async (t) => {
+  const { byId, asked, server, sees } = await visited(t, 'share-stop', { share: json(200, { share: 'one' }) });
+  assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=one']);
+  const focused = t.mock.method(byId.make, 'focus');
+  document.activeElement = byId.stop;
+
+  server['/api/share'] = json(200, { share: null });
+  byId.stop.on.click();
+  await settled();
+  assert.deepEqual(asked.slice(2), ['DELETE /api/share']);
+  assert.deepEqual(sees(), [true, null]);
+  assert.equal(byId.link.value, '');
+  // The button that had the focus is gone
+  assert.equal(focused.mock.callCount(), 1);
+
+  server['/api/share'] = json(200, { share: 'two' });
+  byId.make.on.click();
+  await settled();
+  assert.deepEqual(asked.slice(3), ['POST /api/share']);
+  assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=two']);
+});
+
+test('a link that was ended does not come back when the server answered an earlier question about it late', async (t) => {
+  const { byId, asked, server, sees } = await visited(t, 'share-late', { items: refused });
+  let share = 'one';
+  const waiting = [];
+  // Reads or ends the link right away, and answers only when the test says so
+  server['/api/share'] = () => {
+    if (asked.at(-1) === 'DELETE /api/share') share = null;
+    const answer = json(200, { share })();
+    return new Promise((resolve) => waiting.push(() => resolve(answer)));
+  };
+  server['/api/items'] = json(200, [MILK]);
+  // Enter pressed twice
+  for (let n = 0; n < 2; n++) byId.login.on.submit({ preventDefault() {} });
+  await settled();
+  waiting.shift()();
+  await settled();
+  assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=one']);
+
+  byId.stop.on.click();
+  await settled();
+  while (waiting.length) {
+    // The newest first
+    waiting.pop()();
+    await settled();
+  }
+  assert.equal(asked.filter((a) => a === 'DELETE /api/share').length, 1);
+  assert.deepEqual(sees(), [true, null]);
+  assert.equal(byId.link.value, '');
+});
+
+test('when making or ending a link is refused the reason is shown and the link stays, and without the cookie the password is asked for', async (t) => {
+  const { byId, server, sees } = await visited(t, 'share-stay', { share: json(200, { share: 'one' }) });
+  const press = async (id) => {
+    byId.problem.textContent = '';
+    byId[id].on.click();
+    await settled();
+  };
+  // The 404 is from a server that was started again without a password
+  for (const [answer, reason] of [[json(500, { error: 'Something went wrong.' }), 'Something went wrong.'], [unshared, 'Nothing here.']]) {
+    server['/api/share'] = answer;
+    for (const id of ['make', 'stop']) {
+      await press(id);
+      assert.equal(byId.problem.textContent, reason, id);
+      assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=one']);
+    }
+  }
+
+  server['/api/share'] = refused;
+  await press('stop');
+  assert.deepEqual(sees(), [false, null]);
+  assert.deepEqual([byId.login.hidden, byId.list.hidden, byId.problem.textContent], [false, true, 'Enter the password first.']);
+});
+
+test('while a share link is made or ended neither button asks for anything, and both work again after the answer', async (t) => {
+  const { byId, asked, server, sees } = await visited(t, 'share-twice', { share: json(200, { share: 'one' }) });
+  const waiting = [];
+  server['/api/share'] = () => new Promise((resolve) => waiting.push(resolve));
+  const press = async (id) => {
+    byId[id].on.click();
+    await settled();
+  };
+  const reply = async (status, body) => {
+    waiting.shift()(json(status, body)());
+    await settled();
+  };
+  asked.length = 0;
+
+  for (const [id, method] of [['make', 'POST'], ['stop', 'DELETE']]) {
+    // Also after an answer that says no
+    for (const [status, body] of [[500, { error: 'Something went wrong.' }], [200, { share: id === 'make' ? 'two' : null }]]) {
+      await press(id);
+      await press('make');
+      await press('stop');
+      assert.deepEqual(asked.splice(0), [`${method} /api/share`]);
+      await reply(status, body);
+      assert.equal(byId.problem.textContent, body.error ?? '');
+    }
+    assert.deepEqual(sees(), [true, id === 'make' ? 'http://localhost:3000/list?share=two' : null]);
+  }
+  await press('make');
+  assert.deepEqual(asked, ['POST /api/share']);
+});
+
+test('a share link that was made before is shown', async (t) => {
+  const { sees } = await visited(t, 'share-made', { share: json(200, { share: 'one' }) });
+  assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=one']);
+});
+
+test('without a password on the server there is no share link and nothing is wrong', async (t) => {
+  const { byId, asked, sees } = await visited(t, 'share-none', { share: unshared });
+  assert.deepEqual(asked, ['GET /api/items', 'GET /api/share']);
+  assert.deepEqual(sees(), [false, null]);
+  assert.equal(byId.problem.textContent, '');
+  assert.equal(byId.add.hidden, false);
+  assert.equal(byId.items.children.length, 1);
+});
+
+test('the share link is hidden while the password is asked for, and shown after it', async (t) => {
+  const { byId, asked, server, sees } = await visited(t, 'share-lock', { items: refused, share: json(200, { share: 'one' }) });
+  const enter = async () => {
+    byId.login.on.submit({ preventDefault() {} });
+    await settled();
+  };
+  assert.deepEqual(asked, ['GET /api/items']);
+  assert.deepEqual(sees(), [false, null]);
+
+  server['/api/items'] = json(200, [MILK]);
+  await enter();
+  assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=one']);
+
+  // The server was started again, so it knows neither the browser nor the link
+  server['/api/share'] = refused;
+  byId.make.on.click();
+  await settled();
+  assert.deepEqual(sees(), [false, null]);
+  assert.deepEqual([byId.login.hidden, byId.list.hidden, byId.problem.textContent], [false, true, 'Enter the password first.']);
+
+  server['/api/share'] = json(200, { share: null });
+  await enter();
+  assert.deepEqual(sees(), [true, null]);
+  assert.equal(byId.link.value, '');
+});
+
+test('a page opened with a share link shows the list and changes nothing', async (t) => {
+  const items = [
+    { id: 'a', title: '<b>Milk</b>', done: false, tags: ['work', '<i>x</i>'] },
+    { id: 'b', title: 'Bread', done: false, due: '2000-01-01' },
+    { id: 'c', title: 'Tea', done: true, due: '1999-01-01', repeat: 'weekly' },
+  ];
+  const { byId, asked, sees } = await visited(t, 'share-open', { search: '?share=t%26w%20o', items: json(200, items) });
+  const titles = () => byId.items.children.map((li) => title(li).textContent);
+  assert.deepEqual(titles(), ['<b>Milk</b>', 'Bread', 'Tea']);
+  assert.equal(byId.left.textContent, '2 items left');
+  assert.deepEqual([byId.login.hidden, byId.add.hidden, !!byId.list.hidden], [true, true, false]);
+  assert.deepEqual(sees(), [false, null]);
+  const looksOnly = () => {
+    for (const li of byId.items.children) {
+      // The line with the checkbox, the title and what is set, and none of the fields and buttons of an open item
+      assert.equal(li.children.length, 1);
+      assert.deepEqual(stops(li).map((e) => [e === box(li), e.disabled]), [[true, true]]);
+      for (const e of inside(li)) assert.deepEqual(e.on, {});
+    }
+    assert.deepEqual(byId.items.children.map((li) => li.classList.names), [[], ['late'], ['done']]);
+    assert.deepEqual(byId.items.children.map(summary), [['work', '<i>x</i>'], ['Overdue', 'Jan 1, 2000'], ['Jan 1, 1999', 'Weekly']]);
+  };
+  looksOnly();
+  // A press on everything in every row
+  for (let at = 0; at < items.length; at++) {
+    for (const e of inside(byId.items.children[at])) {
+      e.on.click?.();
+      e.on.change?.();
+    }
+    await settled();
+    looksOnly();
+  }
+
+  byId.sorted.checked = true;
+  byId.sorted.on.change();
+  assert.deepEqual(titles(), ['Tea', 'Bread', '<b>Milk</b>']);
+  byId.search.value = 'milk';
+  byId.search.on.input();
+  assert.deepEqual(titles(), ['<b>Milk</b>']);
+  assert.deepEqual(asked, ['GET /api/items?share=t%26w%20o']);
+});
+
+test('on a page opened with a share link the shortcuts search and help, and neither add nor change anything', async (t) => {
+  const { byId, asked } = await visited(t, 'share-keys', { search: '?share=one' });
+  const from = [document.body, byId.theme, box(byId.items.children[0]), title(byId.items.children[0])];
+  for (const element of from) {
+    element.focus();
+    assert.equal(press('n', { code: 'KeyN' }), 0);
+    assert.equal(document.activeElement === element, true);
+    assert.equal(press('Escape'), 0);
+    assert.equal(press('?'), 1);
+    assert.equal(byId.help.open, true);
+    assert.equal(press('Escape'), 1);
+    assert.equal(byId.help.open, false);
+    assert.equal(press('/'), 1);
+    assert.equal(document.activeElement === byId.search, true);
+  }
+  await settled();
+  assert.equal(byId.add.hidden, true);
+  assert.equal(byId.items.children[0].children.length, 1);
+  assert.deepEqual(asked, ['GET /api/items?share=one']);
+});
+
+test('a share link that no longer works says so, and shows neither the list nor the password field', async (t) => {
+  for (const [name, search] of [['share-old', '?share=old'], ['share-empty', '?share=']]) {
+    const { byId, asked, sees } = await visited(t, name, { search, items: json(401, { error: 'This link no longer works.' }) });
+    assert.deepEqual(asked, [`GET /api/items${search}`]);
+    assert.equal(byId.problem.textContent, 'This link no longer works.');
+    assert.deepEqual([byId.login.hidden, byId.add.hidden, byId.list.hidden], [true, true, true]);
+    assert.deepEqual(sees(), [false, null]);
+  }
+});
+
+test('what the server says about the share link does not take away the reason of something else', async (t) => {
+  const refuse = json(400, { error: 'Write something first.' });
+  const add = async (byId) => {
+    byId.add.on.submit({ preventDefault() {} });
+    await settled();
+  };
+  // A link that was asked for before
+  let { byId, server, sees } = await visited(t, 'share-reason');
+  let slow = Promise.withResolvers();
+  server['/api/share'] = () => slow.promise;
+  byId.make.on.click();
+  await settled();
+  server['/api/items'] = refuse;
+  await add(byId);
+  slow.resolve(json(200, { share: 'one' })());
+  await settled();
+  assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=one']);
+  assert.equal(byId.problem.textContent, 'Write something first.');
+
+  // The question that the page asks by itself after a slow first list, when things were already done
+  slow = Promise.withResolvers();
+  ({ byId, server, sees } = await visited(t, 'share-reason-first', { items: () => slow.promise, share: json(200, { share: 'two' }) }));
+  server['/api/items'] = json(200, [MILK]);
+  await add(byId);
+  server['/api/items'] = refuse;
+  await add(byId);
+  slow.resolve(json(200, [])());
+  await settled();
+  assert.deepEqual(sees(), [true, 'http://localhost:3000/list?share=two']);
+  assert.equal(byId.problem.textContent, 'Write something first.');
 });
 
 const BREAD = { id: 'b', title: 'Bread', done: true, due: '9999-01-01' };
@@ -677,6 +977,7 @@ async function withFiles(t, name, ...items) {
   const asked = [];
   let answers = [];
   t.mock.method(globalThis, 'fetch', async (path, { method, headers, body }) => {
+    if (path === '/api/share') return unshared();
     asked.push({ method, path, type: headers?.['content-type'], body });
     return answers.shift()();
   });
@@ -799,7 +1100,7 @@ test('a change right after an import waits for its answer, and the last list sta
 test('the first answer with the list does not undo an import that came before it', async (t) => {
   const slow = Promise.withResolvers();
   const { byId } = await answered(t, 'import-first', () => slow.promise);
-  t.mock.method(globalThis, 'fetch', async () => json(200, { items: [MILK], added: 1, skipped: 0 })());
+  t.mock.method(globalThis, 'fetch', async (path) => (path === '/api/share' ? unshared : json(200, { items: [MILK], added: 1, skipped: 0 }))());
   byId.file.files = [new File(['[]'], 'todo.json')];
   byId.file.on.change();
   await settled();
@@ -867,6 +1168,7 @@ async function open(t, stored, dark) {
   const root = { style: {}, dataset: {} };
   const asked = [];
   t.mock.method(globalThis, 'fetch', async (url, { method }) => {
+    if (url === '/api/share') return unshared();
     asked.push(`${method} ${url}`);
     return { ok: true, json: async () => [] };
   });
@@ -955,6 +1257,7 @@ async function withTags(t, ...items) {
   const byId = elements();
   const asked = [];
   t.mock.method(globalThis, 'fetch', async (path, { method, body }) => {
+    if (path === '/api/share') return unshared();
     const sent = body && JSON.parse(body);
     const id = path.split('/')[3];
     if (method !== 'GET') asked.push({ method, path, body: sent });

@@ -84,7 +84,9 @@ const token = (req) => new RegExp(`(?:^|; *)${COOKIE}=([^;]*)`).exec(req.headers
  * POST /api/import takes such a file as its body, up to 5 MB and 5,000 items: CSV with the content-type text/csv, else JSON. It adds the items at the end of the list, or none when one is wrong,
  * and answers with { items, added, skipped }: the whole list, how many are new, and how many were there already.
  * The columns of the CSV are id, title, done, created, due, tags, repeat, repeatDay and repeated. Only title has to be there.
- * With a password they need the cookie that POST /api/login gives for { password }
+ * With a password they need the cookie that POST /api/login gives for { password }.
+ * Only with a password there is /api/share, for who has the cookie: POST makes a new share token, GET tells the one that works now, DELETE ends it, each as { share }, null when there is none.
+ * GET /api/items?share=<token> needs no cookie. The token opens nothing else
  */
 export function createApp({ file, password }) {
   const store = open(file);
@@ -122,6 +124,11 @@ export function createApp({ file, password }) {
       });
       return { items: listed(all), added, skipped: file.length - added };
     }
+    if (gate && path === '/api/share') {
+      if (req.method === 'GET') return { share: gate.share() };
+      if (req.method === 'POST') return { share: gate.newShare() };
+      if (req.method === 'DELETE') return { share: gate.endShare() };
+    }
     throw new ListError(404, 'Nothing here.');
   };
   return http.createServer(async (req, res) => {
@@ -140,7 +147,12 @@ export function createApp({ file, password }) {
         const made = gate.enter((await sent(req)).password, { address, now: Date.now() });
         return reply(200, 'application/json', '{}', { 'set-cookie': `${COOKIE}=${made}; HttpOnly; SameSite=Strict; Path=/` });
       }
-      if (gate && path.startsWith('/api/') && !gate.knows(token(req))) throw new ListError(401, 'Enter the password first.');
+      if (gate && path.startsWith('/api/') && !gate.knows(token(req))) {
+        const share = query.get('share');
+        if (share !== null && !gate.isShare(share)) throw new ListError(401, 'This link no longer works.');
+        // The link is for looking at the list and nothing else
+        if (share === null || req.method !== 'GET' || path !== '/api/items') throw new ListError(401, 'Enter the password first.');
+      }
       if (path === '/api/export' && req.method === 'GET') {
         const format = query.get('format');
         if (!Object.hasOwn(EXPORTS, format)) throw new ListError(400, 'Export it as json or csv.');

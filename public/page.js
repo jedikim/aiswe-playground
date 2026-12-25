@@ -10,6 +10,8 @@ const at = (id) => document.getElementById(id);
 const form = at('add');
 /** The whole list, as the server last answered */
 let items = [];
+/** The token of the share link this page was opened with, or null. With one the list can only be looked at */
+const shared = new URLSearchParams(location.search).get('share');
 /** The tags that the person picked to filter by, in lower case */
 let picked = [];
 /** The id of the item that shows its fields, or null */
@@ -53,6 +55,8 @@ function lock(on) {
   at('login').hidden = !on;
   form.hidden = on;
   at('list').hidden = on;
+  // Only offer brings it back, when the server has said what the link is now
+  at('share').hidden = true;
   if (on) unfold(false);
   // What is hidden has no width, so what was measured in the meantime is wrong
   else fit();
@@ -227,23 +231,28 @@ function row(item) {
   const li = document.createElement('li');
   const head = document.createElement('div');
   const box = document.createElement('input');
-  const title = document.createElement('button');
+  // With a share link no item opens, so nothing that changes one is ever made, and the title is only text
+  const title = document.createElement(shared === null ? 'button' : 'span');
   const summary = document.createElement('div');
   const open = item.id === opened;
   head.className = 'head';
   box.type = 'checkbox';
   box.checked = item.done;
   box.setAttribute('aria-label', `Done ${item.title}`);
-  box.addEventListener('change', () => run('PATCH', `/api/items/${item.id}`, { done: box.checked, today: today(new Date()) }));
-  title.type = 'button';
   title.className = 'title';
   title.textContent = item.title;
-  title.setAttribute('aria-expanded', String(open));
-  title.addEventListener('click', () => {
-    title.focus();
-    opened = open ? null : item.id;
-    show();
-  });
+  if (shared === null) {
+    box.addEventListener('change', () => run('PATCH', `/api/items/${item.id}`, { done: box.checked, today: today(new Date()) }));
+    title.type = 'button';
+    title.setAttribute('aria-expanded', String(open));
+    title.addEventListener('click', () => {
+      title.focus();
+      opened = open ? null : item.id;
+      show();
+    });
+  } else {
+    box.disabled = true;
+  }
   part(item, 'done', box);
   part(item, 'title', title);
   head.append(box, title);
@@ -373,13 +382,16 @@ function tell(mine, problem) {
   at('problem').textContent = problem;
 }
 
-/** Shows what went wrong with a request, and asks for the password when the server wants it */
+/** Shows what went wrong with a request. Asks for the password when the server wants it, or hides the list when the page was opened with a share link */
 function failed(mine, e) {
   tell(mine, e.message);
-  if (e.status === 401) {
-    lock(true);
-    at('password').focus();
+  if (e.status !== 401) return;
+  if (shared !== null) {
+    at('list').hidden = true;
+    return;
   }
+  lock(true);
+  at('password').focus();
 }
 
 /** How many changes the server has accepted */
@@ -409,7 +421,7 @@ async function run(method, path = '/api/items', body, until) {
   const known = changes;
   const outdated = () => method === 'GET' && changes !== known;
   try {
-    const got = await (method === 'GET' ? call : change)(method, path, body);
+    const got = await (method === 'GET' ? call : change)(method, shared === null ? path : `${path}?share=${encodeURIComponent(shared)}`, body);
     if (outdated()) return true;
     if (method !== 'GET') changes++;
     items = got;
@@ -420,6 +432,33 @@ async function run(method, path = '/api/items', body, until) {
     if (outdated()) return true;
     failed(mine, e);
     return false;
+  }
+}
+
+/** Done when everything that was asked about the share link so far is answered */
+let answered = Promise.resolve();
+/**
+ * Shows the button that makes a share link, and the link if there is one. GET asks for the link of now, POST for a new one, DELETE for none.
+ * Asks only after the answer before: two could arrive the wrong way round, and leave a link that was cut on the page
+ */
+function offer(method) {
+  const mine = ++sent;
+  answered = answered.then(() => ask(mine, method));
+  return answered;
+}
+async function ask(mine, method) {
+  try {
+    const { share } = await call(method, '/api/share');
+    // The button that was pressed goes away, and would take the focus with it
+    if (share === null && document.activeElement === at('stop')) at('make').focus();
+    at('link').value = share === null ? '' : `${location.origin}${location.pathname}?share=${encodeURIComponent(share)}`;
+    at('made').hidden = share === null;
+    at('share').hidden = false;
+    // GET is what the page asks by itself, so a reason that is there is about something else
+    if (method !== 'GET') tell(mine, '');
+  } catch (e) {
+    // Without a password on the server there is nothing to share, and nothing wrong as long as nobody pressed a button
+    if (method !== 'GET' || e.status !== 404) failed(mine, e);
   }
 }
 
@@ -498,8 +537,25 @@ at('login').addEventListener('submit', async (e) => {
   }
   at('password').value = '';
   lock(false);
-  if (await run('GET')) form.title.focus();
+  if (!(await run('GET'))) return;
+  form.title.focus();
+  offer('GET');
 });
+/** Whether the server is making or ending a share link */
+let sharing = false;
+/** Makes or ends the share link. A press before the answer does nothing */
+async function reshare(method) {
+  // The buttons are not disabled instead: that takes the focus off them
+  if (sharing) return;
+  sharing = true;
+  try {
+    await offer(method);
+  } finally {
+    sharing = false;
+  }
+}
+at('make').addEventListener('click', () => reshare('POST'));
+at('stop').addEventListener('click', () => reshare('DELETE'));
 
 /** Puts the chosen theme on the page, or leaves it to the device, and the text size. Each button says what a press switches to */
 function paint() {
@@ -575,4 +631,7 @@ at('help').addEventListener('close', () => before?.focus());
 device.addEventListener('change', paint);
 window.addEventListener('resize', fit);
 paint();
-run('GET');
+form.hidden = shared !== null;
+run('GET').then((shown) => {
+  if (shown && shared === null) offer('GET');
+});

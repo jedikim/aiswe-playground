@@ -211,6 +211,10 @@ li button {
 .late strong {
   color: var(--wrong);
 }
+#share,
+#made {
+  margin-top: 1rem;
+}
 #left,
 #sort,
 #empty,

@@ -49,6 +49,16 @@
           <ul id="deleted"></ul>
           <p id="none" hidden>Trash is empty.</p>
         </div>
+        <div id="share" hidden>
+          <button id="make" type="button">Share link</button>
+          <div id="made" hidden>
+            <label for="link">Anybody with this link can see the list</label>
+            <div class="row">
+              <input id="link" readonly autocomplete="off" />
+              <button id="stop" type="button">Stop sharing</button>
+            </div>
+          </div>
+        </div>
         <p id="export">
           <a href="/api/export?format=json" download>Download as JSON</a>
           <a href="/api/export?format=csv" download>Download as CSV</a>
