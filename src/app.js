@@ -84,18 +84,20 @@ const token = (req) => new RegExp(`(?:^|; *)${COOKIE}=([^;]*)`).exec(req.headers
  * POST /api/import takes such a file as its body, up to 5 MB and 5,000 items: CSV with the content-type text/csv, else JSON. It adds the items at the end of the list, or none when one is wrong,
  * and answers with { items, added, skipped }: the whole list, how many are new, and how many were there already.
  * The columns of the CSV are id, title, done, created, due, tags, repeat, repeatDay and repeated. Only title has to be there.
- * With a password they need the cookie that POST /api/login gives for { password }
+ * With a password they need the cookie that POST /api/login gives for { password }.
+ * With an adminPassword only who entered that one there can delete and restore. Everybody else is refused with 403, and is told before:
+ * the answers under /api/items and /api/trash and that of /api/import then have the header x-may-delete: no
  */
-export function createApp({ file, password }) {
+export function createApp({ file, password, adminPassword }) {
   const store = open(file);
-  const gate = password ? createGate(password) : null;
+  const gate = password || adminPassword ? createGate(password, adminPassword) : null;
   /** Applies a rule after dropping what was in the trash too long. Resolves to everything that is kept, with the trash */
   const update = (rule) =>
     store.update((items) => {
       const now = new Date().toISOString();
       return rule(expire(items, { now }), now);
     });
-  const answer = async (req, path, query) => {
+  const answer = async (req, path, query, mayDelete) => {
     if (path === '/api/items') {
       if (req.method === 'GET') return tagged(search(listed(await store.read()), query.get('q')), query.getAll('tag'));
       if (req.method === 'POST') {
@@ -108,9 +110,11 @@ export function createApp({ file, password }) {
       const input = await sent(req);
       return listed(await update((items, now) => change(items, id, input, { id: randomUUID(), now })));
     }
+    const deleted = /^\/api\/trash\/([\w-]+)\/restore$/.exec(path)?.[1];
+    // Not 401: the page takes that for somebody who has to enter the password first
+    if (!mayDelete && ((id && req.method === 'DELETE') || (deleted && req.method === 'POST'))) throw new ListError(403, 'Only the admin can delete and restore.');
     if (id && req.method === 'DELETE') return listed(await update((items, now) => remove(items, id, { now })));
     if (path === '/api/trash' && req.method === 'GET') return trash(await update((items) => items));
-    const deleted = /^\/api\/trash\/([\w-]+)\/restore$/.exec(path)?.[1];
     if (deleted && req.method === 'POST') return listed(await update((items) => restore(items, deleted)));
     if (path === '/api/import' && req.method === 'POST') {
       const file = await sentFile(req);
@@ -129,7 +133,9 @@ export function createApp({ file, password }) {
     // With its "?": URLSearchParams takes one off, so a second one stays part of the name
     const query = new URLSearchParams(req.url.slice(path.length));
     const page = req.method === 'GET' && Object.hasOwn(PAGES, path) && PAGES[path];
-    const reply = (status, type, body, more) => res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store', ...more }).end(body);
+    const mayDelete = !adminPassword || gate.isAdmin(token(req));
+    const told = !mayDelete && /^\/api\/((items|trash)(\/.*)?|import)$/.test(path) ? { 'x-may-delete': 'no' } : {};
+    const reply = (status, type, body, more) => res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store', ...told, ...more }).end(body);
     try {
       if (page) return reply(200, page[1], await readFile(new URL(`../public/${page[0]}`, import.meta.url)));
       if (gate && path === '/api/login' && req.method === 'POST') {
@@ -140,14 +146,14 @@ export function createApp({ file, password }) {
         const made = gate.enter((await sent(req)).password, { address, now: Date.now() });
         return reply(200, 'application/json', '{}', { 'set-cookie': `${COOKIE}=${made}; HttpOnly; SameSite=Strict; Path=/` });
       }
-      if (gate && path.startsWith('/api/') && !gate.knows(token(req))) throw new ListError(401, 'Enter the password first.');
+      if (password && path.startsWith('/api/') && !gate.knows(token(req))) throw new ListError(401, 'Enter the password first.');
       if (path === '/api/export' && req.method === 'GET') {
         const format = query.get('format');
         if (!Object.hasOwn(EXPORTS, format)) throw new ListError(400, 'Export it as json or csv.');
         const [type, write] = EXPORTS[format];
         return reply(200, type, write(listed(await store.read())), { 'content-disposition': `attachment; filename="todo.${format}"` });
       }
-      reply(200, 'application/json', JSON.stringify(await answer(req, path, query)));
+      reply(200, 'application/json', JSON.stringify(await answer(req, path, query, mayDelete)));
     } catch (e) {
       const known = e instanceof ListError;
       if (!known) console.error(e);

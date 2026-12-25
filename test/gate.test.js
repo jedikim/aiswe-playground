@@ -69,6 +69,47 @@ test('asking whether an address has to wait does not count as a try', () => {
   gate.check(at(60_000));
 });
 
+const ADMIN = 'made-up saddle';
+
+test('with two passwords each lets in, and only who entered the one of the admin is the admin', () => {
+  const gate = createGate(RIGHT, ADMIN);
+  const [person, admin] = [gate.enter(RIGHT, at(0)), gate.enter(ADMIN, at(0))];
+  assert.deepEqual([gate.knows(person), gate.isAdmin(person)], [true, false]);
+  assert.deepEqual([gate.knows(admin), gate.isAdmin(admin)], [true, true]);
+  for (const token of [undefined, '', 'made-up', ADMIN]) assert.deepEqual([gate.knows(token), gate.isAdmin(token)], [false, false]);
+  assert.throws(() => gate.enter('nope', at(0)), { status: 401, message: 'Wrong password.' });
+});
+
+test('when both passwords are the same, who enters it is the admin', () => {
+  const gate = createGate(RIGHT, RIGHT);
+  assert.equal(gate.isAdmin(gate.enter(RIGHT, at(0))), true);
+});
+
+test('a password that is not set, or empty, cannot be entered', () => {
+  for (const none of [undefined, '']) {
+    for (const tried of ['', undefined, null, 'undefined']) {
+      assert.throws(() => createGate(none, ADMIN).enter(tried, at(0)), { status: 401 });
+      assert.throws(() => createGate(RIGHT, none).enter(tried, at(0)), { status: 401 });
+    }
+    const [admin, person] = [createGate(none, ADMIN), createGate(RIGHT, none)];
+    assert.equal(admin.isAdmin(admin.enter(ADMIN, at(0))), true);
+    assert.equal(person.isAdmin(person.enter(RIGHT, at(0))), false);
+  }
+});
+
+test('when there is an admin, only the password of the admin starts the count again', () => {
+  const gate = createGate(RIGHT, ADMIN);
+  for (let n = 0; n < 3; n++) {
+    wrong(gate, 4, at(0));
+    gate.enter(ADMIN, at(0));
+  }
+  wrong(gate, 4, at(0));
+  gate.enter(RIGHT, at(0));
+  wrong(gate, 1, at(0));
+  for (const password of [RIGHT, ADMIN]) assert.throws(() => gate.enter(password, at(59_999)), { status: 429 });
+  assert.equal(gate.isAdmin(gate.enter(ADMIN, at(60_000))), true);
+});
+
 test('who is in stays in while the address has to wait', () => {
   const gate = createGate(RIGHT);
   const token = gate.enter(RIGHT, at(0));

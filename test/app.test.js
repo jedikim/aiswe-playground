@@ -827,10 +827,10 @@ test('an imported item that is in the trash gets an id of its own, once, and bot
 
 const RIGHT = 'made-up horse';
 
-/** An app of its own that asks for a password */
-async function locked(t, password = RIGHT) {
+/** An app of its own that asks for a password, and for another one before it deletes when there is an adminPassword */
+async function locked(t, password = RIGHT, adminPassword) {
   const file = join(await mkdtemp(join(folder, 'locked-')), 'items.db');
-  const server = createApp({ file, password }).listen(0);
+  const server = createApp({ file, password, adminPassword }).listen(0);
   t.after(() => server.close());
   await once(server, 'listening');
   const ask = async (method, path, { body, ...headers } = {}) => {
@@ -839,11 +839,11 @@ async function locked(t, password = RIGHT) {
       headers,
       ...(body === undefined ? {} : { body: typeof body === 'string' ? body : JSON.stringify(body) }),
     });
-    return { status: res.status, text: await res.text(), cookie: res.headers.get('set-cookie') };
+    return { status: res.status, text: await res.text(), cookie: res.headers.get('set-cookie'), mayDelete: res.headers.get('x-may-delete') };
   };
   const login = (password, headers) => ask('POST', '/api/login', { body: { password }, ...headers });
   /** The part of the cookie that a browser sends back */
-  const enter = async () => (await login(RIGHT)).cookie.split(';')[0];
+  const enter = async (password = RIGHT) => (await login(password)).cookie.split(';')[0];
   return { file, server, ask, login, enter };
 }
 
@@ -1050,4 +1050,176 @@ test('with a password no item is made to repeat, or finished when it does, witho
   assert.equal(kept.status, 200);
   for (const body of [{ repeat: 'weekly' }, { repeat: null }, { done: true, today: '2026-01-31' }]) assert.equal((await ask('PATCH', path, { body })).status, 401);
   assert.equal((await ask('GET', '/api/items', { cookie })).text, kept.text);
+});
+
+const ADMIN = 'made-up saddle';
+
+/** An app where only the admin deletes, with Milk in the list and Bread in the trash, and the cookie of the admin */
+async function guarded(t, password) {
+  const app = await locked(t, password, ADMIN);
+  const cookie = await app.enter(ADMIN);
+  const send = async (...request) => JSON.parse((await app.ask(...request)).text);
+  await send('POST', '/api/items', { cookie, body: { title: 'Milk' } });
+  const [milk, bread] = await send('POST', '/api/items', { cookie, body: { title: 'Bread' } });
+  assert.deepEqual(await send('DELETE', `/api/items/${bread.id}`, { cookie }), [milk]);
+  return { ...app, cookie, milk, bread };
+}
+
+/** Who can come in and is not the admin: with both passwords, and with only the one of the admin */
+const OTHERS = [
+  ['who entered PASSWORD', RIGHT, async ({ enter }) => ({ cookie: await enter() })],
+  ['who has no cookie when there is no PASSWORD', '', async () => ({})],
+  ['who has a made-up cookie when there is no PASSWORD', '', async ({ cookie }) => ({ cookie: `${cookie.split('=')[0]}=made-up` })],
+];
+
+for (const [who, password, headersOf] of OTHERS) {
+  test(`with ADMIN_PASSWORD, ${who} sees, adds and changes, and does not delete or restore`, async (t) => {
+    const app = await guarded(t, password);
+    const { file, ask, milk, bread } = app;
+    const headers = await headersOf(app);
+    const kept = await readFile(file);
+    for (const [method, path] of [
+      ['DELETE', `/api/items/${milk.id}`],
+      ['DELETE', `/api/items/${milk.id}?q=milk`],
+      ['DELETE', '/api/items/made-up'],
+      ['POST', `/api/trash/${bread.id}/restore`],
+      ['POST', '/api/trash/made-up/restore'],
+    ]) {
+      const { status, text } = await ask(method, path, headers);
+      assert.deepEqual({ status, body: JSON.parse(text) }, { status: 403, body: { error: 'Only the admin can delete and restore.' } }, `${method} ${path}`);
+    }
+    assert.deepEqual(await readFile(file), kept);
+
+    const good = async (method, path, body) => {
+      const { status, text } = await ask(method, path, { ...headers, body });
+      assert.equal(status, 200, `${method} ${path}`);
+      return JSON.parse(text);
+    };
+    assert.deepEqual(await good('GET', '/api/items'), [milk]);
+    assert.deepEqual((await good('GET', '/api/trash')).map((i) => i.id), [bread.id]);
+    assert.deepEqual((await good('POST', '/api/items', { title: 'Eggs' })).map((i) => i.title), ['Milk', 'Eggs']);
+    assert.equal((await good('PATCH', `/api/items/${milk.id}`, { title: 'Oat milk', done: true }))[0].title, 'Oat milk');
+    assert.equal((await good('POST', '/api/import', [{ title: 'Dates' }])).added, 1);
+    assert.deepEqual((await good('GET', '/api/export?format=json')).map((i) => i.title), ['Oat milk', 'Eggs', 'Dates']);
+  });
+}
+
+test('who entered ADMIN_PASSWORD sees, adds, changes, deletes and restores, with PASSWORD, without it, and when both are the same', async (t) => {
+  for (const password of [RIGHT, '', ADMIN]) {
+    const { ask, cookie, milk, bread } = await guarded(t, password);
+    const good = async (method, path, body) => {
+      const { status, text } = await ask(method, path, { cookie, body });
+      assert.equal(status, 200, `${method} ${path}`);
+      return JSON.parse(text);
+    };
+    assert.deepEqual(await good('GET', '/api/items'), [milk]);
+    assert.deepEqual((await good('GET', '/api/trash')).map((i) => i.id), [bread.id]);
+    assert.deepEqual(await good('POST', `/api/trash/${bread.id}/restore`), [milk, bread]);
+    assert.deepEqual(await good('DELETE', `/api/items/${milk.id}`), [bread]);
+    assert.equal((await good('PATCH', `/api/items/${bread.id}`, { done: true }))[0].done, true);
+    assert.equal((await good('POST', '/api/items', { title: 'Eggs' })).length, 2);
+  }
+});
+
+test('with both passwords, without the cookie deleting and restoring is refused like everything else', async (t) => {
+  const { file, ask, milk, bread } = await guarded(t);
+  const kept = await readFile(file);
+  for (const [method, path] of [['GET', '/api/items'], ['GET', '/api/trash'], ['DELETE', `/api/items/${milk.id}`], ['POST', `/api/trash/${bread.id}/restore`]]) {
+    const { status, text } = await ask(method, path);
+    assert.deepEqual({ status, body: JSON.parse(text) }, { status: 401, body: { error: 'Enter the password first.' } }, `${method} ${path}`);
+  }
+  assert.deepEqual(await readFile(file), kept);
+});
+
+/** Requests for the list, the trash and an import, good and refused ones. The last two take Milk out and put Bread back */
+const requests = ({ milk, bread }) => [
+  ['GET', '/api/items'],
+  ['GET', '/api/items?q=milk'],
+  ['POST', '/api/items', { title: 'Eggs' }],
+  ['POST', '/api/items', { title: '' }],
+  ['POST', '/api/items', 'x'.repeat(20_000)],
+  ['PATCH', `/api/items/${milk.id}`, { done: true }],
+  ['PATCH', '/api/items/made-up', { done: true }],
+  ['PUT', '/api/items'],
+  ['GET', '/api/trash'],
+  ['GET', '/api/trash/made-up'],
+  ['POST', '/api/import', [{ title: 'Dates' }]],
+  ['POST', '/api/import', [{ title: '' }]],
+  ['DELETE', `/api/items/${milk.id}`],
+  ['POST', `/api/trash/${bread.id}/restore`],
+];
+
+test('with ADMIN_PASSWORD the answers about the list say x-may-delete: no to everybody but the admin', async (t) => {
+  for (const [who, password, headersOf] of [...OTHERS, ['who has no cookie', RIGHT, async () => ({})]]) {
+    const app = await guarded(t, password);
+    const headers = await headersOf(app);
+    for (const [method, path, body] of requests(app)) assert.equal((await app.ask(method, path, { ...headers, body })).mayDelete, 'no', `${method} ${path}, ${who}`);
+    // The same requests, and now none is refused for who sends it
+    for (const [method, path, body] of requests(app)) {
+      const { status, mayDelete } = await app.ask(method, path, { cookie: app.cookie, body });
+      assert.equal(mayDelete, null, `${method} ${path}, the admin`);
+      assert.ok(![401, 403].includes(status));
+    }
+    for (const path of ['/', '/page.js', '/api/export?format=json', '/api/itemsand', '/api/imported', '/nothing']) assert.equal((await app.ask('GET', path, headers)).mayDelete, null, `${path}, ${who}`);
+    for (const tried of ['nope', ADMIN]) assert.equal((await app.login(tried)).mayDelete, null);
+  }
+});
+
+test('without ADMIN_PASSWORD, or with an empty one, everybody who can use the list deletes and restores, and no answer has x-may-delete', async (t) => {
+  for (const password of [RIGHT, '']) {
+    for (const none of [undefined, '']) {
+      const { ask, login, enter } = await locked(t, password, none);
+      const headers = password ? { cookie: await enter() } : {};
+      assert.equal((await login('')).status, password ? 401 : 404);
+      const send = async (method, path, body) => {
+        const { status, text, mayDelete } = await ask(method, path, { ...headers, body });
+        assert.equal(mayDelete, null, `${method} ${path}`);
+        return { status, body: JSON.parse(text) };
+      };
+      await send('POST', '/api/items', { title: 'Milk' });
+      const [milk, bread] = (await send('POST', '/api/items', { title: 'Bread' })).body;
+      assert.deepEqual(await send('DELETE', `/api/items/${bread.id}`), { status: 200, body: [milk] });
+      for (const request of requests({ milk, bread })) await send(...request);
+      assert.deepEqual((await send('GET', '/api/trash')).body.map((i) => i.id), [milk.id]);
+      assert.equal((await ask('GET', '/api/items')).mayDelete, null);
+    }
+  }
+});
+
+test('five wrong passwords close the login of the admin for a minute, also when PASSWORD is entered in between', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { login } = await locked(t, RIGHT, ADMIN);
+  for (let n = 0; n < 4; n++) assert.equal((await login('nope')).status, 401);
+  assert.equal((await login(RIGHT)).status, 200);
+  assert.equal((await login('nope')).status, 401);
+  assert.equal((await login(ADMIN)).status, 429);
+  t.mock.timers.tick(59_999);
+  assert.equal((await login(ADMIN)).status, 429);
+  t.mock.timers.tick(1);
+  assert.equal((await login(ADMIN)).status, 200);
+});
+
+test('with only ADMIN_PASSWORD the login takes no other password, and five wrong ones close it for a minute', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { ask, login } = await locked(t, '', ADMIN);
+  for (const tried of ['', undefined, null, RIGHT, 'nope']) assert.equal((await login(tried)).status, 401, String(tried));
+  assert.equal((await login(ADMIN)).status, 429);
+  assert.equal((await ask('GET', '/api/items')).status, 200);
+  t.mock.timers.tick(60_000);
+  assert.equal((await login(ADMIN)).status, 200);
+});
+
+test('ADMIN_PASSWORD is not repeated in an answer or in the log', async (t) => {
+  const logs = ['log', 'error'].map((name) => t.mock.method(console, name, () => {}));
+  for (const password of [RIGHT, '']) {
+    const app = await guarded(t, password);
+    const answers = [];
+    for (const headers of [{}, { cookie: app.cookie }]) {
+      for (const [method, path, body] of requests(app)) answers.push(await app.ask(method, path, { ...headers, body }));
+    }
+    for (const body of [`password=${ADMIN}`, `{"password":"${ADMIN}"`, { password: [ADMIN] }, { password: { [ADMIN]: ADMIN } }, { password: ADMIN }]) answers.push(await app.ask('POST', '/api/login', { body }));
+    assert.deepEqual(answers.slice(-5).map((a) => a.status), [400, 400, 401, 401, 200]);
+    const seen = inspect([answers, logs.map((l) => l.mock.calls.map((c) => c.arguments))], { depth: null, maxArrayLength: null, maxStringLength: null });
+    assert.equal(seen.includes(ADMIN), false, seen);
+  }
 });
